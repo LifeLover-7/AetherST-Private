@@ -425,7 +425,7 @@ class AetherVpnService : VpnService() {
                 ensureCurrentAttempt(attemptId)
                 val descriptor = vpnInterface ?: throw IllegalStateException("TUN descriptor unavailable")
 
-                val maxSafeMtu = if (config.exitNodeMode == ExitNodeMode.CUSTOM_WG) 1120 else 1280
+                val maxSafeMtu = 1280
                 val effectiveMtu = maxSafeMtu.coerceAtMost(config.mtu.coerceIn(576, 9000))
                 SocksGate.setReady(SocksReadiness.PROBED_OK)
 
@@ -487,90 +487,79 @@ class AetherVpnService : VpnService() {
 
     private fun establishVpnTun(attemptId: Long): Boolean = runCatching {
         val config = AetherConfigRepository.getInstance(getSettings(PlatformContext(this))).config.value
-        val maxSafeMtu = if (config.exitNodeMode == ExitNodeMode.CUSTOM_WG) 1120 else 1280
+        val maxSafeMtu = 1280
         val effectiveMtu = maxSafeMtu.coerceAtMost(config.mtu.coerceIn(576, 9000))
         val pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        val builder = Builder()
-            .setMtu(effectiveMtu)
-            .setSession("AetherST Sing-box Tunnel")
-            .setConfigureIntent(PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), pendingFlags))
 
-        val wgConfig = if (config.exitNodeMode == ExitNodeMode.CUSTOM_WG) config.customWgConfig else null
-        val supportsIpv6 = config.effectiveIpMode() == AetherIpMode.DUAL || config.effectiveIpMode() == AetherIpMode.IPV6 || config.ipv6Leak
-        val filteredWg = wgConfig?.filterForPrimarySupport(supportsIpv6)
+        fun buildVpn(includeIpv6: Boolean): Builder {
+            val b = Builder()
+                .setMtu(effectiveMtu)
+                .setSession("AetherST Sing-box Tunnel")
+                .setConfigureIntent(PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), pendingFlags))
+                .addAddress("198.18.0.1", 24)
+                .addRoute("0.0.0.0", 0)
+                .addDnsServer(HevTun2SocksConfig.MAP_DNS_ADDRESS)
 
-        builder.addAddress("198.18.0.1", 24)
-        builder.addAddress("fd00::1", 120)
-        builder.addRoute("0.0.0.0", 0)
-        builder.addDnsServer(HevTun2SocksConfig.MAP_DNS_ADDRESS)
-
-        if ((filteredWg?.allowedIpsV6?.isNotEmpty() == true || config.ipv6Leak) && Build.VERSION.SDK_INT > Build.VERSION_CODES.O_MR1) {
-            runCatching { builder.addRoute("::", 0) }
-        }
-
-        if (config.tunnelAllApps) {
-            try { builder.addDisallowedApplication(packageName) } catch (_: Exception) {}
-            try { builder.addDisallowedApplication(applicationContext.packageName) } catch (_: Exception) {}
-
-            val bypassPackages = config.excludedPackages
-            var bypassedCount = 0
-            for (pkg in bypassPackages) {
-                val cleanPkg = pkg.trim()
-                if (cleanPkg.isEmpty() || cleanPkg == packageName || cleanPkg == applicationContext.packageName) continue
-                if (config.blockedPackages.contains(cleanPkg)) continue
-                try {
-                    builder.addDisallowedApplication(cleanPkg)
-                    bypassedCount++
-                } catch (_: PackageManager.NameNotFoundException) {
-                    LogRepository.w("[Tun] Ignoring uninstalled package: $cleanPkg")
-                } catch (e: Exception) {
-                    LogRepository.w("[Tun] Skipping disallow $cleanPkg: ${e.message}")
+            if (includeIpv6 && effectiveMtu >= 1280) {
+                runCatching { b.addAddress("fd00::1", 120) }
+                if (Build.VERSION.SDK_INT > Build.VERSION_CODES.O_MR1) {
+                    runCatching { b.addRoute("::", 0) }
                 }
             }
-            LogRepository.i("[Tun] Whole-device: tunneling all apps EXCEPT $bypassedCount bypassed packages")
-        } else {
-            if (config.tunneledPackages.isNotEmpty() || config.blockedPackages.isNotEmpty()) {
-                var added = 0
-                (config.tunneledPackages + config.blockedPackages)
-                    .asSequence()
-                    .filterNot { it == packageName || it == applicationContext.packageName }
-                    .forEach { pkg ->
-                        try {
-                            builder.addAllowedApplication(pkg.trim())
-                            added++
-                        } catch (_: PackageManager.NameNotFoundException) {
-                            LogRepository.w("[Tun] Ignoring uninstalled package: $pkg")
-                        } catch (e: Exception) {
-                            LogRepository.w("[Tun] Skipping package $pkg: ${e.message}")
-                        }
-                    }
-                LogRepository.i("[Tun] Per-app mode: $added apps routed through VPN, rest bypassed")
+
+            if (config.tunnelAllApps) {
+                try { b.addDisallowedApplication(packageName) } catch (_: Exception) {}
+                try { b.addDisallowedApplication(applicationContext.packageName) } catch (_: Exception) {}
+
+                val bypassPackages = config.excludedPackages
+                for (pkg in bypassPackages) {
+                    val cleanPkg = pkg.trim()
+                    if (cleanPkg.isEmpty() || cleanPkg == packageName || cleanPkg == applicationContext.packageName) continue
+                    if (config.blockedPackages.contains(cleanPkg)) continue
+                    try { b.addDisallowedApplication(cleanPkg) } catch (_: Exception) {}
+                }
             } else {
-                try { builder.addDisallowedApplication(packageName) } catch (_: Exception) {}
-                try {
-                    val pm = packageManager
-                    val allPkgs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        pm.getInstalledApplications(PackageManager.ApplicationInfoFlags.of(PackageManager.GET_META_DATA.toLong()))
-                    } else {
-                        @Suppress("DEPRECATION") pm.getInstalledApplications(PackageManager.GET_META_DATA)
-                    }
-                    var disallowed = 0
-                    for (app in allPkgs) {
-                        val pkg = app.packageName
-                        if (pkg == packageName || config.blockedPackages.contains(pkg)) continue
-                        try {
-                            builder.addDisallowedApplication(pkg)
-                            disallowed++
-                        } catch (_: Exception) {}
-                    }
-                    LogRepository.i("[Tun] Per-app mode: 0 tunneled, $disallowed apps bypassed")
-                } catch (e: Exception) {
-                    LogRepository.w("[Tun] Failed to enumerate apps for all-bypass: ${e.message}")
+                if (config.tunneledPackages.isNotEmpty() || config.blockedPackages.isNotEmpty()) {
+                    (config.tunneledPackages + config.blockedPackages)
+                        .asSequence()
+                        .filterNot { it == packageName || it == applicationContext.packageName }
+                        .forEach { pkg ->
+                            try { b.addAllowedApplication(pkg.trim()) } catch (_: Exception) {}
+                        }
+                } else {
+                    try { b.addDisallowedApplication(packageName) } catch (_: Exception) {}
+                    try {
+                        val pm = packageManager
+                        val allPkgs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            pm.getInstalledApplications(PackageManager.ApplicationInfoFlags.of(PackageManager.GET_META_DATA.toLong()))
+                        } else {
+                            @Suppress("DEPRECATION") pm.getInstalledApplications(PackageManager.GET_META_DATA)
+                        }
+                        for (app in allPkgs) {
+                            val pkg = app.packageName
+                            if (pkg == packageName || config.blockedPackages.contains(pkg)) continue
+                            try { b.addDisallowedApplication(pkg) } catch (_: Exception) {}
+                        }
+                    } catch (_: Exception) {}
                 }
             }
+            return b
         }
 
-        vpnInterface = builder.establish()
+        val supportsIpv6 = config.effectiveIpMode() == AetherIpMode.DUAL || config.effectiveIpMode() == AetherIpMode.IPV6 || config.ipv6Leak
+        var pfd: ParcelFileDescriptor? = null
+        if (supportsIpv6 && effectiveMtu >= 1280) {
+            try {
+                pfd = buildVpn(includeIpv6 = true).establish()
+            } catch (e: Exception) {
+                LogRepository.w("[Tun] Dual-stack TUN establish failed (${e.message}); falling back to IPv4-only TUN")
+            }
+        }
+        if (pfd == null) {
+            pfd = buildVpn(includeIpv6 = false).establish()
+        }
+
+        vpnInterface = pfd
         if (vpnInterface == null) {
             val prep = VpnService.prepare(this@AetherVpnService)
             LogRepository.e("[Tun] [attempt=$attemptId] Failed: builder.establish() returned null prepare=${prep != null}")
@@ -711,7 +700,7 @@ class AetherVpnService : VpnService() {
                 val target = "$targetHost:$targetPort"
                 SocksGate.setReady(SocksReadiness.PROBED_OK)
 
-                val maxSafeMtu = if (cfg.exitNodeMode == ExitNodeMode.CUSTOM_WG) 1120 else 1280
+                val maxSafeMtu = 1280
                 val effectiveMtu = maxSafeMtu.coerceAtMost(cfg.mtu.coerceIn(576, 9000))
 
                 if ((lastHevUpstream != target || shouldRefreshExit) && hevEngine != null && vpnInterface != null) {
@@ -807,7 +796,7 @@ class AetherVpnService : VpnService() {
         val hevSettings = switchHevSettings ?: return
         delay(300.milliseconds)
         val newEngine = HevTun2SocksEngine()
-        val maxSafeMtu = if (cfg.exitNodeMode == ExitNodeMode.CUSTOM_WG) 1120 else 1280
+        val maxSafeMtu = 1280
         val effectiveMtu = maxSafeMtu.coerceAtMost(cfg.mtu.coerceIn(576, 9000))
         val ok = newEngine.start(descriptor, host, port, effectiveMtu, activeAttemptId.get(), hevSettings, cfg.hevUdpMode)
         stateMutex.withLock {

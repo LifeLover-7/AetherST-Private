@@ -306,9 +306,7 @@ class AetherProcessRunner(private val context: PlatformContext) {
 
         val finalOutboundTag = when {
             config.exitNodeMode == ExitNodeMode.CUSTOM_WG && hasProtonWg -> "proton-out"
-            config.exitNodeMode == ExitNodeMode.FIREFOX_VPN && config.firefoxVpnToken.isNotBlank() -> "firefox-out"
             config.exitNodeMode == ExitNodeMode.CUSTOM_SOCKS5 && config.customSocks5Host.isNotBlank() -> "custom-socks-out"
-            hasProtonWg && config.exitNodeMode == ExitNodeMode.CUSTOM_WG -> "proton-out"
             else -> "warp-out"
         }
 
@@ -367,36 +365,6 @@ class AetherProcessRunner(private val context: PlatformContext) {
         }
 
         val extraOutbounds = mutableListOf<String>()
-        if (config.exitNodeMode == ExitNodeMode.FIREFOX_VPN && config.firefoxVpnToken.isNotBlank()) {
-            val jwt = runCatching {
-                FirefoxVpnExitTunnel.resolveLiveProxyPassJwt(config.firefoxVpnToken, "127.0.0.1", 0)
-            }.getOrNull() ?: config.firefoxVpnToken.trim()
-            val ffEdge = FirefoxVpnExitTunnel.resolveCountryExitCandidates(config.firefoxVpnCountry, "127.0.0.1", 0).first()
-            val authVal = if (jwt.startsWith("ProxyPass ", ignoreCase = true) || jwt.startsWith("Bearer ", ignoreCase = true)) {
-                jwt
-            } else {
-                "ProxyPass $jwt"
-            }
-            extraOutbounds.add(
-                """
-                {
-                  "type": "http",
-                  "tag": "firefox-out",
-                  "detour": "warp-out",
-                  "server": "${ffEdge.host}",
-                  "server_port": ${ffEdge.port},
-                  "tls": {
-                    "enabled": true,
-                    "server_name": "${ffEdge.host}"
-                  },
-                  "headers": {
-                    "Proxy-Authorization": "$authVal",
-                    "User-Agent": "MozillaVPN/2.35.0 (sys:linux; iap:true)"
-                  }
-                }
-                """.trimIndent()
-            )
-        }
         if (config.exitNodeMode == ExitNodeMode.CUSTOM_SOCKS5 && config.customSocks5Host.isNotBlank()) {
             extraOutbounds.add(
                 """
@@ -417,7 +385,34 @@ class AetherProcessRunner(private val context: PlatformContext) {
             ",\n    " + extraOutbounds.joinToString(",\n    ")
         } else ""
 
+        val routeRules = mutableListOf<String>()
+        routeRules.add(
+            """
+            {
+              "domain_suffix": [
+                "mozilla.org",
+                "firefox.com",
+                "fastly-masque.net"
+              ],
+              "outbound": "warp-out"
+            }
+            """.trimIndent()
+        )
+        if (hasProtonWg) {
+            routeRules.add(
+                """
+                {
+                  "inbound": [
+                    "socks-wg-exit-in"
+                  ],
+                  "outbound": "proton-out"
+                }
+                """.trimIndent()
+            )
+        }
+
         val logLevel = if (config.coreLogLevel == AetherLogLevel.DEBUG) "debug" else "info"
+        val autoDetect = if (includeTunInbound) "\"auto_detect_interface\": true,\n    " else ""
 
         return """
 {
@@ -429,13 +424,19 @@ class AetherProcessRunner(private val context: PlatformContext) {
     "servers": [
       {
         "tag": "dns-remote",
-        "address": "tcp://1.1.1.1",
-        "detour": "$finalOutboundTag"
+        "address": "1.1.1.1",
+        "detour": "warp-out"
       },
       {
         "tag": "dns-direct",
         "address": "local",
         "detour": "direct"
+      }
+    ],
+    "rules": [
+      {
+        "outbound": ["direct", "warp-out"],
+        "server": "dns-direct"
       }
     ],
     "final": "dns-remote"
@@ -479,7 +480,12 @@ class AetherProcessRunner(private val context: PlatformContext) {
       "tag": "block"
     }
   ],
-  ${if (includeTunInbound) "\"route\": {\n    \"auto_detect_interface\": true,\n    \"final\": \"$finalOutboundTag\"\n  }" else "\"route\": {\n    \"final\": \"$finalOutboundTag\"\n  }"}
+  "route": {
+    ${autoDetect}"rules": [
+      ${routeRules.joinToString(",\n      ")}
+    ],
+    "final": "$finalOutboundTag"
+  }
 }
         """.trimIndent()
     }
