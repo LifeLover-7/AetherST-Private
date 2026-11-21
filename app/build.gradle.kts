@@ -5,6 +5,86 @@ plugins {
   id("org.jetbrains.kotlin.plugin.serialization") version "2.1.0"
 }
 
+run {
+  val legacyBridge = File(projectDir, "src/main/java/io/github/immaghzbad/aetherst/core/SocksTunBridge.kt")
+  if (legacyBridge.exists()) {
+    legacyBridge.delete()
+  }
+  val dupRelPaths = listOf(
+    "composeApp/src/commonMain/kotlin/io/github/immaghzbad/aetherst/ui/DashboardScreen.kt",
+    "composeApp/src/commonMain/kotlin/io/github/immaghzbad/aetherst/ui/FirefoxVpnDialog.kt",
+    "composeApp/src/commonMain/kotlin/io/github/immaghzbad/aetherst/shared/core/AetherProcessRunner.kt",
+    "composeApp/src/desktopMain/kotlin/io/github/immaghzbad/aetherst/shared/core/ConnectionController.desktop.kt",
+    "composeApp/src/commonMain/kotlin/io/github/immaghzbad/aetherst/ui/ProtonVpnWebView.kt",
+    "composeApp/src/androidMain/kotlin/io/github/immaghzbad/aetherst/ui/ProtonVpnWebView.android.kt",
+    "composeApp/src/desktopMain/kotlin/io/github/immaghzbad/aetherst/ui/ProtonVpnWebView.desktop.kt"
+  )
+  for (rel in dupRelPaths) {
+    val f = File(rootProject.projectDir, rel)
+    if (f.exists()) f.delete()
+  }
+
+  val jniDir = File(projectDir, "src/main/jniLibs/arm64-v8a")
+  jniDir.mkdirs()
+  val targetSo = File(jniDir, "libsing-box.so")
+  if (!targetSo.exists() || targetSo.length() < 1024 * 1024) {
+    try {
+      val url = java.net.URI("https://github.com/SagerNet/sing-box/releases/download/v1.14.4/sing-box-1.14.4-android-arm64.tar.gz").toURL()
+      val conn = (url.openConnection() as java.net.HttpURLConnection).apply {
+        connectTimeout = 20000
+        readTimeout = 60000
+        instanceFollowRedirects = true
+      }
+      java.util.zip.GZIPInputStream(conn.inputStream).use { gz ->
+        val hdr = ByteArray(512)
+        fun readExact(buf: ByteArray, len: Int): Int {
+          var total = 0
+          while (total < len) {
+            val n = gz.read(buf, total, len - total)
+            if (n <= 0) break
+            total += n
+          }
+          return total
+        }
+        while (readExact(hdr, 512) == 512) {
+          if (hdr.all { it == 0.toByte() }) break
+          val nameEnd = hdr.indexOfFirst { it == 0.toByte() }.let { if (it in 0..100) it else 100 }
+          val entryName = String(hdr, 0, nameEnd, Charsets.UTF_8)
+          val sizeRaw = String(hdr, 124, 12, Charsets.UTF_8).substringBefore('\u0000').trim()
+          val entrySize = sizeRaw.toLongOrNull(8) ?: 0L
+          val typeFlag = hdr[156].toInt().toChar()
+          if ((typeFlag == '0' || typeFlag == '\u0000') && entryName.endsWith("/sing-box") && entrySize > 1024 * 1024) {
+            targetSo.outputStream().use { out ->
+              val buf = ByteArray(32768)
+              var remaining = entrySize
+              while (remaining > 0) {
+                val toRead = minOf(buf.size.toLong(), remaining).toInt()
+                val n = gz.read(buf, 0, toRead)
+                if (n <= 0) break
+                out.write(buf, 0, n)
+                remaining -= n
+              }
+            }
+            targetSo.setExecutable(true, false)
+            break
+          } else {
+            var skipRem = ((entrySize + 511L) / 512L) * 512L
+            val skipBuf = ByteArray(8192)
+            while (skipRem > 0) {
+              val toRead = minOf(skipBuf.size.toLong(), skipRem).toInt()
+              val n = gz.read(skipBuf, 0, toRead)
+              if (n <= 0) break
+              skipRem -= n
+            }
+          }
+        }
+      }
+    } catch (e: Exception) {
+      println("Sing-box v1.14.4 bundle notice: ${e.message}")
+    }
+  }
+}
+
 android {
   namespace = "io.github.immaghzbad.aetherst"
   compileSdk = 36
@@ -13,8 +93,8 @@ android {
     applicationId = "io.github.immaghzbad.aetherst"
     minSdk = 26
     targetSdk = 35
-    versionCode = 26
-    versionName = "2.1.5"
+    versionCode = 27
+    versionName = "2.2.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -133,40 +213,4 @@ dependencies {
   androidTestImplementation(libs.androidx.runner)
   debugImplementation(libs.androidx.compose.ui.test.manifest)
   debugImplementation(libs.androidx.compose.ui.tooling)
-}
-
-tasks.register("prepareSingBox114") {
-  doLast {
-    val legacyBridge = file("src/main/java/io/github/immaghzbad/aetherst/core/SocksTunBridge.kt")
-    if (legacyBridge.exists()) {
-      legacyBridge.delete()
-      println("==> Deleted legacy SocksTunBridge.kt")
-    }
-    val jniDir = file("src/main/jniLibs/arm64-v8a")
-    jniDir.mkdirs()
-    val targetSo = File(jniDir, "libsing-box.so")
-    if (!targetSo.exists() || targetSo.length() < 1024 * 1024) {
-      println("==> Downloading official Sing-box v1.14.4 Android arm64 binary...")
-      try {
-        val pb = ProcessBuilder(
-          "sh", "-c",
-          "curl -L -sS https://github.com/SagerNet/sing-box/releases/download/v1.14.4/sing-box-1.14.4-android-arm64.tar.gz -o sb114.tar.gz && " +
-          "tar -xzf sb114.tar.gz && " +
-          "cp sing-box-1.14.4-android-arm64/sing-box src/main/jniLibs/arm64-v8a/libsing-box.so && " +
-          "chmod 755 src/main/jniLibs/arm64-v8a/libsing-box.so && " +
-          "rm -rf sb114.tar.gz sing-box-1.14.4-android-arm64"
-        )
-        pb.directory(projectDir)
-        pb.inheritIO()
-        val code = pb.start().waitFor()
-        println("==> Sing-box v1.14.4 bundle result code: $code (size=${targetSo.length()})")
-      } catch (e: Exception) {
-        println("==> Sing-box v1.14.4 download warning: ${e.message}")
-      }
-    }
-  }
-}
-
-tasks.matching { it.name == "preBuild" }.configureEach {
-  dependsOn("prepareSingBox114")
 }
