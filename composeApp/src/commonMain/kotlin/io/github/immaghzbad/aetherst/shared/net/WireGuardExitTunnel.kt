@@ -249,15 +249,13 @@ class WireGuardExitTunnel(
             it.matches(Regex("""^\d{1,3}(\.\d{1,3}){3}$"""))
         } ?: "10.2.0.1"
 
-        val keepaliveProp = if (includeKeepaliveField) ",\n              \"keepalive\": 25" else ""
-
         val tunInboundBlock = if (includeTunInbound) {
             """
             {
               "type": "tun",
               "tag": "tun-in",
               "interface_name": "aether-tun0",
-              "inet4_address": "172.19.0.1/30",
+              "address": ["172.19.0.1/30"],
               "mtu": 1120,
               "auto_route": true,
               "strict_route": true,
@@ -313,7 +311,7 @@ class WireGuardExitTunnel(
               "private_key": "${warpIdentity.privateKey}",
               "peer_public_key": "${warpIdentity.publicKey}",
               "reserved": [${warpIdentity.reserved.joinToString(", ")}],
-              "mtu": 1280$keepaliveProp
+              "mtu": 1280
             },
             {
               "type": "wireguard",
@@ -324,17 +322,14 @@ class WireGuardExitTunnel(
               "local_address": [${localAddresses.joinToString(", ")}],
               "private_key": "$privateKey",
               "peer_public_key": "$publicKey",
-              "mtu": $mtu$keepaliveProp
+              "mtu": $mtu
             },
             {
               "type": "direct",
               "tag": "direct"
             }
           ],
-          "route": {
-            "auto_detect_interface": true,
-            "final": "proton-out"
-          }
+          ${if (includeTunInbound) "\"route\": {\n            \"auto_detect_interface\": true,\n            \"final\": \"proton-out\"\n          }" else "\"route\": {\n            \"final\": \"proton-out\"\n          }"}
         }
         """.trimIndent()
     }

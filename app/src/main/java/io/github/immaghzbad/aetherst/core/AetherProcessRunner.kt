@@ -142,62 +142,26 @@ class AetherProcessRunner(private val context: Context) {
         val warpAccount = resolveOrRegisterWarpAccount(config, workDir)
         val configFile = File(workDir, "config.json")
 
-        // Always write the canonical config.json requested by the architecture:
-        // - Inbound of type "tun" (auto_route: true, strict_route: true, mtu: 1120)
-        // - Outbound 1: "warp-out" (type: "wireguard", mtu: 1280, keepalive: 25)
-        // - Outbound 2: "proton-out" (type: "wireguard", detour: "warp-out", mtu: 1120, keepalive: 25)
+        // On Android, VpnService owns the system TUN interface and routes all device traffic
+        // via HevTun2SocksEngine into Sing-box's local SOCKS5 inbound (127.0.0.1:2021).
+        // Sing-box runs in user-space without TUN/netlink to strictly comply with Android security policy.
         val primaryJson = generateSingBoxConfigJson(
             config = config,
             bindAddress = bindAddress,
             warpAccount = warpAccount,
-            includeTunInbound = true,
-            includeKeepaliveField = true
+            includeTunInbound = false
         )
         configFile.writeText(primaryJson)
         LogRepository.i("Generated Sing-box config.json (${configFile.absolutePath})", "SingBoxCore")
 
-        val needFallbackKeepalive = AtomicBoolean(false)
-        val needFallbackNoTun = AtomicBoolean(false)
-
-        val exitOk = executeSingBoxProcess(
+        executeSingBoxProcess(
             binaryPath = binaryFile.absolutePath,
             configPath = configFile.absolutePath,
             workDir = workDir,
             attemptId = attemptId,
-            onUnknownKeepalive = { needFallbackKeepalive.set(true) },
-            onTunPermissionDenied = { needFallbackNoTun.set(true) }
+            onUnknownKeepalive = {},
+            onTunPermissionDenied = {}
         )
-
-        if (currentAttemptId.get() != attemptId) return@coroutineScope true
-
-        // On non-root Android, VpnService owns the TUN fd (fed via HevTun2SocksEngine into sing-box's socks-in),
-        // or if the sing-box binary uses strict JSON decoding without "keepalive" on legacy wireguard outbounds,
-        // automatically launch with the runtime-compatible profile while preserving config.json on disk.
-        if (!exitOk && (needFallbackKeepalive.get() || needFallbackNoTun.get())) {
-            val runtimeFile = File(workDir, "config-runtime.json")
-            val runtimeJson = generateSingBoxConfigJson(
-                config = config,
-                bindAddress = bindAddress,
-                warpAccount = warpAccount,
-                includeTunInbound = !needFallbackNoTun.get(),
-                includeKeepaliveField = !needFallbackKeepalive.get()
-            )
-            runtimeFile.writeText(runtimeJson)
-            LogRepository.i(
-                "Launching Sing-box with Android VpnService runtime profile (tun=${!needFallbackNoTun.get()}, strictSchema=${needFallbackKeepalive.get()})",
-                "SingBoxCore"
-            )
-            return@coroutineScope executeSingBoxProcess(
-                binaryPath = binaryFile.absolutePath,
-                configPath = runtimeFile.absolutePath,
-                workDir = workDir,
-                attemptId = attemptId,
-                onUnknownKeepalive = {},
-                onTunPermissionDenied = {}
-            )
-        }
-
-        exitOk
     }
 
     private suspend fun executeSingBoxProcess(
@@ -321,8 +285,7 @@ class AetherProcessRunner(private val context: Context) {
         config: AetherConfig,
         bindAddress: String,
         warpAccount: WarpAccount,
-        includeTunInbound: Boolean = true,
-        includeKeepaliveField: Boolean = true
+        includeTunInbound: Boolean = false
     ): String {
         val socksHost = bindAddress.substringBefore(':').ifBlank { "127.0.0.1" }
         val socksPort = bindAddress.substringAfter(':', "2021").toIntOrNull() ?: 2021
@@ -356,8 +319,6 @@ class AetherProcessRunner(private val context: Context) {
             else -> "warp-out"
         }
 
-        val keepaliveProp = if (includeKeepaliveField) ",\n      \"keepalive\": 25" else ""
-
         val inboundsList = mutableListOf<String>()
         if (includeTunInbound) {
             inboundsList.add(
@@ -366,7 +327,7 @@ class AetherProcessRunner(private val context: Context) {
                   "type": "tun",
                   "tag": "tun-in",
                   "interface_name": "aether-tun0",
-                  "inet4_address": "172.19.0.1/30",
+                  "address": ["172.19.0.1/30"],
                   "mtu": 1120,
                   "auto_route": true,
                   "strict_route": true,
@@ -501,7 +462,7 @@ class AetherProcessRunner(private val context: Context) {
       "private_key": "${warpAccount.privateKey}",
       "peer_public_key": "${warpAccount.peerPublicKey}",
       "reserved": [${warpAccount.reserved.joinToString(", ")}],
-      "mtu": 1280$keepaliveProp
+      "mtu": 1280
     },
     {
       "type": "wireguard",
@@ -514,7 +475,7 @@ class AetherProcessRunner(private val context: Context) {
       ],
       "private_key": "$protonPrivKey",
       "peer_public_key": "$protonPubKey",
-      "mtu": 1120$keepaliveProp
+      "mtu": 1120
     }$extraOutboundBlock,
     {
       "type": "direct",
@@ -525,10 +486,7 @@ class AetherProcessRunner(private val context: Context) {
       "tag": "block"
     }
   ],
-  "route": {
-    "auto_detect_interface": true,
-    "final": "$finalOutboundTag"
-  }
+  ${if (includeTunInbound) "\"route\": {\n    \"auto_detect_interface\": true,\n    \"final\": \"$finalOutboundTag\"\n  }" else "\"route\": {\n    \"final\": \"$finalOutboundTag\"\n  }"}
 }
         """.trimIndent()
     }

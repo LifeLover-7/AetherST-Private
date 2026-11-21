@@ -477,7 +477,16 @@ private fun ConnectionPage(
             )
             if (config.connectionMode == ConnectionMode.TUNNEL) {
                 AppDivider()
-                IosPickerRow(icon = Icons.Default.VpnLock, iconBg = AppPalette.accentVariant, title = strings.TUNNEL_ENGINE, value = config.tunnelEngine.displayName, options = TunnelEngine.entries.map { it.displayName }, onOptionSelected = { onUpdateTunnelEngine(TunnelEngine.entries[it]) })
+                val engineOptions = TunnelEngine.entries.filter { it != TunnelEngine.SOCKS_TUN_BRIDGE }
+                val currentEngine = if (config.tunnelEngine == TunnelEngine.SOCKS_TUN_BRIDGE) TunnelEngine.HEV_TUN2SOCKS else config.tunnelEngine
+                IosPickerRow(
+                    icon = Icons.Default.VpnLock,
+                    iconBg = AppPalette.accentVariant,
+                    title = strings.TUNNEL_ENGINE,
+                    value = currentEngine.displayName,
+                    options = engineOptions.map { it.displayName },
+                    onOptionSelected = { onUpdateTunnelEngine(engineOptions[it]) }
+                )
                 AppDivider()
                 IosSwitchRow(icon = Icons.Default.AllInclusive, iconBg = IosActiveBlue, title = strings.TUNNEL_WHOLE_DEVICE, subtitle = strings.TUNNEL_WHOLE_DEVICE_SUB, checked = config.tunnelAllApps, onCheckedChange = { onUpdateConfig(config.copy(tunnelAllApps = it)) }, testTag = "switch_tunnel_all")
                 AppDivider()

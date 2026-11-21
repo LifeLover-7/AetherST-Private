@@ -73,8 +73,10 @@ enum class AetherLogLevel(val displayName: String, val rawValue: String) {
 
 @Serializable
 enum class TunnelEngine(val displayName: String) {
-    HEV_TUN2SOCKS("HEV Tun2Socks"),
-    SOCKS_TUN_BRIDGE("SocksTunBridge")
+    HEV_TUN2SOCKS("HEV Tun2Socks (Sing-box Core)"),
+    SING_BOX("Sing-box Native Data-Plane"),
+    @Deprecated("Legacy custom bridge removed in favor of native Sing-box Core")
+    SOCKS_TUN_BRIDGE("SocksTunBridge (Deprecated)")
 }
 
 @Serializable

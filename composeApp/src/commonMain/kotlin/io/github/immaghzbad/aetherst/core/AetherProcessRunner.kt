@@ -134,14 +134,11 @@ class AetherProcessRunner(private val context: PlatformContext) {
             config = config,
             bindAddress = bindAddress,
             warpAccount = warpAccount,
-            includeTunInbound = true,
-            includeKeepaliveField = true
+            includeTunInbound = (config.connectionMode == ConnectionMode.TUNNEL)
         )
         configFile.writeText(primaryJson)
         LogRepository.i("Generated Sing-box config.json (${configFile.absolutePath})", "SingBoxCore")
 
-        // First attempt: execute sing-box with the primary config.json
-        val needFallbackKeepalive = AtomicBoolean(false)
         val needFallbackNoTun = AtomicBoolean(false)
 
         val exitOk = executeSingBoxProcess(
@@ -149,27 +146,23 @@ class AetherProcessRunner(private val context: PlatformContext) {
             configPath = configFile.absolutePath,
             workDir = workDir,
             attemptId = attemptId,
-            onUnknownKeepalive = { needFallbackKeepalive.set(true) },
+            onUnknownKeepalive = {},
             onTunPermissionDenied = { needFallbackNoTun.set(true) }
         )
 
         if (currentAttemptId.get() != attemptId) return@coroutineScope true
 
-        // If the bundled sing-box binary rejected "keepalive" in its strict Go struct decoder
-        // or lacked root/admin privilege for the internal tun interface, retry immediately with
-        // the runtime-adapted JSON while keeping config.json intact on disk.
-        if (!exitOk && (needFallbackKeepalive.get() || needFallbackNoTun.get())) {
+        if (!exitOk && needFallbackNoTun.get()) {
             val runtimeFile = File(workDir, "config-runtime.json")
             val runtimeJson = generateSingBoxConfigJson(
                 config = config,
                 bindAddress = bindAddress,
                 warpAccount = warpAccount,
-                includeTunInbound = !needFallbackNoTun.get(),
-                includeKeepaliveField = !needFallbackKeepalive.get()
+                includeTunInbound = false
             )
             runtimeFile.writeText(runtimeJson)
             LogRepository.i(
-                "Retrying Sing-box with runtime profile (tun=${!needFallbackNoTun.get()}, strictSchema=${needFallbackKeepalive.get()})",
+                "Retrying Sing-box with user-space runtime profile (tun=false)",
                 "SingBoxCore"
             )
             return@coroutineScope executeSingBoxProcess(
@@ -285,8 +278,7 @@ class AetherProcessRunner(private val context: PlatformContext) {
         config: AetherConfig,
         bindAddress: String,
         warpAccount: WarpAccount,
-        includeTunInbound: Boolean = true,
-        includeKeepaliveField: Boolean = true
+        includeTunInbound: Boolean = false
     ): String {
         val socksHost = bindAddress.substringBefore(':').ifBlank { "127.0.0.1" }
         val socksPort = bindAddress.substringAfter(':', "2021").toIntOrNull() ?: 2021
@@ -320,8 +312,6 @@ class AetherProcessRunner(private val context: PlatformContext) {
             else -> "warp-out"
         }
 
-        val keepaliveProp = if (includeKeepaliveField) ",\n      \"keepalive\": 25" else ""
-
         val inboundsList = mutableListOf<String>()
         if (includeTunInbound) {
             inboundsList.add(
@@ -330,7 +320,7 @@ class AetherProcessRunner(private val context: PlatformContext) {
                   "type": "tun",
                   "tag": "tun-in",
                   "interface_name": "aether-tun0",
-                  "inet4_address": "172.19.0.1/30",
+                  "address": ["172.19.0.1/30"],
                   "mtu": 1120,
                   "auto_route": true,
                   "strict_route": true,
@@ -465,7 +455,7 @@ class AetherProcessRunner(private val context: PlatformContext) {
       "private_key": "${warpAccount.privateKey}",
       "peer_public_key": "${warpAccount.peerPublicKey}",
       "reserved": [${warpAccount.reserved.joinToString(", ")}],
-      "mtu": 1280$keepaliveProp
+      "mtu": 1280
     },
     {
       "type": "wireguard",
@@ -478,7 +468,7 @@ class AetherProcessRunner(private val context: PlatformContext) {
       ],
       "private_key": "$protonPrivKey",
       "peer_public_key": "$protonPubKey",
-      "mtu": 1120$keepaliveProp
+      "mtu": 1120
     }$extraOutboundBlock,
     {
       "type": "direct",
@@ -489,10 +479,7 @@ class AetherProcessRunner(private val context: PlatformContext) {
       "tag": "block"
     }
   ],
-  "route": {
-    "auto_detect_interface": true,
-    "final": "$finalOutboundTag"
-  }
+  ${if (includeTunInbound) "\"route\": {\n    \"auto_detect_interface\": true,\n    \"final\": \"$finalOutboundTag\"\n  }" else "\"route\": {\n    \"final\": \"$finalOutboundTag\"\n  }"}
 }
         """.trimIndent()
     }
