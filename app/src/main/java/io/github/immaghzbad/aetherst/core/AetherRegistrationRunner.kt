@@ -122,7 +122,7 @@ class AetherRegistrationRunner(private val context: Context) {
             var validated = false
 
             BufferedReader(InputStreamReader(proc!!.inputStream)).use { reader ->
-                var line: String?
+                var line: String? = null
                 while (currentAttemptId.get() == attemptId) {
                     line = try {
                         reader.readLine()

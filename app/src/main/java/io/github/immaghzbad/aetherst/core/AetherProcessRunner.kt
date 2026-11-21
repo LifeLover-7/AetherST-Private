@@ -227,7 +227,7 @@ class AetherProcessRunner(private val context: Context) {
             updateState(ConnectionStatus.VALIDATING, attemptId)
 
             BufferedReader(InputStreamReader(proc!!.inputStream)).use { reader ->
-                var line: String?
+                var line: String? = null
                 while (currentCoroutineContext().isActive && (currentAttemptId.get() == attemptId)) {
                     line = try {
                         reader.readLine()

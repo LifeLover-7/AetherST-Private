@@ -192,9 +192,8 @@ class WireGuardExitTunnel(
             logThread = Thread({
                 try {
                     BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
-                        var line: String?
-                        while (proc.isAlive && reader.readLine().also { line = it } != null) {
-                            val l = line ?: break
+                        while (proc.isAlive) {
+                            val l = reader.readLine() ?: break
                             if (l.contains("ERROR", ignoreCase = true) || l.contains("FATAL", ignoreCase = true)) {
                                 LogRepository.e("[sing-box] $l", "sing-box")
                             } else {

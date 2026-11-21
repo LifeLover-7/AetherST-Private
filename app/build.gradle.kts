@@ -1,3 +1,8 @@
+import java.io.File
+import java.net.URI
+import java.net.HttpURLConnection
+import java.util.zip.GZIPInputStream
+
 plugins {
   alias(libs.plugins.android.application)
   alias(libs.plugins.kotlin.android)
@@ -29,13 +34,13 @@ run {
   val targetSo = File(jniDir, "libsing-box.so")
   if (!targetSo.exists() || targetSo.length() < 1024 * 1024) {
     try {
-      val url = java.net.URI("https://github.com/SagerNet/sing-box/releases/download/v1.14.4/sing-box-1.14.4-android-arm64.tar.gz").toURL()
-      val conn = (url.openConnection() as java.net.HttpURLConnection).apply {
+      val url = URI("https://github.com/SagerNet/sing-box/releases/download/v1.14.4/sing-box-1.14.4-android-arm64.tar.gz").toURL()
+      val conn = (url.openConnection() as HttpURLConnection).apply {
         connectTimeout = 20000
         readTimeout = 60000
         instanceFollowRedirects = true
       }
-      java.util.zip.GZIPInputStream(conn.inputStream).use { gz ->
+      GZIPInputStream(conn.inputStream).use { gz ->
         val hdr = ByteArray(512)
         fun readExact(buf: ByteArray, len: Int): Int {
           var total = 0

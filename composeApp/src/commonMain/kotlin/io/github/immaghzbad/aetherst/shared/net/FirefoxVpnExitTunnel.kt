@@ -189,9 +189,9 @@ class FirefoxVpnExitTunnel(
             logThread = Thread({
                 try {
                     BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
-                        var line: String?
-                        while (proc.isAlive && reader.readLine().also { line = it } != null) {
-                            LogRepository.i("[sing-box-ff] ${line ?: break}", "FirefoxVpn")
+                        while (proc.isAlive) {
+                            val line = reader.readLine() ?: break
+                            LogRepository.i("[sing-box-ff] $line", "FirefoxVpn")
                         }
                     }
                 } catch (_: Exception) {}
