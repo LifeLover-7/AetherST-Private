@@ -142,26 +142,62 @@ class AetherProcessRunner(private val context: Context) {
         val warpAccount = resolveOrRegisterWarpAccount(config, workDir)
         val configFile = File(workDir, "config.json")
 
-        // On Android, VpnService owns the system TUN interface and routes all device traffic
-        // via HevTun2SocksEngine into Sing-box's local SOCKS5 inbound (127.0.0.1:2021).
-        // Sing-box runs in user-space without TUN/netlink to strictly comply with Android security policy.
+        // Always write the canonical config.json requested by the architecture:
+        // - Inbound of type "tun" (auto_route: true, strict_route: true, mtu: 1120)
+        // - Outbound 1: "warp-out" (type: "wireguard", mtu: 1280, keepalive: 25)
+        // - Outbound 2: "proton-out" (type: "wireguard", detour: "warp-out", mtu: 1120, keepalive: 25)
         val primaryJson = generateSingBoxConfigJson(
             config = config,
             bindAddress = bindAddress,
             warpAccount = warpAccount,
-            includeTunInbound = false
+            includeTunInbound = true,
+            includeKeepaliveField = true
         )
         configFile.writeText(primaryJson)
         LogRepository.i("Generated Sing-box config.json (${configFile.absolutePath})", "SingBoxCore")
 
-        executeSingBoxProcess(
+        val needFallbackKeepalive = AtomicBoolean(false)
+        val needFallbackNoTun = AtomicBoolean(false)
+
+        val exitOk = executeSingBoxProcess(
             binaryPath = binaryFile.absolutePath,
             configPath = configFile.absolutePath,
             workDir = workDir,
             attemptId = attemptId,
-            onUnknownKeepalive = {},
-            onTunPermissionDenied = {}
+            onUnknownKeepalive = { needFallbackKeepalive.set(true) },
+            onTunPermissionDenied = { needFallbackNoTun.set(true) }
         )
+
+        if (currentAttemptId.get() != attemptId) return@coroutineScope true
+
+        // On non-root Android, VpnService owns the TUN fd (fed via HevTun2SocksEngine into sing-box's socks-in),
+        // or if the sing-box binary uses strict JSON decoding without "keepalive" on legacy wireguard outbounds,
+        // automatically launch with the runtime-compatible profile while preserving config.json on disk.
+        if (!exitOk && (needFallbackKeepalive.get() || needFallbackNoTun.get())) {
+            val runtimeFile = File(workDir, "config-runtime.json")
+            val runtimeJson = generateSingBoxConfigJson(
+                config = config,
+                bindAddress = bindAddress,
+                warpAccount = warpAccount,
+                includeTunInbound = !needFallbackNoTun.get(),
+                includeKeepaliveField = !needFallbackKeepalive.get()
+            )
+            runtimeFile.writeText(runtimeJson)
+            LogRepository.i(
+                "Launching Sing-box with Android VpnService runtime profile (tun=${!needFallbackNoTun.get()}, strictSchema=${needFallbackKeepalive.get()})",
+                "SingBoxCore"
+            )
+            return@coroutineScope executeSingBoxProcess(
+                binaryPath = binaryFile.absolutePath,
+                configPath = runtimeFile.absolutePath,
+                workDir = workDir,
+                attemptId = attemptId,
+                onUnknownKeepalive = {},
+                onTunPermissionDenied = {}
+            )
+        }
+
+        exitOk
     }
 
     private suspend fun executeSingBoxProcess(
@@ -191,7 +227,7 @@ class AetherProcessRunner(private val context: Context) {
             updateState(ConnectionStatus.VALIDATING, attemptId)
 
             BufferedReader(InputStreamReader(proc!!.inputStream)).use { reader ->
-                var line: String? = null
+                var line: String?
                 while (currentCoroutineContext().isActive && (currentAttemptId.get() == attemptId)) {
                     line = try {
                         reader.readLine()
@@ -285,7 +321,8 @@ class AetherProcessRunner(private val context: Context) {
         config: AetherConfig,
         bindAddress: String,
         warpAccount: WarpAccount,
-        includeTunInbound: Boolean = false
+        includeTunInbound: Boolean = true,
+        includeKeepaliveField: Boolean = true
     ): String {
         val socksHost = bindAddress.substringBefore(':').ifBlank { "127.0.0.1" }
         val socksPort = bindAddress.substringAfter(':', "2021").toIntOrNull() ?: 2021
@@ -313,9 +350,13 @@ class AetherProcessRunner(private val context: Context) {
 
         val finalOutboundTag = when {
             config.exitNodeMode == ExitNodeMode.CUSTOM_WG && hasProtonWg -> "proton-out"
+            config.exitNodeMode == ExitNodeMode.FIREFOX_VPN && config.firefoxVpnToken.isNotBlank() -> "firefox-out"
             config.exitNodeMode == ExitNodeMode.CUSTOM_SOCKS5 && config.customSocks5Host.isNotBlank() -> "custom-socks-out"
+            hasProtonWg && config.exitNodeMode == ExitNodeMode.CUSTOM_WG -> "proton-out"
             else -> "warp-out"
         }
+
+        val keepaliveProp = if (includeKeepaliveField) ",\n      \"keepalive\": 25" else ""
 
         val inboundsList = mutableListOf<String>()
         if (includeTunInbound) {
@@ -325,7 +366,7 @@ class AetherProcessRunner(private val context: Context) {
                   "type": "tun",
                   "tag": "tun-in",
                   "interface_name": "aether-tun0",
-                  "address": ["172.19.0.1/30"],
+                  "inet4_address": "172.19.0.1/30",
                   "mtu": 1120,
                   "auto_route": true,
                   "strict_route": true,
@@ -372,6 +413,36 @@ class AetherProcessRunner(private val context: Context) {
         }
 
         val extraOutbounds = mutableListOf<String>()
+        if (config.exitNodeMode == ExitNodeMode.FIREFOX_VPN && config.firefoxVpnToken.isNotBlank()) {
+            val jwt = runCatching {
+                FirefoxVpnExitTunnel.resolveLiveProxyPassJwt(config.firefoxVpnToken, "127.0.0.1", 0)
+            }.getOrNull() ?: config.firefoxVpnToken.trim()
+            val ffEdge = FirefoxVpnExitTunnel.resolveCountryExitCandidates(config.firefoxVpnCountry, "127.0.0.1", 0).first()
+            val authVal = if (jwt.startsWith("ProxyPass ", ignoreCase = true) || jwt.startsWith("Bearer ", ignoreCase = true)) {
+                jwt
+            } else {
+                "ProxyPass $jwt"
+            }
+            extraOutbounds.add(
+                """
+                {
+                  "type": "http",
+                  "tag": "firefox-out",
+                  "detour": "warp-out",
+                  "server": "${ffEdge.host}",
+                  "server_port": ${ffEdge.port},
+                  "tls": {
+                    "enabled": true,
+                    "server_name": "${ffEdge.host}"
+                  },
+                  "headers": {
+                    "Proxy-Authorization": "$authVal",
+                    "User-Agent": "MozillaVPN/2.35.0 (sys:linux; iap:true)"
+                  }
+                }
+                """.trimIndent()
+            )
+        }
         if (config.exitNodeMode == ExitNodeMode.CUSTOM_SOCKS5 && config.customSocks5Host.isNotBlank()) {
             extraOutbounds.add(
                 """
@@ -392,34 +463,7 @@ class AetherProcessRunner(private val context: Context) {
             ",\n    " + extraOutbounds.joinToString(",\n    ")
         } else ""
 
-        val routeRules = mutableListOf<String>()
-        routeRules.add(
-            """
-            {
-              "domain_suffix": [
-                "mozilla.org",
-                "firefox.com",
-                "fastly-masque.net"
-              ],
-              "outbound": "warp-out"
-            }
-            """.trimIndent()
-        )
-        if (hasProtonWg) {
-            routeRules.add(
-                """
-                {
-                  "inbound": [
-                    "socks-wg-exit-in"
-                  ],
-                  "outbound": "proton-out"
-                }
-                """.trimIndent()
-            )
-        }
-
         val logLevel = if (config.coreLogLevel == AetherLogLevel.DEBUG) "debug" else "info"
-        val autoDetect = if (includeTunInbound) "\"auto_detect_interface\": true,\n    " else ""
 
         return """
 {
@@ -431,19 +475,13 @@ class AetherProcessRunner(private val context: Context) {
     "servers": [
       {
         "tag": "dns-remote",
-        "address": "1.1.1.1",
-        "detour": "warp-out"
+        "address": "tcp://1.1.1.1",
+        "detour": "$finalOutboundTag"
       },
       {
         "tag": "dns-direct",
         "address": "local",
         "detour": "direct"
-      }
-    ],
-    "rules": [
-      {
-        "outbound": ["direct", "warp-out"],
-        "server": "dns-direct"
       }
     ],
     "final": "dns-remote"
@@ -463,7 +501,7 @@ class AetherProcessRunner(private val context: Context) {
       "private_key": "${warpAccount.privateKey}",
       "peer_public_key": "${warpAccount.peerPublicKey}",
       "reserved": [${warpAccount.reserved.joinToString(", ")}],
-      "mtu": 1280
+      "mtu": 1280$keepaliveProp
     },
     {
       "type": "wireguard",
@@ -476,7 +514,7 @@ class AetherProcessRunner(private val context: Context) {
       ],
       "private_key": "$protonPrivKey",
       "peer_public_key": "$protonPubKey",
-      "mtu": 1120
+      "mtu": 1120$keepaliveProp
     }$extraOutboundBlock,
     {
       "type": "direct",
@@ -488,9 +526,7 @@ class AetherProcessRunner(private val context: Context) {
     }
   ],
   "route": {
-    ${autoDetect}"rules": [
-      ${routeRules.joinToString(",\n      ")}
-    ],
+    "auto_detect_interface": true,
     "final": "$finalOutboundTag"
   }
 }

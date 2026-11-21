@@ -192,8 +192,9 @@ class WireGuardExitTunnel(
             logThread = Thread({
                 try {
                     BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
-                        while (proc.isAlive) {
-                            val l = reader.readLine() ?: break
+                        var line: String?
+                        while (proc.isAlive && reader.readLine().also { line = it } != null) {
+                            val l = line ?: break
                             if (l.contains("ERROR", ignoreCase = true) || l.contains("FATAL", ignoreCase = true)) {
                                 LogRepository.e("[sing-box] $l", "sing-box")
                             } else {
@@ -249,13 +250,15 @@ class WireGuardExitTunnel(
             it.matches(Regex("""^\d{1,3}(\.\d{1,3}){3}$"""))
         } ?: "10.2.0.1"
 
+        val keepaliveProp = if (includeKeepaliveField) ",\n              \"keepalive\": 25" else ""
+
         val tunInboundBlock = if (includeTunInbound) {
             """
             {
               "type": "tun",
               "tag": "tun-in",
               "interface_name": "aether-tun0",
-              "address": ["172.19.0.1/30"],
+              "inet4_address": "172.19.0.1/30",
               "mtu": 1120,
               "auto_route": true,
               "strict_route": true,
@@ -311,7 +314,7 @@ class WireGuardExitTunnel(
               "private_key": "${warpIdentity.privateKey}",
               "peer_public_key": "${warpIdentity.publicKey}",
               "reserved": [${warpIdentity.reserved.joinToString(", ")}],
-              "mtu": 1280
+              "mtu": 1280$keepaliveProp
             },
             {
               "type": "wireguard",
@@ -322,14 +325,17 @@ class WireGuardExitTunnel(
               "local_address": [${localAddresses.joinToString(", ")}],
               "private_key": "$privateKey",
               "peer_public_key": "$publicKey",
-              "mtu": $mtu
+              "mtu": $mtu$keepaliveProp
             },
             {
               "type": "direct",
               "tag": "direct"
             }
           ],
-          ${if (includeTunInbound) "\"route\": {\n            \"auto_detect_interface\": true,\n            \"final\": \"proton-out\"\n          }" else "\"route\": {\n            \"final\": \"proton-out\"\n          }"}
+          "route": {
+            "auto_detect_interface": true,
+            "final": "proton-out"
+          }
         }
         """.trimIndent()
     }
