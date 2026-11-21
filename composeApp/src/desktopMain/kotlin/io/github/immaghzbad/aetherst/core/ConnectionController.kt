@@ -195,14 +195,14 @@ actual object ConnectionController {
             )
 
             var coreReady = false
-            for (i in 0..100) {
+            for (i in 0..360) {
                 currentCoroutineContext().ensureActive()
                 val currentRunnerStatus = runner.connectionStatus.value
                 val portOpen = probePort("127.0.0.1", coreSocksPort)
                 if (currentRunnerStatus == ConnectionStatus.RUNNING ||
                     currentRunnerStatus == ConnectionStatus.DATAPLANE_VALIDATED ||
                     currentRunnerStatus == ConnectionStatus.SOCKS_READY ||
-                    (i > 15 && portOpen)
+                    (i > 20 && portOpen && effectiveConfig.protocol != AetherProtocol.GOOL && effectiveConfig.protocol != AetherProtocol.MIM)
                 ) {
                     coreReady = true
                     break
@@ -245,13 +245,31 @@ actual object ConnectionController {
                         delay(1000.milliseconds)
                     }
 
+                    if (!psiphonReady) {
+                        LogRepository.w("[Controller] Psiphon over HTTP proxy timed out; retrying direct Psiphon fallback...", "Psiphon")
+                        runCatching { PsiphonController.stop() }
+                        delay(400.milliseconds)
+                        if (PsiphonController.start(context = context, config = effectiveConfig, upstream = null)) {
+                            for (i in 0..20) {
+                                currentCoroutineContext().ensureActive()
+                                if (PsiphonController.isConnected()) {
+                                    psiphonReady = true
+                                    break
+                                }
+                                delay(1000.milliseconds)
+                            }
+                        }
+                    }
                     if (psiphonReady) {
                         effectiveTargetPort = PsiphonController.getPort()
                         isPsiphonActive = true
                         ActiveProxyProvider.psiphonProxyUrl = PsiphonController.getUpstreamProxy()
                         LogRepository.i("[Controller] Psiphon Chain ready! Port: $effectiveTargetPort", "Psiphon")
+                    } else if (effectiveConfig.protocol == AetherProtocol.GOOL || effectiveConfig.protocol == AetherProtocol.MIM) {
+                        LogRepository.w("[Controller] Psiphon unavailable; keeping validated 2-hop ${effectiveConfig.protocol} tunnel active", "Psiphon")
+                        runCatching { PsiphonController.stop() }
                     } else {
-                        throw IllegalStateException("Psiphon exit node connection timed out (30s)")
+                        throw IllegalStateException("Psiphon exit node connection timed out")
                     }
                 } else {
                     throw IllegalStateException("Psiphon exit node failed to launch")
@@ -340,13 +358,7 @@ actual object ConnectionController {
             activeTargetPort = effectiveTargetPort
 
             if (effectiveConfig.connectionMode == ConnectionMode.TUNNEL) {
-                // Only start external TunHelper if Sing-box fell back to config-runtime.json without its built-in tun inbound
-                val singBoxOwnsTun = !File(workDir, "config-runtime.json").exists()
-                if (singBoxOwnsTun) {
-                    LogRepository.i("[Controller] Sing-box native TUN inbound (auto_route=true, strict_route=true) is managing system routing.")
-                } else {
-                    startTunnelMode(effectiveConfig, effectiveTargetPort)
-                }
+                startTunnelMode(effectiveConfig, effectiveTargetPort)
             } else if (effectiveConfig.connectionMode == ConnectionMode.SYSTEM_PROXY) {
                 when (effectiveConfig.exitNodeMode) {
                     ExitNodeMode.DIRECT -> {

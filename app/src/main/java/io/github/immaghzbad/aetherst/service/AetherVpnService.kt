@@ -392,13 +392,24 @@ class AetherVpnService : VpnService() {
                 }
 
                 if (config.exitNodeMode == ExitNodeMode.PSIPHON_POOL && !PsiphonController.isRunning()) {
-                    val httpUpstream = "http://127.0.0.1:${config.httpPort.ifBlank { "2020" }}"
-                    LogRepository.i("[VpnService] Starting Psiphon core over Sing-box core (upstream=$httpUpstream)")
+                    val httpUpstream = "http://127.0.0.1:${config.httpPort.ifBlank { "1820" }}"
+                    LogRepository.i("[VpnService] Starting Psiphon core over Layer-1 core (upstream=$httpUpstream)")
                     PsiphonController.start(this@AetherVpnService, config, upstream = httpUpstream)
                     var wait = 0
-                    while (wait < 30 && !PsiphonController.isConnected()) {
+                    while (wait < 20 && !PsiphonController.isConnected()) {
                         delay(1000.milliseconds)
                         wait++
+                    }
+                    if (!PsiphonController.isConnected()) {
+                        LogRepository.w("[VpnService] Psiphon over Layer-1 HTTP timed out; retrying Psiphon direct transport fallback...")
+                        runCatching { PsiphonController.stop() }
+                        delay(400.milliseconds)
+                        PsiphonController.start(this@AetherVpnService, config, upstream = null)
+                        var waitDirect = 0
+                        while (waitDirect < 20 && !PsiphonController.isConnected()) {
+                            delay(1000.milliseconds)
+                            waitDirect++
+                        }
                     }
                     if (PsiphonController.isConnected()) {
                         ActiveProxyProvider.psiphonProxyUrl = PsiphonController.getUpstreamProxy()
@@ -450,12 +461,10 @@ class AetherVpnService : VpnService() {
                     attemptId = attemptId,
                     settings = hevSettings,
                     udpMode = if (
-                        ActiveProxyProvider.psiphonProxyUrl != null ||
-                        config.chainProvider == ChainProvider.PSIPHON ||
                         config.exitNodeMode == ExitNodeMode.PSIPHON_POOL ||
-                        config.exitNodeMode == ExitNodeMode.FIREFOX_VPN ||
-                        config.chainProvider == ChainProvider.TOR
-                    ) "tcp" else config.hevUdpMode
+                        ActiveProxyProvider.psiphonProxyUrl != null ||
+                        config.isTorActive()
+                    ) "off" else "udp"
                 ) == true
                 if (!ok) throw IllegalStateException("HEV engine failed to start mtu=$effectiveMtu")
                 lastHevUpstream = "$targetHost:$targetPort"
@@ -500,7 +509,9 @@ class AetherVpnService : VpnService() {
         val filteredWg = wgConfig?.filterForPrimarySupport(supportsIpv6)
 
         builder.addAddress("198.18.0.1", 24)
-        builder.addAddress("fd00::1", 120)
+        if (supportsIpv6) {
+            builder.addAddress("fd00::1", 120)
+        }
         builder.addRoute("0.0.0.0", 0)
         builder.addDnsServer(HevTun2SocksConfig.MAP_DNS_ADDRESS)
 
@@ -739,12 +750,10 @@ class AetherVpnService : VpnService() {
                             attemptId = activeAttemptId.get(),
                             settings = hevSettings,
                             udpMode = if (
-                                ActiveProxyProvider.psiphonProxyUrl != null ||
-                                cfg.chainProvider == ChainProvider.PSIPHON ||
                                 cfg.exitNodeMode == ExitNodeMode.PSIPHON_POOL ||
-                                cfg.exitNodeMode == ExitNodeMode.FIREFOX_VPN ||
-                                cfg.chainProvider == ChainProvider.TOR
-                            ) "tcp" else cfg.hevUdpMode
+                                ActiveProxyProvider.psiphonProxyUrl != null ||
+                                cfg.isTorActive()
+                            ) "off" else "udp"
                         )
                         stateMutex.withLock {
                             if (ok) {
@@ -809,7 +818,8 @@ class AetherVpnService : VpnService() {
         val newEngine = HevTun2SocksEngine()
         val maxSafeMtu = if (cfg.exitNodeMode == ExitNodeMode.CUSTOM_WG) 1120 else 1280
         val effectiveMtu = maxSafeMtu.coerceAtMost(cfg.mtu.coerceIn(576, 9000))
-        val ok = newEngine.start(descriptor, host, port, effectiveMtu, activeAttemptId.get(), hevSettings, cfg.hevUdpMode)
+        val effectiveUdpMode = if (port == 3080 || cfg.exitNodeMode == ExitNodeMode.PSIPHON_POOL || ActiveProxyProvider.psiphonProxyUrl != null || cfg.isTorActive()) "off" else "udp"
+        val ok = newEngine.start(descriptor, host, port, effectiveMtu, activeAttemptId.get(), hevSettings, effectiveUdpMode)
         stateMutex.withLock {
             if (ok) {
                 hevEngine = newEngine
@@ -860,7 +870,8 @@ class AetherVpnService : VpnService() {
                             workingDir = filesDir.absolutePath,
                             primarySocksHost = "127.0.0.1",
                             primarySocksPort = primaryPort,
-                            localListenPort = localPort
+                            localListenPort = localPort,
+                            protectDatagramSocket = { sock -> runCatching { this@AetherVpnService.protect(sock) }.getOrDefault(false) }
                         )
                         wgExitTunnel = tunnel
                         val started = runCatching { tunnel.start() }.getOrDefault(false)

@@ -402,7 +402,7 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
                 }
                 when (effectiveConfig.psiphonChainMode) {
                     PsiphonChainMode.ALWAYS -> {
-                        val isWireGuardFamily = effectiveConfig.protocol == AetherProtocol.WG || effectiveConfig.protocol == AetherProtocol.GOOL
+                        val isWireGuardFamily = effectiveConfig.protocol == AetherProtocol.WG || effectiveConfig.protocol == AetherProtocol.GOOL || effectiveConfig.protocol == AetherProtocol.MIM
                         val masqueOrder = effectiveConfig.psiphonMasqueOrder
                         val shouldCoreFirst = isWireGuardFamily || (effectiveConfig.protocol == AetherProtocol.MASQUE && (masqueOrder == "masque_first" || masqueOrder == "auto"))
                         if (shouldCoreFirst) {
@@ -500,7 +500,7 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
                         }
                     }
                     PsiphonChainMode.FALLBACK -> {
-                        val isWireGuardFamilyFallback = effectiveConfig.protocol == AetherProtocol.WG || effectiveConfig.protocol == AetherProtocol.GOOL
+                        val isWireGuardFamilyFallback = effectiveConfig.protocol == AetherProtocol.WG || effectiveConfig.protocol == AetherProtocol.GOOL || effectiveConfig.protocol == AetherProtocol.MIM
                         var directSuccess = false
                         try {
                             LogRepository.i("[Controller] Psiphon FALLBACK mode -> trying direct first")
@@ -590,7 +590,7 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
                         }
                     }
                     else -> {
-                        val isWireGuardFamily = effectiveConfig.protocol == AetherProtocol.WG || effectiveConfig.protocol == AetherProtocol.GOOL
+                        val isWireGuardFamily = effectiveConfig.protocol == AetherProtocol.WG || effectiveConfig.protocol == AetherProtocol.GOOL || effectiveConfig.protocol == AetherProtocol.MIM
                         if (isWireGuardFamily) {
                             var directSuccess = false
                             try {
@@ -634,12 +634,50 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
                                     notifyStatusChanged(appContext, ConnectionStatus.RUNNING)
                                     return
                                 } else {
-                                    LogRepository.e("[Controller] Psiphon not ready over ${effectiveConfig.protocol} after direct - chain requires Psiphon, aborting")
-                                    PsiphonController.stop()
-                                    ActiveProxyProvider.psiphonProxyUrl = null
-                                    psiphonChaining = false
-                                    runCatching { runner.stop() }
-                                    throw IllegalStateException("Psiphon not ready over ${effectiveConfig.protocol}")
+                                    LogRepository.w("[Controller] Psiphon over ${effectiveConfig.protocol} HTTP timed out; trying direct Psiphon transport fallback...")
+                                    runCatching { PsiphonController.stop() }
+                                    delay(400.milliseconds)
+                                    var directPsiphonOk = false
+                                    try {
+                                        val startedDirect = runNativeBounded<Unit>(30000L, "Psiphon.directFallback") { PsiphonController.start(appContext, effectiveConfig, upstream = null) } != null && PsiphonController.isRunning()
+                                        if (startedDirect) {
+                                            var wDir = 0
+                                            while (wDir < 30 && !PsiphonController.isConnected()) { delay(500.milliseconds); wDir++ }
+                                            if (PsiphonController.isConnected()) {
+                                                delay(400.milliseconds)
+                                                directPsiphonOk = true
+                                            }
+                                        }
+                                    } catch (_: Exception) {}
+                                    if (directPsiphonOk) {
+                                        ActiveProxyProvider.psiphonProxyUrl = PsiphonController.getUpstreamProxy()
+                                        LogRepository.i("[Controller] Direct Psiphon fallback ready via ${ActiveProxyProvider.psiphonProxyUrl}")
+                                        try {
+                                            val intent = Intent().setClassName(appContext.packageName, "io.github.immaghzbad.aetherst.service.AetherVpnService").apply {
+                                                action = "io.github.immaghzbad.aetherst.SWITCH_HEV"
+                                                putExtra("host", "127.0.0.1")
+                                                putExtra("port", 3080)
+                                            }
+                                            appContext.startService(intent)
+                                        } catch (_: Exception) {}
+                                        psiphonChaining = false
+                                        notifyStatusChanged(appContext, ConnectionStatus.RUNNING)
+                                        return
+                                    } else if (effectiveConfig.protocol == AetherProtocol.GOOL || effectiveConfig.protocol == AetherProtocol.MIM) {
+                                        LogRepository.w("[Controller] Psiphon unavailable; keeping validated 2-hop ${effectiveConfig.protocol} tunnel active")
+                                        runCatching { PsiphonController.stop() }
+                                        ActiveProxyProvider.psiphonProxyUrl = null
+                                        psiphonChaining = false
+                                        notifyStatusChanged(appContext, ConnectionStatus.RUNNING)
+                                        return
+                                    } else {
+                                        LogRepository.e("[Controller] Psiphon not ready over ${effectiveConfig.protocol} after direct & fallback - aborting")
+                                        PsiphonController.stop()
+                                        ActiveProxyProvider.psiphonProxyUrl = null
+                                        psiphonChaining = false
+                                        runCatching { runner.stop() }
+                                        throw IllegalStateException("Psiphon not ready over ${effectiveConfig.protocol}")
+                                    }
                                 }
                             }
                             LogRepository.e("[Controller] Direct ${effectiveConfig.protocol} failed and Psiphon over HTTP also failed - aborting")
@@ -1049,8 +1087,9 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
                     delay(400.milliseconds)
                     if (activeAttemptId.get() != attemptId) return false
                     notifyStatusChanged(appContext, ConnectionStatus.STARTING)
-                    // Start plain Layer-1 WG on 127.0.0.1:1819 so WireGuardExitTunnel handles Layer-2 Proton WG
-                    validatedOk = startAetherValidated(config.copy(exitNodeMode = ExitNodeMode.DIRECT), bindAddress, attemptId)
+                    val altProto = if (config.protocol == AetherProtocol.WG) AetherProtocol.MASQUE else AetherProtocol.WG
+                    LogRepository.i("[WG-Chain] Retrying Layer-1 carrier with $altProto on $bindAddress for Layer-2 Proton WireGuard...")
+                    validatedOk = startAetherValidated(config.copy(protocol = altProto, h2Mode = true, h2Fragment = true), bindAddress, attemptId)
                 }
                 config.protocol == AetherProtocol.GOOL && !config.goolClassic -> {
                     runner.stop()

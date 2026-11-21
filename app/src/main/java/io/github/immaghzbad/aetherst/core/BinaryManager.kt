@@ -32,19 +32,19 @@ object BinaryManager {
     }
 
     /**
-     * Resolves the Sing-box core binary (`libsing-box.so` / `sing-box`) as the primary network engine.
-     * Falls back to `libaether.so` only if `libsing-box.so` is not yet bundled in the APK.
+     * Resolves the Layer-1 Aether core binary (`libaether.so` / `aether_core`) for anti-DPI
+     * Cloudflare WARP/MASQUE/GOOL/MIM scanning and internal local SOCKS5/HTTP proxy.
      */
     @Synchronized
     fun prepareBinary(context: Context): File {
-        prepareSingBoxBinary(context)?.let { return it }
-
         val archInfo = detectArchitecture()
         val nativeLibDir = context.applicationInfo.nativeLibraryDir
         val bundledBinary = File(nativeLibDir, "libaether.so")
 
         if (bundledBinary.exists() && bundledBinary.isFile && bundledBinary.length() > 0) {
-            if (bundledBinary.canExecute()) return bundledBinary
+            if (bundledBinary.canExecute()) {
+                return bundledBinary
+            }
             try {
                 makeExecutable(bundledBinary)
                 if (bundledBinary.canExecute()) return bundledBinary
@@ -58,31 +58,24 @@ object BinaryManager {
             throw IOException("Failed to create binary directory: ${binDir.absolutePath}")
         }
 
-        val targetFile = File(binDir, "sing-box")
-        if (targetFile.exists() && targetFile.isFile && targetFile.length() > 0) {
-            if (targetFile.canExecute()) return targetFile
-            makeExecutable(targetFile)
-            if (targetFile.canExecute()) return targetFile
-        }
+        val targetFile = File(binDir, "aether_core")
+        val sourceFile = File(binDir, "aether-${archInfo.targetName}")
 
-        val legacyTarget = File(binDir, "aether_core")
         if (!bundledBinary.exists() || !bundledBinary.canExecute()) {
             try {
                 val apkFile = File(context.applicationInfo.sourceDir)
                 if (apkFile.exists() && apkFile.isFile) {
                     java.util.zip.ZipFile(apkFile).use { zip ->
-                        val entry = zip.getEntry("lib/${archInfo.abi}/libsing-box.so")
-                            ?: zip.getEntry("lib/${archInfo.abi}/libaether.so")
+                        val entry = zip.getEntry("lib/${archInfo.abi}/libaether.so")
                         if (entry != null) {
-                            val tempFile = File(binDir, "core.tmp")
+                            val tempFile = File(binDir, "aether_core.tmp")
                             zip.getInputStream(entry).use { input ->
                                 tempFile.outputStream().use { output -> input.copyTo(output) }
                             }
                             makeExecutable(tempFile)
-                            val dest = if (entry.name.contains("sing-box")) targetFile else legacyTarget
-                            if (tempFile.renameTo(dest) || (dest.delete() && tempFile.renameTo(dest))) {
-                                makeExecutable(dest)
-                                if (dest.canExecute()) return dest
+                            if (tempFile.renameTo(targetFile) || (targetFile.delete() && tempFile.renameTo(targetFile))) {
+                                makeExecutable(targetFile)
+                                if (targetFile.canExecute()) return targetFile
                             }
                         }
                     }
@@ -92,15 +85,32 @@ object BinaryManager {
             }
         }
 
-        if (legacyTarget.exists() && legacyTarget.isFile && legacyTarget.length() > 0) {
-            if (legacyTarget.canExecute()) return legacyTarget
-            makeExecutable(legacyTarget)
-            if (legacyTarget.canExecute()) return legacyTarget
+        if (sourceFile.exists() && sourceFile.isFile && sourceFile.length() > 0) {
+            val tempFile = File(binDir, "aether_core.tmp")
+            try {
+                sourceFile.copyTo(tempFile, overwrite = true)
+                makeExecutable(tempFile)
+                if (!tempFile.renameTo(targetFile)) {
+                    throw IOException("Failed to rename temporary binary to final destination.")
+                }
+            } finally {
+                if (tempFile.exists()) tempFile.delete()
+            }
         }
 
-        throw IOException("Sing-box core binary is missing or not executable for architecture: ${archInfo.abi}")
+        if (targetFile.exists() && targetFile.isFile && targetFile.length() > 0) {
+            if (targetFile.canExecute()) return targetFile
+            makeExecutable(targetFile)
+            if (targetFile.canExecute()) return targetFile
+        }
+
+        throw IOException("Aether core binary (libaether.so) is missing or not executable for architecture: ${archInfo.abi}")
     }
 
+    /**
+     * Resolves the Layer-2 Sing-box core binary (`libsing-box.so` / `sing-box` v1.14.4)
+     * for chained WireGuard (ProtonVPN) and Firefox VPN exit tunnels.
+     */
     @Synchronized
     fun prepareSingBoxBinary(context: Context): File? {
         val archInfo = runCatching { detectArchitecture() }.getOrNull()
@@ -129,20 +139,18 @@ object BinaryManager {
             } catch (_: Exception) {}
         }
 
-        // Check assets/bin/sing-box if packaged in assets
-        try {
+        runCatching {
             context.assets.open("bin/sing-box").use { input ->
                 val tempFile = File(binDir, "sing-box.tmp")
                 tempFile.outputStream().use { output -> input.copyTo(output) }
                 makeExecutable(tempFile)
                 if (tempFile.renameTo(targetFile) || (targetFile.delete() && tempFile.renameTo(targetFile))) {
                     makeExecutable(targetFile)
-                    if (targetFile.canExecute()) return targetFile
                 }
             }
-        } catch (_: Exception) {}
+        }
+        if (targetFile.exists() && targetFile.canExecute()) return targetFile
 
-        // Check if bundled inside APK zip
         if (archInfo != null) {
             try {
                 val apkFile = File(context.applicationInfo.sourceDir)
@@ -166,28 +174,20 @@ object BinaryManager {
             } catch (_: Exception) {}
         }
 
-        return targetFile.takeIf { it.exists() && it.canExecute() }
+        return null
     }
 
     private fun makeExecutable(file: File) {
-        try {
-            val pb = ProcessBuilder("chmod", "700", file.absolutePath)
-            val proc = pb.start()
-            proc.waitFor()
-        } catch (e: Exception) {
-            LogRepository.w("chmod 700 exception for ${file.name}: ${e.message}")
-        }
-
-        try {
-            file.setExecutable(true, true)
-            file.setReadable(true, true)
-            file.setWritable(true, true)
-        } catch (e: Exception) {
-            LogRepository.w("setExecutable exception for ${file.name}: ${e.message}")
-        }
+        file.setReadable(true, false)
+        file.setExecutable(true, false)
 
         if (!file.canExecute()) {
-            throw IOException("Failed to set executable permissions on ${file.name}")
+            try {
+                val process = Runtime.getRuntime().exec(arrayOf("chmod", "755", file.absolutePath))
+                process.waitFor()
+            } catch (e: Exception) {
+                throw IOException("Failed to set executable permissions on ${file.absolutePath}", e)
+            }
         }
     }
 }
