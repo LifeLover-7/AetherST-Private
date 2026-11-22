@@ -1310,23 +1310,25 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
             LogRepository.i("[Controller] Stopping core")
 
             try {
-                withTimeoutOrNull(10000.milliseconds) {
+                activeAttemptId.set(0)
+                runner.stop()
+                ActiveProxyProvider.psiphonProxyUrl = null
+                ActiveProxyProvider.torProxyUrl = null
+                notifyStatusChanged(appContext, ConnectionStatus.STOPPED)
+                withTimeoutOrNull(2500.milliseconds) {
                     withContext(Dispatchers.IO) {
-                        runNativeBounded(3000L, "Cloak.stop") { CloakController.stop() }
-                        runNativeBounded(3000L, "Psiphon.stop") { PsiphonController.stop() }
-                        runNativeBounded(3000L, "Tor.stop") { TorController.stop() }
+                        if (CloakController.isRunning()) runNativeBounded(1000L, "Cloak.stop") { CloakController.stop() }
+                        if (PsiphonController.isRunning()) runNativeBounded(1000L, "Psiphon.stop") { PsiphonController.stop() }
+                        if (TorController.isRunning()) runNativeBounded(1000L, "Tor.stop") { TorController.stop() }
                     }
-                    ActiveProxyProvider.psiphonProxyUrl = null
-                    ActiveProxyProvider.torProxyUrl = null
-                    runCatching { cleanup(attemptId) }
-                } ?: LogRepository.w("[Controller] Stop teardown exceeded 10s safety bound")
+                }
             } catch (e: Exception) {
                 LogRepository.e("[Controller] Stop teardown error: ${e.localizedMessage}")
             } finally {
                 ActiveProxyProvider.psiphonProxyUrl = null
                 ActiveProxyProvider.torProxyUrl = null
                 stopTimer()
-                runCatching { withTimeoutOrNull(2000.milliseconds) { cleanup(attemptId) } }
+                updateIsWaitingForCode(false)
                 notifyStatusChanged(appContext, ConnectionStatus.STOPPED)
                 LogRepository.i("[Controller] Core stopped")
             }

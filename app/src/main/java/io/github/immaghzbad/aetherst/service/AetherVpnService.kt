@@ -339,16 +339,17 @@ class AetherVpnService : VpnService() {
         val attemptId = activeAttemptId.getAndSet(0)
         runCatching { startupJob?.cancel() }
         stopStatsJob()
-        runCatching {
-            kotlinx.coroutines.runBlocking {
-                stateMutex.withLock {
-                    hevEngine?.requestStop()
-                    hevEngine = null
-                    socksBridge?.stop()
-                    socksBridge = null
-                    closeVpnInterface(attemptId)
-                    activeTunnelEngine = null
-                }
+        runCatching { wgExitTunnel?.stop() }
+        runCatching { firefoxVpnTunnel?.stop() }
+        runCatching { customSocksRelay?.stop() }
+        scope.launch(Dispatchers.IO) {
+            stateMutex.withLock {
+                hevEngine?.requestStop()
+                hevEngine = null
+                socksBridge?.stop()
+                socksBridge = null
+                closeVpnInterface(attemptId)
+                activeTunnelEngine = null
             }
         }
         scope.launch {
@@ -649,22 +650,20 @@ class AetherVpnService : VpnService() {
         startupJob?.cancel()
         stopStatsJob()
 
-        // Immediately signal Layer-2 tunnels to abort any in-progress blocking handshake
+        // Lock-free instant signal (< 0.1ms) to abort any in-progress Layer-2 handshake
         runCatching { wgExitTunnel?.stop() }
         runCatching { firefoxVpnTunnel?.stop() }
         runCatching { customSocksRelay?.stop() }
 
-        scope.launch {
-            withTimeoutOrNull(1500.milliseconds) {
+        scope.launch(Dispatchers.IO) {
+            runCatching { getController().stop() }
+            withTimeoutOrNull(350.milliseconds) {
                 runCatching { startupJob?.join() }
             }
             cleanupResources(attemptId, forceTeardown = true)
-            runCatching { getController().stop() }.onFailure {
-                LogRepository.e("[VpnService] Controller stop failed: ${it.localizedMessage}")
-            }
 
-            scope.launch(Dispatchers.Main) {
-                if (isActive && isUserInitiatedStop) {
+            withContext(Dispatchers.Main) {
+                if (isUserInitiatedStop) {
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
                 }
@@ -706,7 +705,7 @@ class AetherVpnService : VpnService() {
                 hevEngine = null
                 socksBridge?.stop()
                 socksBridge = null
-                synchronized(exitTunnelLock) {
+                run {
                     wgExitTunnel?.stop()
                     wgExitTunnel = null
                     ActiveProxyProvider.customWgPort = null
@@ -892,7 +891,7 @@ class AetherVpnService : VpnService() {
         config: io.github.immaghzbad.aetherst.shared.model.AetherConfig,
         psiphonUrl: String?,
         forceRefresh: Boolean = false
-    ): Pair<String, Int> = synchronized(exitTunnelLock) {
+    ): Pair<String, Int> {
         val torPort = ActiveProxyProvider.torProxyUrl?.substringAfterLast(":")?.toIntOrNull()
         if (torPort != null) return "127.0.0.1" to torPort
 

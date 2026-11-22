@@ -114,7 +114,6 @@ class FirefoxVpnExitTunnel(
         val countryCode: String
     )
 
-    @Synchronized
     fun start(): Boolean {
         if (isRunning.get() && isHealthy()) return true
         stopInternal()
@@ -148,6 +147,7 @@ class FirefoxVpnExitTunnel(
             var connectedEdge: EdgeEndpoint? = null
 
             for (candidate in edgeCandidates.take(4)) {
+                if (!isRunning.get()) { stopInternalAsync(); return false }
                 LogRepository.i("[FirefoxVpn] Dialing Mozilla Fastly edge ${candidate.host}:${candidate.port} (${candidate.countryCode}) via Aether $primarySocksHost:$primarySocksPort...", "FirefoxVpn")
                 val session = H2ConnectSession(
                     edgeHost = candidate.host,
@@ -216,33 +216,37 @@ class FirefoxVpnExitTunnel(
         }
     }
 
-    @Synchronized
     fun stop() {
-        stopInternal()
+        stopInternalAsync()
     }
 
-    private fun stopInternal() {
+    private fun stopInternalAsync() {
         val wasRunning = isRunning.getAndSet(false)
         verifiedExitIp = null
-        runCatching { renewalThread?.interrupt() }
-        renewalThread = null
-        runCatching { socksServerSocket?.close() }
-        socksServerSocket = null
-        runCatching { httpServerSocket?.close() }
-        httpServerSocket = null
-        runCatching { udpRelaySocket?.close() }
-        udpRelaySocket = null
-        runCatching { activeH2Session?.close() }
-        activeH2Session = null
+        val ren = renewalThread; renewalThread = null
+        val ss = socksServerSocket; socksServerSocket = null
+        val hs = httpServerSocket; httpServerSocket = null
+        val us = udpRelaySocket; udpRelaySocket = null
+        val h2 = activeH2Session; activeH2Session = null
+        Thread({
+            runCatching { ren?.interrupt() }
+            runCatching { ss?.close() }
+            runCatching { hs?.close() }
+            runCatching { us?.close() }
+            runCatching { h2?.close() }
+        }, "FirefoxVpn-AsyncStop").apply { isDaemon = true; start() }
         if (wasRunning) {
             LogRepository.i("[FirefoxVpn] Exit node stopped.", "FirefoxVpn")
         }
     }
 
+    private fun stopInternal() {
+        stopInternalAsync()
+    }
+
     fun isHealthy(): Boolean =
         isRunning.get() && activeH2Session?.isAlive() == true && probePort("127.0.0.1", localListenPort)
 
-    @Synchronized
     private fun ensureActiveSession(): H2ConnectSession? {
         val current = activeH2Session
         if (current != null && current.isAlive()) return current
