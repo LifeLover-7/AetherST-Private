@@ -244,6 +244,7 @@ class AetherConfigRepository private constructor(private val settings: Settings)
             dns = settings.getString("${prefix}custom_wg_dns", "1.1.1.1"),
             mtu = settings.getInt("${prefix}custom_wg_mtu", 1280),
             publicKey = settings.getString("${prefix}custom_wg_pubkey", ""),
+            presharedKey = settings.getString("${prefix}custom_wg_psk", ""),
             endpoint = settings.getString("${prefix}custom_wg_endpoint", ""),
             allowedIpsV4 = settings.getString("${prefix}custom_wg_allowed_v4", "0.0.0.0/0"),
             allowedIpsV6 = settings.getString("${prefix}custom_wg_allowed_v6", "::/0"),
@@ -261,6 +262,7 @@ class AetherConfigRepository private constructor(private val settings: Settings)
         settings.putString("${prefix}custom_wg_dns", wg.dns)
         settings.putInt("${prefix}custom_wg_mtu", wg.mtu)
         settings.putString("${prefix}custom_wg_pubkey", wg.publicKey)
+        settings.putString("${prefix}custom_wg_psk", wg.presharedKey)
         settings.putString("${prefix}custom_wg_endpoint", wg.endpoint)
         settings.putString("${prefix}custom_wg_allowed_v4", wg.allowedIpsV4)
         settings.putString("${prefix}custom_wg_allowed_v6", wg.allowedIpsV6)

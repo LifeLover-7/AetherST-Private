@@ -3,6 +3,7 @@ package io.github.immaghzbad.aetherst.shared.net
 import io.github.immaghzbad.aetherst.shared.data.IpInfoRepository
 import io.github.immaghzbad.aetherst.shared.data.LogRepository
 import io.github.immaghzbad.aetherst.shared.model.CustomWireGuardConfig
+import io.github.immaghzbad.aetherst.shared.util.WireGuardConfigParser
 import java.io.BufferedReader
 import java.io.DataInputStream
 import java.io.File
@@ -13,6 +14,7 @@ import java.net.DatagramSocket
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.ServerSocket
 import java.net.Socket
 import java.security.SecureRandom
 import java.util.Base64
@@ -25,21 +27,24 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * Multi-Engine Layer-2 WireGuard Exit Tunnel Manager (ProtonVPN / Custom WireGuard over Layer-1 Aether).
  *
- * Implements 3 automatic chaining methods with instant lock-free cancellation (zero ANR):
- *  - Method 1 (Sing-box v1.14.4 + LocalSocks5UdpBridge with RFC 1928 `0.0.0.0:0` UDP ASSOCIATE):
- *    Layer-1 `libaether.so` requires `0.0.0.0:0` in the SOCKS5 `UDP ASSOCIATE` request to latch onto the
- *    local UDP client socket (`udp relay ... latched to client ...`). Standard `sing-box` sends the remote
- *    ProtonVPN server IP (`37.19.199.139:51820`) as `DST.ADDR` in `UDP ASSOCIATE`, which causes `libaether.so`
- *    to drop packets from `127.0.0.1`. `LocalSocks5UdpBridge` performs the `0.0.0.0:0` `UDP ASSOCIATE`
- *    handshake with `127.0.0.1:1819` and bridges raw WireGuard UDP packets between `sing-box` (`proton-out`,
- *    `mtu: 1120`) and `libaether.so`'s UDP relay port.
- *  - Method 2 (Native Dual-Aether Engine via `libaether.so --upstream socks5://127.0.0.1:1819`):
- *    Runs a second isolated `libaether.so` instance in `proton_wg/` with `--wg --noize off --peer <proton_ip:port>
- *    --wg-config proton.toml --api-address 127.0.0.1:1 --upstream socks5://127.0.0.1:1819 --bind 127.0.0.1:10805`,
- *    using `libaether.so`'s built-in `src\upstream.rs` SOCKS5 UDP relay client.
- *  - Method 3 (Sing-box v1.14.4 Wire-to-Wire with `LocalWarpUdpRelay` Same-5-Tuple GFW Noise):
- *    Injects GFW noise packets on the exact same UDP 5-tuple 15ms before the 148-byte WireGuard Type-1
- *    Handshake Initiation packet to the verified Cloudflare WARP endpoint (`warp-out` MTU 1280 -> `proton-out` MTU 1120).
+ * Upgraded in v2.4.4 to full `sing-box 1.14.4` specification compliance & zero-ANR cancellation:
+ *  1. Sing-box v1.14.4 Schema Compliance:
+ *     - Uses top-level `"endpoints": [{ "type": "wireguard", "tag": "proton-out", "system": false, ... }]`
+ *       instead of the legacy `"outbounds": [{ "type": "wireguard" }]` removed in sing-box 1.13+.
+ *     - Uses sing-box 1.14.0+ typed DNS server objects (`{"type": "tcp", "tag": "dns-cf-tcp", "server": "1.1.1.1", "server_port": 53, "detour": "proton-out"}`)
+ *       with `"route": { "default_domain_resolver": "dns-cf-tcp", "final": "proton-out" }` instead of the removed legacy `"address": "tcp://1.1.1.1"`.
+ *     - Propagates `pre_shared_key`, IPv4 + IPv6 interface `address` list, `allowed_ips` (IPv4 + IPv6), and `persistent_keepalive_interval`.
+ *  2. Chaining Methods over Layer-1 (`libaether.so`):
+ *     - Method 1A (Sing-box 1.14.4 WireGuard Endpoint + `LocalSocks5UdpBridge` with `0.0.0.0:0` SOCKS5 `UDP ASSOCIATE`):
+ *       Establishes a RFC 1928 `0.0.0.0:0` `UDP ASSOCIATE` session on `libaether.so` (`127.0.0.1:1819`) so `libaether.so` latches
+ *       onto the local UDP bridge socket, while Sing-box's `proton-out` endpoint dials `127.0.0.1:<bridgePort>`.
+ *     - Method 1B (Sing-box 1.14.4 WireGuard Endpoint with `"detour": "aether-socks-out"` via `LocalSocks5UdpAssociateNormalizer`):
+ *       Normalizes Sing-box's SOCKS5 `UDP ASSOCIATE` target address to `0.0.0.0:0` before forwarding to `libaether.so`.
+ *     - Method 2 (Native Dual-Aether Engine via `libaether.so --upstream socks5://127.0.0.1:1819 --noize off`):
+ *       Runs a second isolated `libaether.so` instance in `proton_wg/` using `src\upstream.rs`.
+ *     - Method 3 (Sing-box 1.14.4 Dual-Endpoint Wire-to-Wire: `warp-out` endpoint -> `proton-out` endpoint with `"detour": "warp-out"` + `LocalWarpUdpRelay` Same-5-Tuple GFW Noise).
+ *  3. Real UDP Auto-Select Probing (`probeProfilesFast`):
+ *     - Probes UDP WireGuard endpoints via Layer-1 SOCKS5 UDP relay or UDP handshake packets (never TCP connect, and never recording timeouts as valid pings).
  */
 class WireGuardExitTunnel(
     private val config: CustomWireGuardConfig,
@@ -55,6 +60,7 @@ class WireGuardExitTunnel(
     @Volatile private var logThread: Thread? = null
     @Volatile private var configFile: File? = null
     @Volatile private var socksUdpBridge: LocalSocks5UdpBridge? = null
+    @Volatile private var socksNormalizer: LocalSocks5UdpAssociateNormalizer? = null
     @Volatile private var warpUdpRelay: LocalWarpUdpRelay? = null
 
     @Volatile
@@ -84,11 +90,11 @@ class WireGuardExitTunnel(
     )
 
     /**
-     * Bridges raw WireGuard UDP datagrams from `127.0.0.1:listenPort` (used by `sing-box` `proton-out` as its
-     * WireGuard server endpoint) into Layer-1 `libaether.so`'s SOCKS5 `UDP ASSOCIATE` relay on `127.0.0.1:1819`.
+     * Bridges raw WireGuard UDP datagrams from `127.0.0.1:listenPort` (used by `sing-box` `proton-out` endpoint)
+     * into Layer-1 `libaether.so`'s SOCKS5 `UDP ASSOCIATE` relay on `127.0.0.1:1819`.
      *
-     * Explicitly sends `DST.ADDR = 0.0.0.0:0` in the SOCKS5 `UDP ASSOCIATE` handshake so `libaether.so`
-     * (`src\socks.rs`) latches onto `relayUdpSock`'s local port and forwards all UDP packets to `remoteHost:remotePort`.
+     * Sends `DST.ADDR = 0.0.0.0:0` in the SOCKS5 `UDP ASSOCIATE` handshake so `libaether.so` (`src\socks.rs`)
+     * latches onto `relayUdpSock`'s local port and forwards all UDP packets to `remoteHost:remotePort`.
      */
     private inner class LocalSocks5UdpBridge(
         private val socksHost: String,
@@ -109,17 +115,14 @@ class WireGuardExitTunnel(
             sendBufferSize = 512 * 1024
         }
         @Volatile private var wgClientAddr: InetSocketAddress? = null
-        @Volatile private var aetherUdpRelayAddr: InetSocketAddress? = null
 
         val listenPort: Int get() = localWgSock.localPort
 
         fun start(): Boolean {
             return try {
-                val targetIpBytes = InetAddress.getByName(remoteHost).address
-                if (targetIpBytes.size != 4) {
-                    close()
-                    return false
-                }
+                val targetAddr = InetAddress.getByName(remoteHost)
+                val targetIpBytes = targetAddr.address
+                val isV6Target = targetIpBytes.size == 16
 
                 val ctrl = Socket()
                 ctrl.tcpNoDelay = true
@@ -189,25 +192,34 @@ class WireGuardExitTunnel(
                 ctrl.soTimeout = 0
                 val effectiveRelayHost = if (bndHost == "0.0.0.0" || bndHost == "::" || bndHost == "0:0:0:0:0:0:0:0") socksHost else bndHost
                 val relayTarget = InetSocketAddress(effectiveRelayHost, bndPort)
-                aetherUdpRelayAddr = relayTarget
 
                 LogRepository.i(
-                    "[WgExit] Layer-1 SOCKS5 UDP ASSOCIATE relay established at $effectiveRelayHost:$bndPort (local WG bridge port=$listenPort -> Proton $remoteHost:$remotePort)",
+                    "[WgExit] Layer-1 SOCKS5 UDP ASSOCIATE relay ready at $effectiveRelayHost:$bndPort (local WG bridge port=$listenPort -> Proton $remoteHost:$remotePort)",
                     "WgExit"
                 )
 
-                val socksHeader = byteArrayOf(
-                    0x00, 0x00, 0x00, 0x01,
-                    targetIpBytes[0], targetIpBytes[1], targetIpBytes[2], targetIpBytes[3],
-                    ((remotePort ushr 8) and 0xFF).toByte(),
-                    (remotePort and 0xFF).toByte()
-                )
+                val socksHeader = if (!isV6Target) {
+                    byteArrayOf(
+                        0x00, 0x00, 0x00, 0x01,
+                        targetIpBytes[0], targetIpBytes[1], targetIpBytes[2], targetIpBytes[3],
+                        ((remotePort ushr 8) and 0xFF).toByte(),
+                        (remotePort and 0xFF).toByte()
+                    )
+                } else {
+                    ByteArray(22).also { hdr ->
+                        hdr[0] = 0x00; hdr[1] = 0x00; hdr[2] = 0x00; hdr[3] = 0x04
+                        System.arraycopy(targetIpBytes, 0, hdr, 4, 16)
+                        hdr[20] = ((remotePort ushr 8) and 0xFF).toByte()
+                        hdr[21] = (remotePort and 0xFF).toByte()
+                    }
+                }
+                val hdrSize = socksHeader.size
 
-                // Tx Thread: Raw WireGuard UDP from Sing-box -> prepend 10-byte SOCKS5 UDP header -> libaether.so UDP relay
+                // Tx Thread: Raw WireGuard UDP from Sing-box -> prepend SOCKS5 UDP header -> libaether.so UDP relay
                 Thread({
                     val inBuf = ByteArray(2048)
-                    val outBuf = ByteArray(2060)
-                    System.arraycopy(socksHeader, 0, outBuf, 0, 10)
+                    val outBuf = ByteArray(2048 + hdrSize)
+                    System.arraycopy(socksHeader, 0, outBuf, 0, hdrSize)
                     while (active.get() && !localWgSock.isClosed && !relayUdpSock.isClosed) {
                         try {
                             val pkt = DatagramPacket(inBuf, inBuf.size)
@@ -215,8 +227,8 @@ class WireGuardExitTunnel(
                             val len = pkt.length
                             if (len <= 0) continue
                             wgClientAddr = InetSocketAddress(pkt.address, pkt.port)
-                            System.arraycopy(inBuf, 0, outBuf, 10, len)
-                            relayUdpSock.send(DatagramPacket(outBuf, 0, 10 + len, relayTarget))
+                            System.arraycopy(inBuf, 0, outBuf, hdrSize, len)
+                            relayUdpSock.send(DatagramPacket(outBuf, 0, hdrSize + len, relayTarget))
                         } catch (_: Exception) {
                             if (!active.get()) break
                         }
@@ -225,7 +237,7 @@ class WireGuardExitTunnel(
 
                 // Rx Thread: SOCKS5 UDP from libaether.so -> strip SOCKS5 UDP header -> Raw WireGuard UDP to Sing-box
                 Thread({
-                    val inBuf = ByteArray(2060)
+                    val inBuf = ByteArray(2080)
                     while (active.get() && !relayUdpSock.isClosed && !localWgSock.isClosed) {
                         try {
                             val pkt = DatagramPacket(inBuf, inBuf.size)
@@ -233,15 +245,15 @@ class WireGuardExitTunnel(
                             val totalLen = pkt.length
                             if (totalLen <= 10) continue
                             val dstClient = wgClientAddr ?: continue
-                            val hdrLen = when (inBuf[3].toInt() and 0xFF) {
+                            val rxHdrLen = when (inBuf[3].toInt() and 0xFF) {
                                 0x01 -> 10
                                 0x04 -> 22
                                 0x03 -> 7 + (inBuf[4].toInt() and 0xFF)
                                 else -> 10
                             }
-                            if (totalLen <= hdrLen) continue
-                            val payloadLen = totalLen - hdrLen
-                            localWgSock.send(DatagramPacket(inBuf, hdrLen, payloadLen, dstClient))
+                            if (totalLen <= rxHdrLen) continue
+                            val payloadLen = totalLen - rxHdrLen
+                            localWgSock.send(DatagramPacket(inBuf, rxHdrLen, payloadLen, dstClient))
                         } catch (_: Exception) {
                             if (!active.get()) break
                         }
@@ -262,6 +274,132 @@ class WireGuardExitTunnel(
             runCatching { relayUdpSock.close() }
             runCatching { tcpControlSock?.close() }
             tcpControlSock = null
+        }
+    }
+
+    /**
+     * Local SOCKS5 Normalizer Proxy for Method 1B (`buildSingBoxSocksDetourConfig`):
+     * Intercepts `sing-box`'s SOCKS5 `UDP ASSOCIATE` request (which sends Proton's remote IP in `DST.ADDR`)
+     * and rewrites `DST.ADDR:DST.PORT` to `0.0.0.0:0` before forwarding to `libaether.so` (`127.0.0.1:1819`),
+     * so `sing-box`'s native `"detour": "aether-socks-out"` works with `libaether.so` without dropping UDP packets!
+     */
+    private inner class LocalSocks5UdpAssociateNormalizer(
+        private val upstreamHost: String,
+        private val upstreamPort: Int
+    ) {
+        private val active = AtomicBoolean(true)
+        private val serverSock = ServerSocket().apply {
+            reuseAddress = true
+            bind(InetSocketAddress("127.0.0.1", 0), 64)
+        }
+        val listenPort: Int get() = serverSock.localPort
+
+        fun start() {
+            Thread({
+                while (active.get() && !serverSock.isClosed) {
+                    val client = try {
+                        serverSock.accept()
+                    } catch (_: Exception) {
+                        break
+                    }
+                    Thread({ handleClient(client) }, "Socks5Normalizer-Worker").apply {
+                        isDaemon = true
+                        start()
+                    }
+                }
+            }, "Socks5Normalizer-Accept").apply { isDaemon = true; start() }
+        }
+
+        private fun handleClient(client: Socket) {
+            var upstream: Socket? = null
+            try {
+                client.tcpNoDelay = true
+                val up = Socket()
+                up.tcpNoDelay = true
+                up.connect(InetSocketAddress(upstreamHost, upstreamPort), 3000)
+                upstream = up
+
+                val cIn = DataInputStream(client.getInputStream())
+                val cOut = client.getOutputStream()
+                val uIn = DataInputStream(up.getInputStream())
+                val uOut = up.getOutputStream()
+
+                // 1. Greeting
+                val ver = cIn.read()
+                if (ver != 0x05) return
+                val nMethods = cIn.readUnsignedByte()
+                val methods = ByteArray(nMethods)
+                cIn.readFully(methods)
+                uOut.write(byteArrayOf(0x05, 0x01, 0x00))
+                uOut.flush()
+                val uVer = uIn.read()
+                val uMethod = uIn.read()
+                cOut.write(byteArrayOf(uVer.toByte(), uMethod.toByte()))
+                cOut.flush()
+                if (uVer != 0x05 || uMethod != 0x00) return
+
+                // 2. Request
+                val rVer = cIn.read()
+                val cmd = cIn.read()
+                val rsv = cIn.read()
+                val atyp = cIn.read()
+                if (rVer != 0x05) return
+
+                val addrBytes = when (atyp) {
+                    0x01 -> ByteArray(4).also { cIn.readFully(it) }
+                    0x03 -> {
+                        val l = cIn.readUnsignedByte()
+                        val d = ByteArray(l).also { cIn.readFully(it) }
+                        byteArrayOf(l.toByte()) + d
+                    }
+                    0x04 -> ByteArray(16).also { cIn.readFully(it) }
+                    else -> return
+                }
+                val portHi = cIn.read()
+                val portLo = cIn.read()
+
+                if (cmd == 0x03) {
+                    // Rewrite UDP ASSOCIATE target to 0.0.0.0:0 so libaether.so latches onto Sing-box's local UDP socket!
+                    uOut.write(byteArrayOf(0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
+                    uOut.flush()
+                } else {
+                    uOut.write(byteArrayOf(0x05, cmd.toByte(), rsv.toByte(), atyp.toByte()))
+                    uOut.write(addrBytes)
+                    uOut.write(byteArrayOf(portHi.toByte(), portLo.toByte()))
+                    uOut.flush()
+                }
+
+                // Pipe bidirectionally until closed
+                val t = Thread({
+                    val buf = ByteArray(8192)
+                    try {
+                        while (active.get()) {
+                            val n = uIn.read(buf)
+                            if (n < 0) break
+                            cOut.write(buf, 0, n)
+                            cOut.flush()
+                        }
+                    } catch (_: Exception) {}
+                }, "Socks5Normalizer-Down").apply { isDaemon = true; start() }
+
+                val buf = ByteArray(8192)
+                while (active.get()) {
+                    val n = cIn.read(buf)
+                    if (n < 0) break
+                    uOut.write(buf, 0, n)
+                    uOut.flush()
+                }
+                runCatching { t.join(500) }
+            } catch (_: Exception) {
+            } finally {
+                runCatching { client.close() }
+                runCatching { upstream?.close() }
+            }
+        }
+
+        fun close() {
+            active.set(false)
+            runCatching { serverSock.close() }
         }
     }
 
@@ -370,7 +508,7 @@ class WireGuardExitTunnel(
         lastErrorMessage = null
 
         if (!config.isValid()) {
-            lastErrorMessage = "Invalid WireGuard config: Endpoint, PrivateKey or PublicKey is missing"
+            lastErrorMessage = "Invalid WireGuard config: check PrivateKey, PublicKey, Address, and Endpoint (host:port)"
             LogRepository.e("[WgExit] $lastErrorMessage", "WgExit")
             isRunning.set(false)
             return false
@@ -388,22 +526,39 @@ class WireGuardExitTunnel(
             val singBoxBin = binaryPath?.takeIf { File(it).exists() } ?: findSingBoxBinary()
             val aetherBin = findAetherBinary(singBoxBin, workDir)
 
-            val rawEndpoint = config.endpoint.trim()
-            val endpointHostRaw = if (rawEndpoint.startsWith("[")) {
-                rawEndpoint.substringAfter('[').substringBefore(']')
-            } else {
-                rawEndpoint.substringBeforeLast(':')
-            }.trim()
-            val configuredPort = rawEndpoint.substringAfterLast(':', "51820").trim().toIntOrNull() ?: 51820
+            val parsedEndpoint = WireGuardConfigParser.parseEndpointHostPort(config.endpoint)
+            if (parsedEndpoint == null) {
+                lastErrorMessage = "Invalid WireGuard Endpoint format: ${config.endpoint}"
+                LogRepository.e("[WgExit] $lastErrorMessage", "WgExit")
+                isRunning.set(false)
+                return false
+            }
+            val endpointHostRaw = parsedEndpoint.first
+            val configuredPort = parsedEndpoint.second
             val endpointHost = resolveEndpointHostIfNeeded(endpointHostRaw)
-            val v4 = config.addressV4.substringBefore('/').trim().ifBlank { "10.2.0.2" }
-            val v6 = config.addressV6.substringBefore('/').trim()
+
+            val rawAddrs = WireGuardConfigParser.extractAddressesFromRaw(config.rawConfig)
+            val v4 = config.addressV4.trim().ifBlank { rawAddrs.first.joinToString(", ") }
+            val v6 = config.addressV6.trim().ifBlank { rawAddrs.second.joinToString(", ") }
+            if (v4.isBlank() && v6.isBlank()) {
+                lastErrorMessage = "WireGuard profile is missing Interface Address (IPv4/IPv6)"
+                LogRepository.e("[WgExit] $lastErrorMessage", "WgExit")
+                isRunning.set(false)
+                return false
+            }
+
+            val psk = config.presharedKey.trim().ifBlank {
+                WireGuardConfigParser.extractPresharedKeyFromRaw(config.rawConfig)
+            }
+            val allowedV4 = config.allowedIpsV4.trim().ifBlank { "0.0.0.0/0" }
+            val allowedV6 = config.allowedIpsV6.trim()
+            val keepalive = config.persistentKeepalive.coerceIn(0, 300)
 
             val candidatePorts = listOf(configuredPort, 443, 51820, 88, 4500, 53).distinct()
             val layer1Ready = isPortListening(primarySocksHost, primarySocksPort)
 
             // =========================================================================
-            // METHOD 1: Sing-box v1.14.4 + LocalSocks5UdpBridge (0.0.0.0:0 UDP ASSOCIATE over Layer-1 libaether.so)
+            // METHOD 1A: Sing-box v1.14.4 Endpoints + LocalSocks5UdpBridge (0.0.0.0:0 UDP ASSOCIATE)
             // =========================================================================
             if (isRunning.get() && layer1Ready && singBoxBin != null) {
                 for (tryPort in candidatePorts.take(2)) {
@@ -418,7 +573,7 @@ class WireGuardExitTunnel(
                     if (bridge.start()) {
                         socksUdpBridge = bridge
                         LogRepository.i(
-                            "[WgExit] Method 1: Chaining Sing-box proton-out ($endpointHost:$tryPort via UDP bridge 127.0.0.1:${bridge.listenPort}, MTU=$INNER_WG_SAFE_MTU) over Layer-1 SOCKS5 ($primarySocksHost:$primarySocksPort)...",
+                            "[WgExit] Method 1A: Chaining Sing-box 1.14.4 WireGuard endpoint ($endpointHost:$tryPort via UDP bridge 127.0.0.1:${bridge.listenPort}, MTU=$INNER_WG_SAFE_MTU) over Layer-1 SOCKS5 ($primarySocksHost:$primarySocksPort)...",
                             "WgExit"
                         )
                         val bridgeJson = buildSingBoxBridgedProtonConfig(
@@ -426,17 +581,22 @@ class WireGuardExitTunnel(
                             bridgeHost = "127.0.0.1",
                             bridgePort = bridge.listenPort,
                             v4 = v4,
+                            v6 = v6,
                             privateKey = config.privateKey.trim(),
                             publicKey = config.publicKey.trim(),
+                            presharedKey = psk,
+                            allowedIpsV4 = allowedV4,
+                            allowedIpsV6 = allowedV6,
+                            keepalive = keepalive,
                             mtu = INNER_WG_SAFE_MTU
                         )
-                        val m1File = File(workDir, "singbox-wg-m1.json")
+                        val m1File = File(workDir, "singbox-wg-m1a.json")
                         m1File.writeText(bridgeJson)
                         configFile = m1File
 
                         if (launchAndVerifyProcess(listOf(singBoxBin, "run", "-c", m1File.absolutePath), workDir, waitMs = 6_500L)) {
                             LogRepository.i(
-                                "[WgExit] Method 1 connected! ProtonVPN exit verified via 0.0.0.0:0 SOCKS5 UDP bridge ($endpointHost:$tryPort -> Exit IP: $verifiedExitIp)",
+                                "[WgExit] Method 1A connected! ProtonVPN exit verified via Sing-box 1.14.4 Endpoint + 0.0.0.0:0 SOCKS5 UDP bridge ($endpointHost:$tryPort -> Exit IP: $verifiedExitIp)",
                                 "WgExit"
                             )
                             return true
@@ -450,25 +610,74 @@ class WireGuardExitTunnel(
             if (!isRunning.get()) return false
 
             // =========================================================================
+            // METHOD 1B: Sing-box v1.14.4 Endpoints + buildSingBoxSocksDetourConfig via LocalSocks5UdpAssociateNormalizer
+            // =========================================================================
+            if (isRunning.get() && layer1Ready && singBoxBin != null) {
+                runCatching { socksNormalizer?.close() }
+                val normalizer = LocalSocks5UdpAssociateNormalizer(primarySocksHost, primarySocksPort).also {
+                    it.start()
+                    socksNormalizer = it
+                }
+                val tryPort = configuredPort
+                LogRepository.i(
+                    "[WgExit] Method 1B: Chaining Sing-box 1.14.4 WireGuard endpoint ($endpointHost:$tryPort, detour=aether-socks-out via normalizer 127.0.0.1:${normalizer.listenPort})...",
+                    "WgExit"
+                )
+                val detourJson = buildSingBoxSocksDetourConfig(
+                    listenPort = localListenPort,
+                    primarySocksHost = "127.0.0.1",
+                    primarySocksPort = normalizer.listenPort,
+                    endpointHost = endpointHost,
+                    endpointPort = tryPort,
+                    v4 = v4,
+                    v6 = v6,
+                    privateKey = config.privateKey.trim(),
+                    publicKey = config.publicKey.trim(),
+                    presharedKey = psk,
+                    allowedIpsV4 = allowedV4,
+                    allowedIpsV6 = allowedV6,
+                    keepalive = keepalive,
+                    mtu = INNER_WG_SAFE_MTU
+                )
+                val m1bFile = File(workDir, "singbox-wg-m1b.json")
+                m1bFile.writeText(detourJson)
+                configFile = m1bFile
+
+                if (launchAndVerifyProcess(listOf(singBoxBin, "run", "-c", m1bFile.absolutePath), workDir, waitMs = 5_500L)) {
+                    LogRepository.i(
+                        "[WgExit] Method 1B connected! ProtonVPN exit verified via Sing-box 1.14.4 Endpoint detour ($endpointHost:$tryPort -> Exit IP: $verifiedExitIp)",
+                        "WgExit"
+                    )
+                    return true
+                }
+                runCatching { normalizer.close() }
+                socksNormalizer = null
+            }
+
+            if (!isRunning.get()) return false
+
+            // =========================================================================
             // METHOD 2: Native Dual-Aether Chain (libaether.so --wg --noize off --upstream socks5://127.0.0.1:1819)
             // =========================================================================
             if (isRunning.get() && layer1Ready && aetherBin != null) {
                 val protonDir = File(workDir, "proton_wg").apply { mkdirs() }
+                val primaryV4 = v4.split(',').firstOrNull()?.trim()?.substringBefore('/')?.ifBlank { "10.2.0.2" } ?: "10.2.0.2"
+                val primaryV6 = v6.split(',').firstOrNull()?.trim()?.substringBefore('/')?.ifBlank { "2606:4700:110::2" } ?: "2606:4700:110::2"
                 for (tryPort in candidatePorts.take(2)) {
                     if (!isRunning.get()) return false
                     val protonToml = File(protonDir, "proton.toml")
-                    // Clean any stale lastconn in proton_wg/
                     protonDir.listFiles()?.forEach { f ->
                         if (f.name.contains("lastconn") || f.name.endsWith(".corrupt")) runCatching { f.delete() }
                     }
+                    val pskLine = if (psk.isNotBlank()) "\nwg_preshared_key = \"$psk\"" else ""
                     protonToml.writeText(
                         """
                         device_id = "${UUID.randomUUID()}"
                         access_token = "${UUID.randomUUID()}"
-                        ipv4 = "$v4"
-                        ipv6 = "${v6.ifBlank { "2606:4700:110::2" }}"
+                        ipv4 = "$primaryV4"
+                        ipv6 = "$primaryV6"
                         wg_private_key = "${config.privateKey.trim()}"
-                        wg_peer_public_key = "${config.publicKey.trim()}"
+                        wg_peer_public_key = "${config.publicKey.trim()}"$pskLine
                         assigned_endpoint = "$endpointHost:$tryPort"
                         client_id = "AAAA"
                         """.trimIndent()
@@ -491,14 +700,14 @@ class WireGuardExitTunnel(
                         "--api-address", "127.0.0.1:1",
                         "--upstream", "socks5://$primarySocksHost:$primarySocksPort",
                         "--no-data-check",
-                        "--keepalive", "25"
+                        "--keepalive", "${if (keepalive > 0) keepalive else 25}"
                     )
                     val envMap = mapOf(
                         "AETHER_REPROVISION" to "0",
                         "AETHER_WG_NO_DATA_CHECK" to "1",
                         "AETHER_NOIZE" to "off"
                     )
-                    if (launchAndVerifyProcess(cmd, protonDir, waitMs = 6_500L, extraEnv = envMap)) {
+                    if (launchAndVerifyProcess(cmd, protonDir, waitMs = 6_000L, extraEnv = envMap)) {
                         LogRepository.i(
                             "[WgExit] Method 2 connected! ProtonVPN exit verified via native Aether --upstream chain ($endpointHost:$tryPort -> Exit IP: $verifiedExitIp)",
                             "WgExit"
@@ -511,7 +720,7 @@ class WireGuardExitTunnel(
             if (!isRunning.get()) return false
 
             // =========================================================================
-            // METHOD 3: Sing-box v1.14.4 Wire-to-Wire (LocalWarpUdpRelay GFW Noise -> warp-out MTU 1280 -> proton-out MTU 1120)
+            // METHOD 3: Sing-box v1.14.4 Dual-Endpoint Wire-to-Wire (LocalWarpUdpRelay GFW Noise -> warp-out -> proton-out)
             // =========================================================================
             if (isRunning.get() && singBoxBin != null) {
                 val warpIdentity = loadOrRegisterWarpIdentity(workDir, config.privateKey.trim())
@@ -532,7 +741,7 @@ class WireGuardExitTunnel(
                 for (tryPort in candidatePorts.take(2)) {
                     if (!isRunning.get()) return false
                     LogRepository.i(
-                        "[WgExit] Method 3: Chaining Sing-box warp-out (${warpIdentity.endpoint}:${warpIdentity.port} via relay:${relay.listenPort}, MTU=1280) -> proton-out ($endpointHost:$tryPort, MTU=$INNER_WG_SAFE_MTU)...",
+                        "[WgExit] Method 3: Chaining Sing-box 1.14.4 Dual Endpoints warp-out (${warpIdentity.endpoint}:${warpIdentity.port} via relay:${relay.listenPort}, MTU=1280) -> proton-out ($endpointHost:$tryPort, MTU=$INNER_WG_SAFE_MTU)...",
                         "WgExit"
                     )
                     val w2wJson = buildSingBoxConfig(
@@ -543,10 +752,13 @@ class WireGuardExitTunnel(
                         v6 = v6,
                         privateKey = config.privateKey.trim(),
                         publicKey = config.publicKey.trim(),
+                        presharedKey = psk,
+                        allowedIpsV4 = allowedV4,
+                        allowedIpsV6 = allowedV6,
+                        keepalive = keepalive,
                         mtu = INNER_WG_SAFE_MTU,
                         warpIdentity = relayedWarpIdentity,
-                        includeTunInbound = false,
-                        includeKeepaliveField = false
+                        includeTunInbound = false
                     )
                     val stage3File = File(workDir, "singbox-wg-w2w.json")
                     stage3File.writeText(w2wJson)
@@ -554,7 +766,7 @@ class WireGuardExitTunnel(
 
                     if (launchAndVerifyProcess(listOf(singBoxBin, "run", "-c", stage3File.absolutePath), workDir, waitMs = 6_500L)) {
                         LogRepository.i(
-                            "[WgExit] Method 3 connected! ProtonVPN exit verified via Wire-to-Wire chain ($endpointHost:$tryPort -> Exit IP: $verifiedExitIp)",
+                            "[WgExit] Method 3 connected! ProtonVPN exit verified via Sing-box 1.14.4 Dual-Endpoint Wire-to-Wire chain ($endpointHost:$tryPort -> Exit IP: $verifiedExitIp)",
                             "WgExit"
                         )
                         return true
@@ -562,7 +774,7 @@ class WireGuardExitTunnel(
                 }
             }
 
-            lastErrorMessage = "ProtonVPN WireGuard Layer-2 handshake timed out across all 3 methods ($endpointHost). Check if Proton profile keys/endpoint are active."
+            lastErrorMessage = "ProtonVPN WireGuard Layer-2 handshake timed out across all chaining methods ($endpointHost). Verify that your Proton WireGuard profile keys and server endpoint are active."
             LogRepository.e("[WgExit] $lastErrorMessage", "WgExit")
             stopInternalSync()
             false
@@ -630,21 +842,54 @@ class WireGuardExitTunnel(
         }
     }
 
+    private fun formatJsonStringList(csv: String, isV6: Boolean? = null): List<String> {
+        return csv.split(',')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .map { item ->
+                if (isV6 != null) {
+                    WireGuardConfigParser.normalizeCidr(item, isV6)
+                } else {
+                    WireGuardConfigParser.normalizeCidr(item, WireGuardConfigParser.isIpv6Address(item))
+                }
+            }
+    }
+
     /**
-     * Generates Sing-box v1.14.4 config for Method 1:
-     * `proton-out` dials `127.0.0.1:<bridgePort>` (our `LocalSocks5UdpBridge` which already holds an active
-     * `0.0.0.0:0` SOCKS5 `UDP ASSOCIATE` session through Layer-1 `libaether.so` `127.0.0.1:1819`).
+     * Generates Sing-box v1.14.4 compliant configuration for Method 1A:
+     * Uses top-level `"endpoints": [{ "type": "wireguard", ... }]` and typed `"dns"` servers (`"type": "tcp"`).
      */
     fun buildSingBoxBridgedProtonConfig(
         listenPort: Int,
         bridgeHost: String,
         bridgePort: Int,
         v4: String,
+        v6: String = "",
         privateKey: String,
         publicKey: String,
+        presharedKey: String = "",
+        allowedIpsV4: String = "0.0.0.0/0",
+        allowedIpsV6: String = "",
+        keepalive: Int = 25,
         mtu: Int = INNER_WG_SAFE_MTU
     ): String {
-        val cleanV4 = if (v4.contains('/')) v4 else "$v4/32"
+        val addresses = mutableListOf<String>()
+        addresses.addAll(formatJsonStringList(v4, isV6 = false))
+        if (v6.isNotBlank()) {
+            addresses.addAll(formatJsonStringList(v6, isV6 = true))
+        }
+        val addressJson = addresses.joinToString(", ") { "\"$it\"" }
+
+        val allowed = mutableListOf<String>()
+        allowed.addAll(formatJsonStringList(allowedIpsV4.ifBlank { "0.0.0.0/0" }, isV6 = false))
+        if (v6.isNotBlank() && allowedIpsV6.isNotBlank()) {
+            allowed.addAll(formatJsonStringList(allowedIpsV6, isV6 = true))
+        }
+        val allowedJson = allowed.distinct().joinToString(", ") { "\"$it\"" }
+
+        val pskField = if (presharedKey.isNotBlank()) ",\n                  \"pre_shared_key\": \"${presharedKey.trim()}\"" else ""
+        val keepaliveField = if (keepalive > 0) ",\n                  \"persistent_keepalive_interval\": $keepalive" else ""
+
         return """
         {
           "log": {
@@ -654,45 +899,170 @@ class WireGuardExitTunnel(
           "dns": {
             "servers": [
               {
+                "type": "tcp",
                 "tag": "dns-cf-tcp",
-                "address": "tcp://1.1.1.1",
+                "server": "1.1.1.1",
+                "server_port": 53,
                 "detour": "proton-out"
               },
               {
+                "type": "tcp",
                 "tag": "dns-google-tcp",
-                "address": "tcp://8.8.8.8",
+                "server": "8.8.8.8",
+                "server_port": 53,
                 "detour": "proton-out"
               }
             ],
-            "final": "dns-cf-tcp",
-            "strategy": "ipv4_only"
+            "final": "dns-cf-tcp"
           },
           "inbounds": [
             {
               "type": "socks",
               "tag": "socks-wg-exit-in",
               "listen": "127.0.0.1",
-              "listen_port": $listenPort,
-              "sniff": true
+              "listen_port": $listenPort
             },
             {
               "type": "http",
               "tag": "http-wg-exit-in",
               "listen": "127.0.0.1",
-              "listen_port": ${listenPort - 1},
-              "sniff": true
+              "listen_port": ${listenPort - 1}
+            }
+          ],
+          "endpoints": [
+            {
+              "type": "wireguard",
+              "tag": "proton-out",
+              "system": false,
+              "mtu": $mtu,
+              "address": [$addressJson],
+              "private_key": "$privateKey",
+              "peers": [
+                {
+                  "address": "$bridgeHost",
+                  "port": $bridgePort,
+                  "public_key": "$publicKey"$pskField,
+                  "allowed_ips": [$allowedJson]$keepaliveField
+                }
+              ]
             }
           ],
           "outbounds": [
             {
+              "type": "direct",
+              "tag": "direct"
+            }
+          ],
+          "route": {
+            "default_domain_resolver": "dns-cf-tcp",
+            "final": "proton-out"
+          }
+        }
+        """.trimIndent()
+    }
+
+    /**
+     * Generates Sing-box v1.14.4 compliant configuration for Method 1B:
+     * Uses top-level `"endpoints"` with `"detour": "aether-socks-out"` and typed `"dns"` servers.
+     */
+    fun buildSingBoxSocksDetourConfig(
+        listenPort: Int,
+        primarySocksHost: String,
+        primarySocksPort: Int,
+        endpointHost: String,
+        endpointPort: Int,
+        v4: String,
+        v6: String = "",
+        privateKey: String,
+        publicKey: String,
+        presharedKey: String = "",
+        allowedIpsV4: String = "0.0.0.0/0",
+        allowedIpsV6: String = "",
+        keepalive: Int = 25,
+        mtu: Int = INNER_WG_SAFE_MTU
+    ): String {
+        val addresses = mutableListOf<String>()
+        addresses.addAll(formatJsonStringList(v4, isV6 = false))
+        if (v6.isNotBlank()) {
+            addresses.addAll(formatJsonStringList(v6, isV6 = true))
+        }
+        val addressJson = addresses.joinToString(", ") { "\"$it\"" }
+
+        val allowed = mutableListOf<String>()
+        allowed.addAll(formatJsonStringList(allowedIpsV4.ifBlank { "0.0.0.0/0" }, isV6 = false))
+        if (v6.isNotBlank() && allowedIpsV6.isNotBlank()) {
+            allowed.addAll(formatJsonStringList(allowedIpsV6, isV6 = true))
+        }
+        val allowedJson = allowed.distinct().joinToString(", ") { "\"$it\"" }
+
+        val pskField = if (presharedKey.isNotBlank()) ",\n                  \"pre_shared_key\": \"${presharedKey.trim()}\"" else ""
+        val keepaliveField = if (keepalive > 0) ",\n                  \"persistent_keepalive_interval\": $keepalive" else ""
+
+        return """
+        {
+          "log": {
+            "level": "info",
+            "timestamp": true
+          },
+          "dns": {
+            "servers": [
+              {
+                "type": "tcp",
+                "tag": "dns-cf-tcp",
+                "server": "1.1.1.1",
+                "server_port": 53,
+                "detour": "proton-out"
+              },
+              {
+                "type": "tcp",
+                "tag": "dns-google-tcp",
+                "server": "8.8.8.8",
+                "server_port": 53,
+                "detour": "proton-out"
+              }
+            ],
+            "final": "dns-cf-tcp"
+          },
+          "inbounds": [
+            {
+              "type": "socks",
+              "tag": "socks-wg-exit-in",
+              "listen": "127.0.0.1",
+              "listen_port": $listenPort
+            },
+            {
+              "type": "http",
+              "tag": "http-wg-exit-in",
+              "listen": "127.0.0.1",
+              "listen_port": ${listenPort - 1}
+            }
+          ],
+          "endpoints": [
+            {
               "type": "wireguard",
               "tag": "proton-out",
-              "server": "$bridgeHost",
-              "server_port": $bridgePort,
-              "local_address": ["$cleanV4"],
+              "system": false,
+              "detour": "aether-socks-out",
+              "mtu": $mtu,
+              "address": [$addressJson],
               "private_key": "$privateKey",
-              "peer_public_key": "$publicKey",
-              "mtu": $mtu
+              "peers": [
+                {
+                  "address": "$endpointHost",
+                  "port": $endpointPort,
+                  "public_key": "$publicKey"$pskField,
+                  "allowed_ips": [$allowedJson]$keepaliveField
+                }
+              ]
+            }
+          ],
+          "outbounds": [
+            {
+              "type": "socks",
+              "tag": "aether-socks-out",
+              "server": "$primarySocksHost",
+              "server_port": $primarySocksPort,
+              "version": "5"
             },
             {
               "type": "direct",
@@ -700,12 +1070,17 @@ class WireGuardExitTunnel(
             }
           ],
           "route": {
+            "default_domain_resolver": "dns-cf-tcp",
             "final": "proton-out"
           }
         }
         """.trimIndent()
     }
 
+    /**
+     * Generates Sing-box v1.14.4 compliant Dual-Endpoint Wire-to-Wire configuration for Method 3:
+     * Both `warp-out` and `proton-out` (with `"detour": "warp-out"`) are defined under top-level `"endpoints"`.
+     */
     fun buildSingBoxConfig(
         listenPort: Int,
         endpointHost: String,
@@ -714,13 +1089,30 @@ class WireGuardExitTunnel(
         v6: String,
         privateKey: String,
         publicKey: String,
+        presharedKey: String = "",
+        allowedIpsV4: String = "0.0.0.0/0",
+        allowedIpsV6: String = "",
+        keepalive: Int = 25,
         mtu: Int = INNER_WG_SAFE_MTU,
         warpIdentity: WarpIdentity,
-        includeTunInbound: Boolean = false,
-        includeKeepaliveField: Boolean = false
+        includeTunInbound: Boolean = false
     ): String {
-        val cleanV4 = if (v4.contains('/')) v4 else "$v4/32"
-        val keepaliveProp = if (includeKeepaliveField) ",\n              \"keepalive\": 25" else ""
+        val addresses = mutableListOf<String>()
+        addresses.addAll(formatJsonStringList(v4, isV6 = false))
+        if (v6.isNotBlank()) {
+            addresses.addAll(formatJsonStringList(v6, isV6 = true))
+        }
+        val addressJson = addresses.joinToString(", ") { "\"$it\"" }
+
+        val allowed = mutableListOf<String>()
+        allowed.addAll(formatJsonStringList(allowedIpsV4.ifBlank { "0.0.0.0/0" }, isV6 = false))
+        if (v6.isNotBlank() && allowedIpsV6.isNotBlank()) {
+            allowed.addAll(formatJsonStringList(allowedIpsV6, isV6 = true))
+        }
+        val allowedJson = allowed.distinct().joinToString(", ") { "\"$it\"" }
+
+        val pskField = if (presharedKey.isNotBlank()) ",\n                  \"pre_shared_key\": \"${presharedKey.trim()}\"" else ""
+        val keepaliveField = if (keepalive > 0) ",\n                  \"persistent_keepalive_interval\": $keepalive" else ""
 
         val tunInboundBlock = if (includeTunInbound) {
             """
@@ -728,15 +1120,16 @@ class WireGuardExitTunnel(
               "type": "tun",
               "tag": "tun-in",
               "interface_name": "aether-tun0",
-              "inet4_address": "172.19.0.1/30",
+              "address": ["172.19.0.1/30"],
               "mtu": 1120,
               "auto_route": true,
               "strict_route": true,
-              "stack": "system",
-              "sniff": true
+              "stack": "system"
             },
             """.trimIndent()
         } else ""
+
+        val warpV4 = WireGuardConfigParser.normalizeCidr(warpIdentity.ipv4, isV6 = false)
 
         return """
         {
@@ -747,18 +1140,21 @@ class WireGuardExitTunnel(
           "dns": {
             "servers": [
               {
+                "type": "tcp",
                 "tag": "dns-cf-tcp",
-                "address": "tcp://1.1.1.1",
+                "server": "1.1.1.1",
+                "server_port": 53,
                 "detour": "proton-out"
               },
               {
+                "type": "tcp",
                 "tag": "dns-google-tcp",
-                "address": "tcp://8.8.8.8",
+                "server": "8.8.8.8",
+                "server_port": 53,
                 "detour": "proton-out"
               }
             ],
-            "final": "dns-cf-tcp",
-            "strategy": "ipv4_only"
+            "final": "dns-cf-tcp"
           },
           "inbounds": [
             $tunInboundBlock
@@ -766,46 +1162,59 @@ class WireGuardExitTunnel(
               "type": "socks",
               "tag": "socks-wg-exit-in",
               "listen": "127.0.0.1",
-              "listen_port": $listenPort,
-              "sniff": true
+              "listen_port": $listenPort
             },
             {
               "type": "http",
               "tag": "http-wg-exit-in",
               "listen": "127.0.0.1",
-              "listen_port": ${listenPort - 1},
-              "sniff": true
+              "listen_port": ${listenPort - 1}
             }
           ],
-          "outbounds": [
+          "endpoints": [
             {
               "type": "wireguard",
               "tag": "warp-out",
-              "server": "${warpIdentity.endpoint}",
-              "server_port": ${warpIdentity.port},
-              "local_address": ["${warpIdentity.ipv4}/32"],
+              "system": false,
+              "mtu": 1280,
+              "address": ["$warpV4"],
               "private_key": "${warpIdentity.privateKey}",
-              "peer_public_key": "${warpIdentity.publicKey}",
-              "reserved": [${warpIdentity.reserved.joinToString(", ")}],
-              "mtu": 1280$keepaliveProp
+              "peers": [
+                {
+                  "address": "${warpIdentity.endpoint}",
+                  "port": ${warpIdentity.port},
+                  "public_key": "${warpIdentity.publicKey}",
+                  "allowed_ips": ["0.0.0.0/0"],
+                  "reserved": [${warpIdentity.reserved.joinToString(", ")}]$keepaliveField
+                }
+              ]
             },
             {
               "type": "wireguard",
               "tag": "proton-out",
+              "system": false,
               "detour": "warp-out",
-              "server": "$endpointHost",
-              "server_port": $endpointPort,
-              "local_address": ["$cleanV4"],
+              "mtu": $mtu,
+              "address": [$addressJson],
               "private_key": "$privateKey",
-              "peer_public_key": "$publicKey",
-              "mtu": $mtu$keepaliveProp
-            },
+              "peers": [
+                {
+                  "address": "$endpointHost",
+                  "port": $endpointPort,
+                  "public_key": "$publicKey"$pskField,
+                  "allowed_ips": [$allowedJson]$keepaliveField
+                }
+              ]
+            }
+          ],
+          "outbounds": [
             {
               "type": "direct",
               "tag": "direct"
             }
           ],
           "route": {
+            "default_domain_resolver": "dns-cf-tcp",
             "final": "proton-out"
           }
         }
@@ -822,12 +1231,15 @@ class WireGuardExitTunnel(
         process = null
         val bridge = socksUdpBridge
         socksUdpBridge = null
+        val norm = socksNormalizer
+        socksNormalizer = null
         val relay = warpUdpRelay
         warpUdpRelay = null
         val lt = logThread
         logThread = null
         Thread({
             runCatching { bridge?.close() }
+            runCatching { norm?.close() }
             runCatching { relay?.close() }
             runCatching {
                 if (proc != null && proc.isAlive) {
@@ -857,6 +1269,8 @@ class WireGuardExitTunnel(
         stopChildProcessOnly()
         runCatching { socksUdpBridge?.close() }
         socksUdpBridge = null
+        runCatching { socksNormalizer?.close() }
+        socksNormalizer = null
         runCatching { warpUdpRelay?.close() }
         warpUdpRelay = null
     }
@@ -1040,11 +1454,10 @@ class WireGuardExitTunnel(
                     "access_token" -> if (v.isNotBlank()) token = v
                     "assigned_endpoint" -> {
                         if (v.isNotBlank() && !v.startsWith("0.0.0.0")) {
-                            val candidateHost = v.substringBefore(':')
-                            val candidatePort = v.substringAfter(':', "2408").toIntOrNull() ?: 2408
-                            if (!isCloudflareWarpIp(endpoint) && isCloudflareWarpIp(candidateHost)) {
-                                endpoint = candidateHost
-                                port = candidatePort
+                            val parsed = WireGuardConfigParser.parseEndpointHostPort(v, 2408)
+                            if (parsed != null && !isCloudflareWarpIp(endpoint) && isCloudflareWarpIp(parsed.first)) {
+                                endpoint = parsed.first
+                                port = parsed.second
                             }
                         }
                     }
@@ -1201,6 +1614,10 @@ class WireGuardExitTunnel(
     companion object {
         const val INNER_WG_SAFE_MTU = 1120
 
+        /**
+         * Probes WireGuard profiles using UDP (and Layer-1 SOCKS5 UDP ASSOCIATE when active)
+         * instead of TCP connect, and never records a timeout as a positive ping.
+         */
         fun probeProfilesFast(
             profiles: List<CustomWireGuardConfig>,
             timeoutMs: Int = 1200
@@ -1210,36 +1627,122 @@ class WireGuardExitTunnel(
 
             val executor = Executors.newFixedThreadPool(valid.size.coerceIn(1, 8))
             val updated = ConcurrentHashMap<String, Long>()
+            val activeSocksPort = listOf(1819, 2021).firstOrNull { pt ->
+                runCatching { Socket().use { it.connect(InetSocketAddress("127.0.0.1", pt), 120); true } }.getOrDefault(false)
+            }
 
             val futures = valid.map { cfg ->
                 executor.submit {
-                    val endpoint = cfg.endpoint.substringBefore(':').trim()
-                    val port = cfg.endpoint.substringAfter(':', "51820").toIntOrNull() ?: 51820
-                    val start = System.currentTimeMillis()
-                    var ping = -1L
-                    try {
-                        Socket().use { s ->
-                            s.connect(InetSocketAddress(endpoint, port), timeoutMs)
-                            ping = System.currentTimeMillis() - start
-                        }
-                    } catch (_: Exception) {
-                        val elapsed = System.currentTimeMillis() - start
-                        if (elapsed in 10..timeoutMs) {
-                            ping = elapsed
-                        }
+                    val parsed = WireGuardConfigParser.parseEndpointHostPort(cfg.endpoint)
+                    if (parsed == null) {
+                        updated[cfg.id] = -1L
+                        return@submit
+                    }
+                    val host = parsed.first
+                    val port = parsed.second
+                    val ping = if (activeSocksPort != null) {
+                        probeWgEndpointOverSocks5Udp("127.0.0.1", activeSocksPort, host, port, timeoutMs)
+                    } else {
+                        probeWgEndpointDirectUdp(host, port, timeoutMs)
                     }
                     updated[cfg.id] = ping
                 }
             }
 
             for (f in futures) {
-                runCatching { f.get(timeoutMs.toLong() + 200, TimeUnit.MILLISECONDS) }
+                runCatching { f.get(timeoutMs.toLong() + 300, TimeUnit.MILLISECONDS) }
             }
             executor.shutdownNow()
 
             return profiles.map { p ->
                 val newPing = updated[p.id]
-                if (newPing != null && newPing > 0) p.copy(lastPingMs = newPing) else p
+                if (newPing != null) p.copy(lastPingMs = newPing) else p
+            }
+        }
+
+        private fun probeWgEndpointOverSocks5Udp(
+            socksHost: String,
+            socksPort: Int,
+            targetHost: String,
+            targetPort: Int,
+            timeoutMs: Int
+        ): Long {
+            var ctrl: Socket? = null
+            var udp: DatagramSocket? = null
+            return try {
+                val ipBytes = InetAddress.getByName(targetHost).address
+                if (ipBytes.size != 4) return -1L
+
+                val s = Socket()
+                s.soTimeout = timeoutMs
+                s.connect(InetSocketAddress(socksHost, socksPort), minOf(500, timeoutMs))
+                ctrl = s
+                val out = s.getOutputStream()
+                val ins = DataInputStream(s.getInputStream())
+                out.write(byteArrayOf(0x05, 0x01, 0x00))
+                out.flush()
+                if (ins.read() != 0x05 || ins.read() != 0x00) return -1L
+
+                out.write(byteArrayOf(0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
+                out.flush()
+                if (ins.read() != 0x05 || ins.read() != 0x00) return -1L
+                ins.read()
+                when (ins.read()) {
+                    0x01 -> ins.readFully(ByteArray(4))
+                    0x03 -> ins.readFully(ByteArray(ins.readUnsignedByte()))
+                    0x04 -> ins.readFully(ByteArray(16))
+                    else -> return -1L
+                }
+                val relayPort = ins.readUnsignedShort()
+                if (relayPort <= 0) return -1L
+
+                val ds = DatagramSocket(InetSocketAddress("127.0.0.1", 0))
+                ds.soTimeout = timeoutMs
+                udp = ds
+
+                // Send a 148-byte WireGuard Type-1 Initiation probe wrapped in 10-byte SOCKS5 UDP header
+                val pktBytes = ByteArray(10 + 148)
+                pktBytes[3] = 0x01
+                System.arraycopy(ipBytes, 0, pktBytes, 4, 4)
+                pktBytes[8] = ((targetPort ushr 8) and 0xFF).toByte()
+                pktBytes[9] = (targetPort and 0xFF).toByte()
+                SecureRandom().nextBytes(pktBytes.sliceArray(14 until 158))
+                pktBytes[10] = 0x01 // WG Type 1
+
+                val start = System.currentTimeMillis()
+                ds.send(DatagramPacket(pktBytes, pktBytes.size, InetSocketAddress(socksHost, relayPort)))
+                val rxBuf = ByteArray(512)
+                val rxPkt = DatagramPacket(rxBuf, rxBuf.size)
+                ds.receive(rxPkt)
+                val elapsed = System.currentTimeMillis() - start
+                if (rxPkt.length > 10 && elapsed > 0) elapsed else -1L
+            } catch (_: Exception) {
+                -1L
+            } finally {
+                runCatching { udp?.close() }
+                runCatching { ctrl?.close() }
+            }
+        }
+
+        private fun probeWgEndpointDirectUdp(targetHost: String, targetPort: Int, timeoutMs: Int): Long {
+            return try {
+                val targetAddr = InetSocketAddress(InetAddress.getByName(targetHost), targetPort)
+                DatagramSocket().use { ds ->
+                    ds.soTimeout = timeoutMs
+                    val wgProbe = ByteArray(148)
+                    SecureRandom().nextBytes(wgProbe)
+                    wgProbe[0] = 0x01; wgProbe[1] = 0x00; wgProbe[2] = 0x00; wgProbe[3] = 0x00
+                    val start = System.currentTimeMillis()
+                    ds.send(DatagramPacket(wgProbe, wgProbe.size, targetAddr))
+                    val rx = ByteArray(256)
+                    val rxPkt = DatagramPacket(rx, rx.size)
+                    ds.receive(rxPkt)
+                    val elapsed = System.currentTimeMillis() - start
+                    if (rxPkt.length > 0 && elapsed > 0) elapsed else -1L
+                }
+            } catch (_: Exception) {
+                // Do NOT record timeout as a valid ping!
+                -1L
             }
         }
 

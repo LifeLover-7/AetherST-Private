@@ -73,10 +73,8 @@ enum class AetherLogLevel(val displayName: String, val rawValue: String) {
 
 @Serializable
 enum class TunnelEngine(val displayName: String) {
-    HEV_TUN2SOCKS("HEV Tun2Socks (Sing-box Core)"),
-    SING_BOX("Sing-box Native Data-Plane"),
-    @Deprecated("Legacy custom bridge removed in favor of native Sing-box Core")
-    SOCKS_TUN_BRIDGE("SocksTunBridge (Deprecated)")
+    HEV_TUN2SOCKS("HEV Tun2Socks"),
+    SOCKS_TUN_BRIDGE("SocksTunBridge")
 }
 
 @Serializable
@@ -99,13 +97,49 @@ data class CustomWireGuardConfig(
     val dns: String = "1.1.1.1",
     val mtu: Int = 1280,
     val publicKey: String = "",
+    val presharedKey: String = "",
     val endpoint: String = "",
     val allowedIpsV4: String = "0.0.0.0/0",
     val allowedIpsV6: String = "::/0",
     val persistentKeepalive: Int = 25,
     val lastPingMs: Long = -1L
 ) {
-    fun isValid(): Boolean = privateKey.isNotBlank() && publicKey.isNotBlank() && endpoint.isNotBlank()
+    fun isValid(): Boolean {
+        val priv = privateKey.trim()
+        val pub = publicKey.trim()
+        val ep = endpoint.trim()
+        if (priv.isEmpty() || pub.isEmpty() || ep.isEmpty()) return false
+        if (!isValidWgKeyFormat(priv) || !isValidWgKeyFormat(pub)) return false
+        val psk = presharedKey.trim()
+        if (psk.isNotEmpty() && !isValidWgKeyFormat(psk)) return false
+        if (!hasValidEndpointFormat(ep)) return false
+        val hasAddr = addressV4.isNotBlank() || addressV6.isNotBlank() || rawConfig.contains("Address", ignoreCase = true)
+        return hasAddr
+    }
+
+    private fun isValidWgKeyFormat(key: String): Boolean {
+        val k = key.trim()
+        // Standard 32-byte WireGuard key in Base64 (44 chars ending with '=') or 64-char hex
+        val b64Regex = Regex("^[A-Za-z0-9+/]{42,43}={1,2}$")
+        val hexRegex = Regex("^[0-9a-fA-F]{64}$")
+        return b64Regex.matches(k) || hexRegex.matches(k)
+    }
+
+    private fun hasValidEndpointFormat(ep: String): Boolean {
+        val trimmed = ep.trim()
+        if (trimmed.startsWith("[")) {
+            val closeIdx = trimmed.indexOf(']')
+            if (closeIdx <= 1 || closeIdx + 2 > trimmed.length || trimmed[closeIdx + 1] != ':') return false
+            val port = trimmed.substring(closeIdx + 2).trim().toIntOrNull() ?: return false
+            return port in 1..65535
+        }
+        val colonIdx = trimmed.lastIndexOf(':')
+        if (colonIdx <= 0 || colonIdx == trimmed.length - 1) return false
+        val host = trimmed.substring(0, colonIdx).trim()
+        val port = trimmed.substring(colonIdx + 1).trim().toIntOrNull() ?: return false
+        return host.isNotEmpty() && !host.contains(' ') && port in 1..65535
+    }
+
     val displayName: String get() = name.ifBlank { endpoint.ifBlank { "Proton WireGuard" } }
     val dnsServers: List<String> get() = dns.split(",").map { it.trim() }.filter { it.isNotEmpty() }
     fun filterForPrimarySupport(supportsIpv6: Boolean): CustomWireGuardConfig {
