@@ -1,10 +1,6 @@
 package io.github.immaghzbad.aetherst.shared.net
 
-import io.github.immaghzbad.aetherst.shared.data.IpInfoRepository
 import io.github.immaghzbad.aetherst.shared.data.LogRepository
-import java.security.cert.X509Certificate
-import javax.net.ssl.TrustManager
-import javax.net.ssl.X509TrustManager
 import kotlinx.coroutines.*
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.booleanOrNull
@@ -79,7 +75,7 @@ class FxaVerificationRequiredException(
  *  2. Data Plane:
  *     - Native Kotlin HTTP/2 (`ALPN h2`) multiplexed `CONNECT` client + HTTP/1.1 `CONNECT` fallback
  *       tunneled over Aether's Layer-1 SOCKS5 proxy (`primarySocksHost:primarySocksPort`).
- *     - Sends `Proxy-Authorization: Bearer <proxy_pass_jwt>` and `User-Agent: MozillaVPN/2.35.0 (sys:linux; iap:true)`.
+ *     - Sends `Proxy-Authorization: ProxyPass <proxy_pass_jwt>` and `User-Agent: MozillaVPN/2.35.0 (sys:linux; iap:true)`.
  *     - Intercepts all DNS queries (both SOCKS5 TCP `:53` and SOCKS5 `UDP ASSOCIATE` `:53`) and resolves
  *       them via in-tunnel DNS-over-HTTPS (`POST https://1.1.1.1/dns-query` over an H2 CONNECT stream to `1.1.1.1:443`)
  *       because Mozilla's Fastly edge permits TCP ports 80 and 443 only.
@@ -299,7 +295,6 @@ class FirefoxVpnExitTunnel(
     ) {
         @Volatile var negotiatedProtocol: String = "h2"
             private set
-        @Volatile var useProxyPassScheme: Boolean = false
 
         private var sslSocket: SSLSocket? = null
         private var rawIn: DataInputStream? = null
@@ -318,18 +313,27 @@ class FirefoxVpnExitTunnel(
                 underlying.keepAlive = true
                 underlying.soTimeout = 0
 
-                val trustAll = arrayOf<TrustManager>(object : X509TrustManager {
-                    override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
-                    override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
-                    override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
-                })
+                val edgeTrustAll = arrayOf<javax.net.ssl.TrustManager>(
+                    object : javax.net.ssl.X509TrustManager {
+                        override fun checkClientTrusted(chain: Array<java.security.cert.X509Certificate>?, authType: String?) {}
+                        override fun checkServerTrusted(chain: Array<java.security.cert.X509Certificate>?, authType: String?) {}
+                        override fun getAcceptedIssuers(): Array<java.security.cert.X509Certificate> = emptyArray()
+                    }
+                )
                 val sslContext = SSLContext.getInstance("TLS")
-                sslContext.init(null, trustAll, SecureRandom())
+                sslContext.init(null, edgeTrustAll, SecureRandom())
                 val ssl = (sslContext.socketFactory.createSocket(underlying, edgeHost, edgePort, true) as SSLSocket).apply {
                     val params = sslParameters
                     runCatching { params.serverNames = listOf(SNIHostName(edgeHost)) }
                     runCatching { params.applicationProtocols = arrayOf("h2", "http/1.1") }
                     sslParameters = params
+                    runCatching {
+                        javaClass.getMethod("setHostname", String::class.java).invoke(this, edgeHost)
+                    }
+                    runCatching {
+                        javaClass.getMethod("setApplicationProtocols", Array<String>::class.java)
+                            .invoke(this, arrayOf("h2", "http/1.1"))
+                    }
                     soTimeout = 15_000
                 }
 
@@ -461,59 +465,142 @@ class FirefoxVpnExitTunnel(
             }
         }
 
-        fun openConnectStream(targetHost: String, targetPort: Int, timeoutMs: Long = 10_000L): H2Stream? {
-            if (!isAlive()) return null
-            val streamId = nextStreamId.getAndAdd(2)
-            val stream = H2Stream(streamId, this)
-            streams[streamId] = stream
-
+        fun openHttp1ConnectStream(targetHost: String, targetPort: Int, timeoutMs: Long = 10_000L): H2Stream? {
             val authority = if (targetHost.contains(":") && !targetHost.startsWith("[")) {
                 "[$targetHost]:$targetPort"
             } else {
                 "$targetHost:$targetPort"
             }
-            val hpack = encodeConnectHeaders(authority, proxyPassProvider(), MOZILLA_VPN_UA, useProxyPassScheme)
-
-            try {
-                synchronized(writeLock) {
-                    val out = rawOut ?: throw IllegalStateException("H2 output closed")
-                    writeFrameLocked(out, type = 0x01, flags = 0x04, streamId = streamId, payload = hpack)
-                    out.flush()
+            val tokenVal = proxyPassProvider().trim()
+            for (scheme in listOf("ProxyPass", "Bearer")) {
+                val authHeaderVal = if (tokenVal.startsWith("ProxyPass ", ignoreCase = true) || tokenVal.startsWith("Bearer ", ignoreCase = true)) {
+                    tokenVal
+                } else {
+                    "$scheme $tokenVal"
                 }
-            } catch (_: Exception) {
-                streams.remove(streamId)
-                return null
+                var ssl: SSLSocket? = null
+                try {
+                    val underlying = dialViaSocks5(socksHost, socksPort, edgeHost, edgePort, timeoutMs.toInt()) ?: return null
+                    underlying.tcpNoDelay = true
+                    underlying.keepAlive = true
+                    val edgeTrustAll = arrayOf<javax.net.ssl.TrustManager>(
+                        object : javax.net.ssl.X509TrustManager {
+                            override fun checkClientTrusted(chain: Array<java.security.cert.X509Certificate>?, authType: String?) {}
+                            override fun checkServerTrusted(chain: Array<java.security.cert.X509Certificate>?, authType: String?) {}
+                            override fun getAcceptedIssuers(): Array<java.security.cert.X509Certificate> = emptyArray()
+                        }
+                    )
+                    val ctx = SSLContext.getInstance("TLS")
+                    ctx.init(null, edgeTrustAll, SecureRandom())
+                    ssl = (ctx.socketFactory.createSocket(underlying, edgeHost, edgePort, true) as SSLSocket).apply {
+                        val params = sslParameters
+                        runCatching { params.serverNames = listOf(SNIHostName(edgeHost)) }
+                        runCatching { params.applicationProtocols = arrayOf("http/1.1") }
+                        sslParameters = params
+                        runCatching { javaClass.getMethod("setHostname", String::class.java).invoke(this, edgeHost) }
+                        soTimeout = timeoutMs.toInt()
+                    }
+                    ssl.startHandshake()
+                    val sIn = BufferedInputStream(ssl.inputStream, 32768)
+                    val sOut = BufferedOutputStream(ssl.outputStream, 32768)
+                    val req = buildString {
+                        append("CONNECT $authority HTTP/1.1\r\n")
+                        append("Host: $authority\r\n")
+                        append("Proxy-Authorization: $authHeaderVal\r\n")
+                        append("User-Agent: $MOZILLA_VPN_UA\r\n")
+                        append("Proxy-Connection: Keep-Alive\r\n\r\n")
+                    }
+                    sOut.write(req.toByteArray(Charsets.US_ASCII))
+                    sOut.flush()
+
+                    val statusLine = readAsciiLine(sIn) ?: run { ssl.close(); continue }
+                    while (true) {
+                        val line = readAsciiLine(sIn) ?: break
+                        if (line.isEmpty()) break
+                    }
+                    val code = statusLine.split(" ").getOrNull(1)?.toIntOrNull() ?: -1
+                    if (code in 200..299) {
+                        ssl.soTimeout = 0
+                        val streamId = nextStreamId.getAndAdd(2)
+                        val stream = H2Stream(streamId, this, directSocket = ssl, directOut = sOut)
+                        thread(start = true, isDaemon = true, name = "FirefoxVPN-H1Stream-$streamId") {
+                            val buf = ByteArray(16384)
+                            try {
+                                while (!stream.isClosed()) {
+                                    val n = sIn.read(buf)
+                                    if (n < 0) break
+                                    if (n > 0) stream.onData(buf.copyOfRange(0, n))
+                                }
+                            } catch (_: Exception) {
+                            } finally {
+                                stream.onRemoteClose()
+                            }
+                        }
+                        return stream
+                    } else {
+                        runCatching { ssl.close() }
+                        if (code != 407 && code != 401) return null
+                    }
+                } catch (_: Exception) {
+                    runCatching { ssl?.close() }
+                }
+            }
+            return null
+        }
+
+        fun openConnectStream(targetHost: String, targetPort: Int, timeoutMs: Long = 10_000L): H2Stream? {
+            if (!isAlive()) return null
+            if (negotiatedProtocol != "h2") {
+                return openHttp1ConnectStream(targetHost, targetPort, timeoutMs)
+            }
+            val authority = if (targetHost.contains(":") && !targetHost.startsWith("[")) {
+                "[$targetHost]:$targetPort"
+            } else {
+                "$targetHost:$targetPort"
             }
 
-            val status = stream.awaitResponseStatus(timeoutMs)
-            if (status == 407) {
-                streams.remove(streamId)
-                sendRstStream(streamId)
-                useProxyPassScheme = !useProxyPassScheme
-                val retryId = nextStreamId.getAndAdd(2)
-                val retryStream = H2Stream(retryId, this)
-                streams[retryId] = retryStream
-                val retryHpack = encodeConnectHeaders(authority, proxyPassProvider(), MOZILLA_VPN_UA, useProxyPassScheme)
+            for (scheme in listOf("ProxyPass", "Bearer")) {
+                val streamId = nextStreamId.getAndAdd(2)
+                val stream = H2Stream(streamId, this)
+                streams[streamId] = stream
+
+                val tokenVal = proxyPassProvider().trim()
+                val authHeaderVal = if (tokenVal.startsWith("ProxyPass ", ignoreCase = true) || tokenVal.startsWith("Bearer ", ignoreCase = true)) {
+                    tokenVal
+                } else {
+                    "$scheme $tokenVal"
+                }
+                val out = ByteArrayOutputStream(256)
+                writeHpackLiteralHeader(out, ":method", "CONNECT")
+                writeHpackLiteralHeader(out, ":authority", authority)
+                writeHpackLiteralHeader(out, "proxy-authorization", authHeaderVal)
+                writeHpackLiteralHeader(out, "user-agent", MOZILLA_VPN_UA)
+                val hpack = out.toByteArray()
+
                 try {
                     synchronized(writeLock) {
-                        val out = rawOut ?: throw IllegalStateException("H2 output closed")
-                        writeFrameLocked(out, type = 0x01, flags = 0x04, streamId = retryId, payload = retryHpack)
-                        out.flush()
+                        val raw = rawOut ?: throw IllegalStateException("H2 output closed")
+                        writeFrameLocked(raw, type = 0x01, flags = 0x04, streamId = streamId, payload = hpack)
+                        raw.flush()
                     }
-                    val retryStatus = retryStream.awaitResponseStatus(timeoutMs)
-                    if (retryStatus in 200..299) return retryStream
-                } catch (_: Exception) {}
-                streams.remove(retryId)
-                sendRstStream(retryId)
-                return null
-            }
-            if (status !in 200..299) {
+                } catch (_: Exception) {
+                    streams.remove(streamId)
+                    return null
+                }
+
+                val status = stream.awaitResponseStatus(timeoutMs)
+                if (status in 200..299) {
+                    return stream
+                }
                 streams.remove(streamId)
                 sendRstStream(streamId)
-                LogRepository.w("[FirefoxVpn] Edge CONNECT to $authority rejected with HTTP status $status", "FirefoxVpn")
-                return null
+                if (status != 407 && status != 401) {
+                    LogRepository.w("[FirefoxVpn] Edge CONNECT to $authority rejected with HTTP status $status", "FirefoxVpn")
+                    return null
+                }
             }
-            return stream
+            LogRepository.w("[FirefoxVpn] H2 CONNECT to $authority failed; falling back to HTTP/1.1 CONNECT...", "FirefoxVpn")
+            return openHttp1ConnectStream(targetHost, targetPort, timeoutMs)
         }
 
         fun sendDataFrame(streamId: Int, data: ByteArray, offset: Int, length: Int, endStream: Boolean) {
@@ -598,12 +685,16 @@ class FirefoxVpnExitTunnel(
 
     private class H2Stream(
         val streamId: Int,
-        private val session: H2ConnectSession
+        private val session: H2ConnectSession,
+        private val directSocket: Socket? = null,
+        private val directOut: OutputStream? = null
     ) {
         private val statusQueue = LinkedBlockingQueue<Int>(1)
         private val dataQueue = LinkedBlockingQueue<ByteArray>(2048)
         private val eofSentinel = ByteArray(0)
         private val closed = AtomicBoolean(false)
+
+        fun isClosed(): Boolean = closed.get()
 
         fun onHeaders(status: Int) {
             statusQueue.offer(status)
@@ -623,6 +714,7 @@ class FirefoxVpnExitTunnel(
             closed.set(true)
             statusQueue.offer(-1)
             dataQueue.offer(eofSentinel)
+            runCatching { directSocket?.close() }
         }
 
         fun awaitResponseStatus(timeoutMs: Long): Int {
@@ -649,13 +741,24 @@ class FirefoxVpnExitTunnel(
 
         fun write(data: ByteArray, offset: Int = 0, length: Int = data.size) {
             if (closed.get()) throw IllegalStateException("Stream $streamId closed")
-            session.sendDataFrame(streamId, data, offset, length, endStream = false)
+            if (directOut != null) {
+                synchronized(directOut) {
+                    directOut.write(data, offset, length)
+                    directOut.flush()
+                }
+            } else {
+                session.sendDataFrame(streamId, data, offset, length, endStream = false)
+            }
         }
 
         fun close() {
             if (closed.getAndSet(true)) return
-            runCatching { session.sendDataFrame(streamId, ByteArray(0), 0, 0, endStream = true) }
-            session.sendRstStream(streamId)
+            if (directSocket != null) {
+                runCatching { directSocket.close() }
+            } else {
+                runCatching { session.sendDataFrame(streamId, ByteArray(0), 0, 0, endStream = true) }
+                session.sendRstStream(streamId)
+            }
         }
     }
 
@@ -975,47 +1078,49 @@ class FirefoxVpnExitTunnel(
     }
 
     private fun verifyDataPlane(socksPort: Int): String? {
-        try {
-            Socket().use { socket ->
-                socket.soTimeout = 6000
-                socket.connect(InetSocketAddress("127.0.0.1", socksPort), 2500)
-                val out = socket.getOutputStream()
-                val input = socket.getInputStream()
-                out.write(byteArrayOf(0x05, 0x01, 0x00))
-                out.flush()
-                val authResp = ByteArray(2)
-                readFully(input, authResp)
-                if (authResp[0] == 0x05.toByte() && authResp[1] == 0x00.toByte()) {
-                    val req = byteArrayOf(0x05, 0x01, 0x00, 0x01, 1, 1, 1, 1, 0x00, 0x50)
-                    out.write(req)
+        for ((ipBytes, hostHdr) in listOf(
+            byteArrayOf(1, 1, 1, 1) to "1.1.1.1",
+            byteArrayOf(1, 0, 0, 1) to "1.0.0.1"
+        )) {
+            try {
+                Socket().use { socket ->
+                    socket.soTimeout = 6000
+                    socket.connect(InetSocketAddress("127.0.0.1", socksPort), 2500)
+                    val out = socket.getOutputStream()
+                    val input = socket.getInputStream()
+                    out.write(byteArrayOf(0x05, 0x01, 0x00))
                     out.flush()
-                    val connResp = ByteArray(4)
-                    readFully(input, connResp)
-                    if (connResp[1] == 0x00.toByte()) {
-                        when (connResp[3]) {
-                            0x01.toByte() -> readFully(input, ByteArray(4 + 2))
-                            0x03.toByte() -> {
-                                val len = input.read()
-                                if (len > 0) readFully(input, ByteArray(len + 2))
-                            }
-                            0x04.toByte() -> readFully(input, ByteArray(16 + 2))
-                        }
-                        val httpReq = "GET /cdn-cgi/trace HTTP/1.1\r\nHost: 1.1.1.1\r\nUser-Agent: AetherST/2.5\r\nConnection: close\r\n\r\n"
-                        out.write(httpReq.toByteArray(Charsets.US_ASCII))
+                    val authResp = ByteArray(2)
+                    readFully(input, authResp)
+                    if (authResp[0] == 0x05.toByte() && authResp[1] == 0x00.toByte()) {
+                        val req = byteArrayOf(0x05, 0x01, 0x00, 0x01, ipBytes[0], ipBytes[1], ipBytes[2], ipBytes[3], 0x00, 0x50)
+                        out.write(req)
                         out.flush()
-                        val text = input.bufferedReader(Charsets.US_ASCII).readText()
-                        val ip = Regex("""(?m)^ip=(.+)$""").find(text)?.groupValues?.get(1)?.trim()
-                        val loc = Regex("""(?m)^loc=(.+)$""").find(text)?.groupValues?.get(1)?.trim()?.uppercase()
-                        if (!ip.isNullOrBlank() && loc != "IR") {
-                            if (!loc.isNullOrBlank() && loc.length == 2) {
-                                runCatching { IpInfoRepository.updateFromExitLine(ip, loc, "FirefoxVPN") }
+                        val connResp = ByteArray(4)
+                        readFully(input, connResp)
+                        if (connResp[1] == 0x00.toByte()) {
+                            when (connResp[3]) {
+                                0x01.toByte() -> readFully(input, ByteArray(4 + 2))
+                                0x03.toByte() -> {
+                                    val len = input.read()
+                                    if (len > 0) readFully(input, ByteArray(len + 2))
+                                }
+                                0x04.toByte() -> readFully(input, ByteArray(16 + 2))
                             }
-                            return ip
+                            val httpReq = "GET /cdn-cgi/trace HTTP/1.1\r\nHost: $hostHdr\r\nUser-Agent: AetherST/2.5\r\nConnection: close\r\n\r\n"
+                            out.write(httpReq.toByteArray(Charsets.US_ASCII))
+                            out.flush()
+                            val text = input.bufferedReader(Charsets.US_ASCII).readText()
+                            val ip = Regex("""(?m)^ip=(.+)$""").find(text)?.groupValues?.get(1)?.trim()
+                            val loc = Regex("""(?m)^loc=(.+)$""").find(text)?.groupValues?.get(1)?.trim()?.uppercase()
+                            if (!ip.isNullOrBlank() && loc != "IR") {
+                                return ip
+                            }
                         }
                     }
                 }
-            }
-        } catch (_: Exception) {}
+            } catch (_: Exception) {}
+        }
         return null
     }
 
@@ -1054,9 +1159,9 @@ class FirefoxVpnExitTunnel(
         private const val FXA_SCOPE_VPN = "profile https://identity.mozilla.com/apps/vpn"
 
         private val FXA_CLIENT_IDS = listOf(
-            "5882386c6d801776", // Official Firefox VPN proxy / Desktop FxA client ID (used by FoxyVPN & Kumiho)
-            "a2270f727f45f648", // Firefox Private Network / Fenix
-            "e6eb0d1e856335fc"  // Mozilla VPN
+            "e6eb0d1e856335fc", // Official Mozilla VPN client ID
+            "5882386c6d801776", // Official Firefox VPN proxy / Desktop FxA client ID
+            "a2270f727f45f648"  // Firefox Private Network / Fenix
         )
 
         /**
@@ -1064,21 +1169,164 @@ class FirefoxVpnExitTunnel(
          * (`vpn-serverlist` collection), falling back to official Fastly MASQUE/CONNECT aggregate hostnames
          * (`<cc>.m1.fastly-masque.net:443`).
          */
+        data class FirefoxServerOption(
+            val id: String,
+            val countryCode: String,
+            val titleFa: String,
+            val titleEn: String,
+            val subtitle: String
+        )
+
+        val BUILTIN_SERVER_OPTIONS: List<FirefoxServerOption> = listOf(
+            FirefoxServerOption("us", "US", "آمریکا (اتوماتیک سریع‌ترین سرور)", "United States (Auto Best)", "us.m1.fastly-masque.net:443"),
+            FirefoxServerOption("de", "DE", "آلمان (فرانکفورت / برلین)", "Germany (Frankfurt / Berlin)", "de.m1.fastly-masque.net:443"),
+            FirefoxServerOption("nl", "NL", "هلند (آمستردام)", "Netherlands (Amsterdam)", "nl.m1.fastly-masque.net:443"),
+            FirefoxServerOption("gb", "GB", "بریتانیا (لندن / منچستر)", "United Kingdom (London)", "gb.m1.fastly-masque.net:443"),
+            FirefoxServerOption("fr", "FR", "فرانسه (پاریس / مارسی)", "France (Paris)", "fr.m1.fastly-masque.net:443"),
+            FirefoxServerOption("ch", "CH", "سوئیس (زوریخ)", "Switzerland (Zurich)", "ch.m1.fastly-masque.net:443"),
+            FirefoxServerOption("se", "SE", "سوئد (استکهلم / مالمو)", "Sweden (Stockholm)", "se.m1.fastly-masque.net:443"),
+            FirefoxServerOption("fi", "FI", "فنلاند (هلسینکی)", "Finland (Helsinki)", "fi.m1.fastly-masque.net:443"),
+            FirefoxServerOption("ca", "CA", "کانادا (تورنتو / مونترال / ونکوور)", "Canada (Toronto / Vancouver)", "ca.m1.fastly-masque.net:443"),
+            FirefoxServerOption("at", "AT", "اتریش (وین)", "Austria (Vienna)", "at.m1.fastly-masque.net:443"),
+            FirefoxServerOption("es", "ES", "اسپانیا (مادرید)", "Spain (Madrid)", "es.m1.fastly-masque.net:443"),
+            FirefoxServerOption("it", "IT", "ایتالیا (میلان / رم)", "Italy (Milan / Rome)", "it.m1.fastly-masque.net:443"),
+            FirefoxServerOption("jp", "JP", "ژاپن (توکیو / اوزاکا)", "Japan (Tokyo / Osaka)", "jp.m1.fastly-masque.net:443"),
+            FirefoxServerOption("sg", "SG", "سنگاپور (سنگاپور)", "Singapore", "sg.m1.fastly-masque.net:443"),
+            FirefoxServerOption("au", "AU", "استرالیا (سیدنی / ملبورن)", "Australia (Sydney)", "au.m1.fastly-masque.net:443"),
+            FirefoxServerOption("be", "BE", "بلژیک (بروکسل)", "Belgium (Brussels)", "be.m1.fastly-masque.net:443"),
+            FirefoxServerOption("dk", "DK", "دانمارک (کپنهاگ)", "Denmark (Copenhagen)", "dk.m1.fastly-masque.net:443"),
+            FirefoxServerOption("ie", "IE", "ایرلند (دوبلین)", "Ireland (Dublin)", "ie.m1.fastly-masque.net:443"),
+            FirefoxServerOption("no", "NO", "نروژ (اسلو)", "Norway (Oslo)", "no.m1.fastly-masque.net:443"),
+            FirefoxServerOption("pl", "PL", "لهستان (ورشو)", "Poland (Warsaw)", "pl.m1.fastly-masque.net:443"),
+            FirefoxServerOption("pt", "PT", "پرتغال (لیسبون)", "Portugal (Lisbon)", "pt.m1.fastly-masque.net:443"),
+            FirefoxServerOption("cz", "CZ", "جمهوری چک (پراگ)", "Czechia (Prague)", "cz.m1.fastly-masque.net:443"),
+            FirefoxServerOption("ro", "RO", "رومانی (بخارست)", "Romania (Bucharest)", "ro.m1.fastly-masque.net:443"),
+            FirefoxServerOption("bg", "BG", "بلغارستان (صوفیه)", "Bulgaria (Sofia)", "bg.m1.fastly-masque.net:443"),
+            FirefoxServerOption("hu", "HU", "مجارستان (بوداپست)", "Hungary (Budapest)", "hu.m1.fastly-masque.net:443")
+        )
+
+        fun extractCountryCode(rawSpec: String): String {
+            val trimmed = rawSpec.trim()
+            if (trimmed.isEmpty()) return "US"
+            if (trimmed.contains("|")) {
+                val cc = trimmed.substringBefore("|").trim().uppercase()
+                if (cc.length == 2) return if (cc == "UK") "GB" else cc
+            }
+            if (trimmed.contains(".")) {
+                val prefix = trimmed.substringBefore(".").trim().uppercase()
+                if (prefix.length == 2) return if (prefix == "UK") "GB" else prefix
+            }
+            val code = trimmed.take(2).uppercase()
+            return if (code == "UK") "GB" else code
+        }
+
+        suspend fun fetchLiveServerOptions(
+            socksHost: String = "127.0.0.1",
+            socksPort: Int = 2021
+        ): List<FirefoxServerOption> = withContext(Dispatchers.IO) {
+            val combined = mutableListOf<FirefoxServerOption>()
+            combined.addAll(BUILTIN_SERVER_OPTIONS)
+
+            val live = runCatching {
+                val client = buildClient(socksHost, socksPort, timeoutSec = 4)
+                val req = Request.Builder()
+                    .url(REMOTE_SETTINGS_URL)
+                    .header("User-Agent", MOZILLA_VPN_UA)
+                    .header("Accept", "application/json")
+                    .get()
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@runCatching emptyList<FirefoxServerOption>()
+                    val body = resp.body?.string() ?: return@runCatching emptyList<FirefoxServerOption>()
+                    val root = jsonParser.parseToJsonElement(body).jsonObject
+                    val dataArr = root["data"]?.jsonArray ?: return@runCatching emptyList<FirefoxServerOption>()
+                    val discovered = mutableListOf<FirefoxServerOption>()
+                    for (recElem in dataArr) {
+                        val rec = recElem.jsonObject
+                        val code = (rec["code"]?.jsonPrimitive?.content ?: rec["country"]?.jsonPrimitive?.content ?: "US").uppercase()
+                        val countryName = rec["name"]?.jsonPrimitive?.content ?: code
+                        val cities = rec["cities"]?.jsonArray ?: continue
+                        for (cityElem in cities) {
+                            val cityObj = cityElem.jsonObject
+                            val cityName = cityObj["name"]?.jsonPrimitive?.content ?: cityObj["code"]?.jsonPrimitive?.content ?: ""
+                            val servers = cityObj["servers"]?.jsonArray ?: continue
+                            for (srvElem in servers) {
+                                val srv = srvElem.jsonObject
+                                if (srv["quarantined"]?.jsonPrimitive?.booleanOrNull == true) continue
+                                val srvName = srv["hostname"]?.jsonPrimitive?.content ?: srv["name"]?.jsonPrimitive?.content ?: ""
+                                val protocols = srv["protocols"]?.jsonArray
+                                var connectHost: String? = null
+                                var connectPort = 443
+                                if (protocols != null) {
+                                    for (pElem in protocols) {
+                                        val pObj = pElem.jsonObject
+                                        if (pObj["name"]?.jsonPrimitive?.content?.lowercase() == "connect") {
+                                            connectHost = pObj["host"]?.jsonPrimitive?.content?.trim()
+                                            connectPort = pObj["port"]?.jsonPrimitive?.intOrNull ?: 443
+                                            if (!connectHost.isNullOrBlank()) break
+                                        }
+                                    }
+                                }
+                                if (connectHost.isNullOrBlank()) {
+                                    val fallbackH = (srv["host"]?.jsonPrimitive?.content ?: srv["hostname"]?.jsonPrimitive?.content)?.trim()
+                                    if (!fallbackH.isNullOrBlank() && fallbackH.contains(".")) {
+                                        connectHost = fallbackH
+                                        connectPort = srv["port"]?.jsonPrimitive?.intOrNull ?: 443
+                                    }
+                                }
+                                if (!connectHost.isNullOrBlank()) {
+                                    val id = "${code.lowercase()}|$connectHost:$connectPort"
+                                    val cityLabel = if (cityName.isNotBlank()) "$countryName - $cityName" else countryName
+                                    val shortHost = srvName.ifBlank { connectHost.substringBefore(".") }
+                                    discovered.add(
+                                        FirefoxServerOption(
+                                            id = id,
+                                            countryCode = code,
+                                            titleFa = "$cityLabel ($shortHost)",
+                                            titleEn = "$cityLabel ($shortHost)",
+                                            subtitle = "$connectHost:$connectPort"
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    discovered
+                }
+            }.getOrDefault(emptyList())
+
+            combined.addAll(live)
+            combined.distinctBy { it.id.lowercase() }
+        }
+
         fun resolveCountryExitCandidates(
             countryCode: String,
             socksHost: String,
             socksPort: Int
         ): List<EdgeEndpoint> {
             val results = mutableListOf<EdgeEndpoint>()
-            val rawCc = countryCode.trim().uppercase()
+            val trimmedSpec = countryCode.trim()
+            val explicitHostPort = when {
+                trimmedSpec.contains("|") -> trimmedSpec.substringAfter("|").trim()
+                trimmedSpec.contains(".") -> trimmedSpec
+                else -> null
+            }
+            val rawCc = extractCountryCode(trimmedSpec)
             val targetCc = when {
                 rawCc.isBlank() || rawCc == "AUTO" -> "US"
                 rawCc == "UK" -> "GB"
                 else -> rawCc
             }
+            if (!explicitHostPort.isNullOrBlank()) {
+                val h = explicitHostPort.substringBefore(":").trim()
+                val pt = explicitHostPort.substringAfter(":", "443").toIntOrNull() ?: 443
+                if (h.isNotBlank()) {
+                    results.add(EdgeEndpoint(h, pt, targetCc))
+                }
+            }
 
             val fetched = runCatching {
-                val client = buildClient(socksHost, socksPort, timeoutSec = 10)
+                val client = buildClient(socksHost, socksPort, timeoutSec = 4)
                 val req = Request.Builder()
                     .url(REMOTE_SETTINGS_URL)
                     .header("User-Agent", MOZILLA_VPN_UA)
@@ -1206,13 +1454,15 @@ class FirefoxVpnExitTunnel(
 
             val client = buildClient(socksHost, socksPort, timeoutSec = 15)
 
-            if (!oauthAccessToken.isNullOrBlank()) {
-                val jwt = runCatching { requestGuardianProxyPass(client, oauthAccessToken!!) }.getOrNull()
+            val currentOAuth = oauthAccessToken
+            if (!currentOAuth.isNullOrBlank()) {
+                val jwt = runCatching { requestGuardianProxyPass(client, currentOAuth) }.getOrNull()
                 if (!jwt.isNullOrBlank()) return jwt
             }
 
-            if (!sessionTokenHex.isNullOrBlank()) {
-                val mintedOAuth = runCatching { exchangeSessionTokenForOAuth(client, sessionTokenHex!!) }.getOrNull()
+            val currentSession = sessionTokenHex
+            if (!currentSession.isNullOrBlank()) {
+                val mintedOAuth = runCatching { exchangeSessionTokenForOAuth(client, currentSession) }.getOrNull()
                 if (!mintedOAuth.isNullOrBlank()) {
                     val jwt = runCatching { requestGuardianProxyPass(client, mintedOAuth) }.getOrNull()
                     if (!jwt.isNullOrBlank()) return jwt
@@ -1267,27 +1517,29 @@ class FirefoxVpnExitTunnel(
 
                 val client = buildClient(socksHost, socksPort, timeoutSec = 15)
 
-                if (oauthAccessToken.isNullOrBlank() && !sessionTokenHex.isNullOrBlank()) {
-                    oauthAccessToken = runCatching { exchangeSessionTokenForOAuth(client, sessionTokenHex!!) }.getOrNull()
+                val sessHex = sessionTokenHex
+                if (oauthAccessToken.isNullOrBlank() && !sessHex.isNullOrBlank()) {
+                    oauthAccessToken = runCatching { exchangeSessionTokenForOAuth(client, sessHex) }.getOrNull()
                 }
 
-                val proxyPassJwt = if (!oauthAccessToken.isNullOrBlank()) {
-                    runCatching { requestGuardianProxyPass(client, oauthAccessToken!!) }.getOrNull()
+                val oauthTok = oauthAccessToken
+                val proxyPassJwt = if (!oauthTok.isNullOrBlank()) {
+                    runCatching { requestGuardianProxyPass(client, oauthTok) }.getOrNull()
                 } else null
 
                 // Always preserve sessionTokenHex if available so FirefoxVpnExitTunnel.start() can mint/renew
                 // 10-minute Guardian ProxyPass JWTs through Aether Layer-1 on every Connect!
                 when {
-                    !sessionTokenHex.isNullOrBlank() && !proxyPassJwt.isNullOrBlank() ->
-                        "fxa:$sessionTokenHex:${oauthAccessToken.orEmpty()}:$proxyPassJwt"
-                    !sessionTokenHex.isNullOrBlank() && !oauthAccessToken.isNullOrBlank() ->
-                        "fxa:$sessionTokenHex:$oauthAccessToken"
-                    !sessionTokenHex.isNullOrBlank() ->
-                        sessionTokenHex!!
+                    !sessHex.isNullOrBlank() && !proxyPassJwt.isNullOrBlank() ->
+                        "fxa:$sessHex:${oauthTok.orEmpty()}:$proxyPassJwt"
+                    !sessHex.isNullOrBlank() && !oauthTok.isNullOrBlank() ->
+                        "fxa:$sessHex:$oauthTok"
+                    !sessHex.isNullOrBlank() ->
+                        sessHex
                     !proxyPassJwt.isNullOrBlank() ->
                         proxyPassJwt
-                    !oauthAccessToken.isNullOrBlank() ->
-                        oauthAccessToken!!
+                    !oauthTok.isNullOrBlank() ->
+                        oauthTok
                     else ->
                         throw IllegalStateException("Could not extract valid sessionToken or ProxyPass from Firefox login")
                 }
@@ -1591,6 +1843,73 @@ class FirefoxVpnExitTunnel(
             throw IllegalStateException("Guardian /api/v1/fpn/token rejected request (HTTP $lastStatus: ${lastBody.take(120)})")
         }
 
+        private class Socks5RemoteDnsSocket(
+            private val socksHost: String,
+            private val socksPort: Int
+        ) : Socket() {
+            override fun connect(endpoint: java.net.SocketAddress?, timeout: Int) {
+                val inetEp = endpoint as? InetSocketAddress
+                    ?: throw java.io.IOException("Invalid endpoint: $endpoint")
+                val targetHost = inetEp.hostString.ifBlank { inetEp.hostName }
+                val targetPort = inetEp.port
+                val effectiveTimeout = if (timeout > 0) timeout else 12_000
+
+                super.connect(InetSocketAddress(socksHost, socksPort), effectiveTimeout)
+                soTimeout = effectiveTimeout
+                tcpNoDelay = true
+
+                val ins = DataInputStream(getInputStream())
+                val out = getOutputStream()
+                out.write(byteArrayOf(0x05, 0x01, 0x00))
+                out.flush()
+                if (ins.read() != 0x05 || ins.read() != 0x00) {
+                    close()
+                    throw java.io.IOException("SOCKS5 greeting rejected by $socksHost:$socksPort")
+                }
+
+                val hostBytes = targetHost.toByteArray(Charsets.UTF_8)
+                val req = ByteArray(7 + hostBytes.size)
+                req[0] = 0x05; req[1] = 0x01; req[2] = 0x00; req[3] = 0x03 // ATYP = 0x03 (Domain Name)
+                req[4] = hostBytes.size.toByte()
+                System.arraycopy(hostBytes, 0, req, 5, hostBytes.size)
+                req[5 + hostBytes.size] = ((targetPort ushr 8) and 0xFF).toByte()
+                req[6 + hostBytes.size] = (targetPort and 0xFF).toByte()
+                out.write(req)
+                out.flush()
+
+                val rVer = ins.read()
+                val rRep = ins.read()
+                ins.read()
+                val rAtyp = ins.read()
+                if (rVer != 0x05 || rRep != 0x00) {
+                    close()
+                    throw java.io.IOException("SOCKS5 CONNECT to $targetHost:$targetPort failed (rep=$rRep)")
+                }
+                val skip = when (rAtyp) {
+                    0x01 -> 6
+                    0x04 -> 18
+                    0x03 -> ins.readUnsignedByte() + 2
+                    else -> 6
+                }
+                ins.readFully(ByteArray(skip))
+            }
+        }
+
+        private class Socks5RemoteDnsSocketFactory(
+            private val socksHost: String,
+            private val socksPort: Int
+        ) : javax.net.SocketFactory() {
+            override fun createSocket(): Socket = Socks5RemoteDnsSocket(socksHost, socksPort)
+            override fun createSocket(host: String, port: Int): Socket =
+                Socks5RemoteDnsSocket(socksHost, socksPort).apply { connect(InetSocketAddress.createUnresolved(host, port), 12_000) }
+            override fun createSocket(host: String, port: Int, localHost: InetAddress?, localPort: Int): Socket =
+                createSocket(host, port)
+            override fun createSocket(host: InetAddress, port: Int): Socket =
+                Socks5RemoteDnsSocket(socksHost, socksPort).apply { connect(InetSocketAddress(host, port), 12_000) }
+            override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress?, localPort: Int): Socket =
+                createSocket(address, port)
+        }
+
         private fun buildClient(socksHost: String, socksPort: Int, timeoutSec: Long): OkHttpClient {
             val builder = OkHttpClient.Builder()
                 .connectTimeout(timeoutSec, TimeUnit.SECONDS)
@@ -1602,7 +1921,16 @@ class FirefoxVpnExitTunnel(
             }.getOrDefault(false)
 
             if (socksListening && socksPort > 0) {
-                builder.proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress(socksHost, socksPort)))
+                // CRITICAL FOR IRAN ISPs: Do NOT use Proxy.Type.SOCKS with OkHttp's default Dns.SYSTEM!
+                // Dns.SYSTEM calls Android's local ISP DNS (before VPN TUN is established), which times out
+                // or returns poisoned 10.10.34.35 for vpn.mozilla.org and accounts.firefox.com.
+                // Instead, return a placeholder InetAddress preserving the hostname and dial via ATYP=0x03!
+                builder.dns(object : okhttp3.Dns {
+                    override fun lookup(hostname: String): List<InetAddress> {
+                        return listOf(InetAddress.getByAddress(hostname, byteArrayOf(1, 1, 1, 1)))
+                    }
+                })
+                builder.socketFactory(Socks5RemoteDnsSocketFactory(socksHost, socksPort))
             }
             return builder.build()
         }
@@ -1679,18 +2007,11 @@ class FirefoxVpnExitTunnel(
             }
         }
 
-        private fun encodeConnectHeaders(
-            authority: String,
-            proxyPass: String,
-            userAgent: String,
-            useProxyPassPrefix: Boolean = false
-        ): ByteArray {
-            val clean = proxyPass.trim().removePrefix("Bearer ").removePrefix("ProxyPass ").trim()
-            val authHeader = if (useProxyPassPrefix) "ProxyPass $clean" else "Bearer $clean"
+        private fun encodeConnectHeaders(authority: String, proxyPass: String, userAgent: String): ByteArray {
             val out = ByteArrayOutputStream(256)
             writeHpackLiteralHeader(out, ":method", "CONNECT")
             writeHpackLiteralHeader(out, ":authority", authority)
-            writeHpackLiteralHeader(out, "proxy-authorization", authHeader)
+            writeHpackLiteralHeader(out, "proxy-authorization", "ProxyPass $proxyPass")
             writeHpackLiteralHeader(out, "user-agent", userAgent)
             return out.toByteArray()
         }
@@ -1722,7 +2043,19 @@ class FirefoxVpnExitTunnel(
 
         private fun decodeH2Status(buf: ByteArray, offset: Int, len: Int): Int {
             if (len <= 0 || offset >= buf.size) return -1
-            val b0 = buf[offset].toInt() and 0xFF
+            val end = minOf(buf.size, offset + len)
+            var pos = offset
+            // Skip any leading HPACK Dynamic Table Size Update instructions (001xxxxx, RFC 7541 Section 6.3)
+            while (pos < end && (buf[pos].toInt() and 0xE0) == 0x20) {
+                val prefix = buf[pos].toInt() and 0x1F
+                pos++
+                if (prefix == 0x1F) {
+                    while (pos < end && (buf[pos].toInt() and 0x80) != 0) pos++
+                    if (pos < end) pos++
+                }
+            }
+            if (pos >= end) pos = offset
+            val b0 = buf[pos].toInt() and 0xFF
             when (b0) {
                 0x88 -> return 200
                 0x89 -> return 204
@@ -1731,6 +2064,15 @@ class FirefoxVpnExitTunnel(
                 0x8c -> return 400
                 0x8d -> return 404
                 0x8e -> return 500
+            }
+            // Also scan the first 8 bytes after pos in case another indexed pseudo-header preceded :status
+            for (scan in pos until minOf(end, pos + 8)) {
+                when (buf[scan].toInt() and 0xFF) {
+                    0x88 -> return 200
+                    0x8c -> return 400
+                    0x8d -> return 404
+                    0x8e -> return 500
+                }
             }
             val idx = when {
                 (b0 and 0xC0) == 0x40 -> b0 and 0x3F
@@ -1799,7 +2141,7 @@ class FirefoxVpnExitTunnel(
                     0x03 -> ins.readUnsignedByte() + 2
                     else -> 6
                 }
-                ins.skipBytes(skip)
+                ins.readFully(ByteArray(skip))
                 sock
             } catch (_: Exception) {
                 runCatching { sock.close() }

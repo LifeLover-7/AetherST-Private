@@ -1,3 +1,9 @@
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URI
+import java.util.zip.GZIPInputStream
+import java.util.zip.ZipInputStream
+
 plugins {
   alias(libs.plugins.android.application)
   alias(libs.plugins.kotlin.android)
@@ -6,7 +12,6 @@ plugins {
 }
 
 run {
-  // SocksTunBridge retained
   val dupRelPaths = listOf(
     "composeApp/src/commonMain/kotlin/io/github/immaghzbad/aetherst/ui/DashboardScreen.kt",
     "composeApp/src/commonMain/kotlin/io/github/immaghzbad/aetherst/ui/FirefoxVpnDialog.kt",
@@ -21,18 +26,20 @@ run {
     if (f.exists()) f.delete()
   }
 
+  // 1. Bundle Sing-box v1.14.4 for Android (libsing-box.so)
   val jniDir = File(projectDir, "src/main/jniLibs/arm64-v8a")
   jniDir.mkdirs()
   val targetSo = File(jniDir, "libsing-box.so")
   if (!targetSo.exists() || targetSo.length() < 1024 * 1024) {
     try {
-      val url = java.net.URI("https://github.com/SagerNet/sing-box/releases/download/v1.14.4/sing-box-1.14.4-android-arm64.tar.gz").toURL()
-      val conn = (url.openConnection() as java.net.HttpURLConnection).apply {
+      val url = URI("https://github.com/SagerNet/sing-box/releases/download/v1.14.4/sing-box-1.14.4-android-arm64.tar.gz").toURL()
+      val conn = (url.openConnection() as HttpURLConnection).apply {
         connectTimeout = 20000
         readTimeout = 60000
         instanceFollowRedirects = true
       }
-      java.util.zip.GZIPInputStream(conn.inputStream).use { gz ->
+      val gz = GZIPInputStream(conn.inputStream)
+      try {
         val hdr = ByteArray(512)
         fun readExact(buf: ByteArray, len: Int): Int {
           var total = 0
@@ -51,7 +58,8 @@ run {
           val entrySize = sizeRaw.toLongOrNull(8) ?: 0L
           val typeFlag = hdr[156].toInt().toChar()
           if ((typeFlag == '0' || typeFlag == '\u0000') && entryName.endsWith("/sing-box") && entrySize > 1024 * 1024) {
-            targetSo.outputStream().use { out ->
+            val out = targetSo.outputStream()
+            try {
               val buf = ByteArray(32768)
               var remaining = entrySize
               while (remaining > 0) {
@@ -61,6 +69,8 @@ run {
                 out.write(buf, 0, n)
                 remaining -= n
               }
+            } finally {
+              out.close()
             }
             targetSo.setExecutable(true, false)
             break
@@ -75,9 +85,52 @@ run {
             }
           }
         }
+      } finally {
+        gz.close()
       }
     } catch (e: Exception) {
-      println("Sing-box v1.14.4 bundle notice: ${e.message}")
+      println("Sing-box v1.14.4 Android bundle notice: ${e.message}")
+    }
+  }
+
+  // 2. Bundle Sing-box v1.14.4 for Windows Desktop (sing-box.exe)
+  val desktopBinDir = File(rootProject.projectDir, "composeApp/src/desktopMain/resources/bin")
+  desktopBinDir.mkdirs()
+  val targetExe = File(desktopBinDir, "sing-box.exe")
+  if (!targetExe.exists() || targetExe.length() < 1024 * 1024) {
+    try {
+      val winUrl = URI("https://github.com/SagerNet/sing-box/releases/download/v1.14.4/sing-box-1.14.4-windows-amd64.zip").toURL()
+      val winConn = (winUrl.openConnection() as HttpURLConnection).apply {
+        connectTimeout = 20000
+        readTimeout = 60000
+        instanceFollowRedirects = true
+      }
+      val zis = ZipInputStream(winConn.inputStream)
+      try {
+        var entry = zis.nextEntry
+        while (entry != null) {
+          if (!entry.isDirectory && entry.name.endsWith("sing-box.exe")) {
+            val out = targetExe.outputStream()
+            try {
+              val buf = ByteArray(32768)
+              while (true) {
+                val n = zis.read(buf)
+                if (n <= 0) break
+                out.write(buf, 0, n)
+              }
+            } finally {
+              out.close()
+            }
+            break
+          }
+          zis.closeEntry()
+          entry = zis.nextEntry
+        }
+      } finally {
+        zis.close()
+      }
+    } catch (e: Exception) {
+      println("Sing-box v1.14.4 Desktop bundle notice: ${e.message}")
     }
   }
 }
@@ -90,8 +143,8 @@ android {
     applicationId = "io.github.immaghzbad.aetherst"
     minSdk = 26
     targetSdk = 35
-    versionCode = 30
-    versionName = "2.4.1"
+    versionCode = 31
+    versionName = "2.4.2"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
