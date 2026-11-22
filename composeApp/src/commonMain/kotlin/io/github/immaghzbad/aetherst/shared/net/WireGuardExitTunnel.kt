@@ -387,11 +387,6 @@ class WireGuardExitTunnel(
         mtu: Int = INNER_WG_SAFE_MTU
     ): String {
         val cleanV4 = if (v4.contains('/')) v4 else "$v4/32"
-        val localAddresses = mutableListOf("\"$cleanV4\"")
-        if (v6.isNotBlank()) {
-            val safeV6 = if (v6.contains('/')) v6 else "$v6/128"
-            localAddresses.add("\"$safeV6\"")
-        }
 
         return """
         {
@@ -404,14 +399,12 @@ class WireGuardExitTunnel(
               {
                 "tag": "dns-cf-tcp",
                 "address": "tcp://1.1.1.1",
-                "detour": "proton-out",
-                "strategy": "ipv4_only"
+                "detour": "proton-out"
               },
               {
                 "tag": "dns-google-tcp",
                 "address": "tcp://8.8.8.8",
-                "detour": "proton-out",
-                "strategy": "ipv4_only"
+                "detour": "proton-out"
               }
             ],
             "final": "dns-cf-tcp",
@@ -423,16 +416,14 @@ class WireGuardExitTunnel(
               "tag": "socks-wg-exit-in",
               "listen": "127.0.0.1",
               "listen_port": $listenPort,
-              "sniff": true,
-              "domain_strategy": "ipv4_only"
+              "sniff": true
             },
             {
               "type": "http",
               "tag": "http-wg-exit-in",
               "listen": "127.0.0.1",
               "listen_port": ${listenPort - 1},
-              "sniff": true,
-              "domain_strategy": "ipv4_only"
+              "sniff": true
             }
           ],
           "outbounds": [
@@ -449,24 +440,17 @@ class WireGuardExitTunnel(
               "detour": "aether-socks-out",
               "server": "$endpointHost",
               "server_port": $endpointPort,
-              "local_address": [${localAddresses.joinToString(", ")}],
+              "local_address": ["$cleanV4"],
               "private_key": "$privateKey",
               "peer_public_key": "$publicKey",
-              "mtu": $mtu,
-              "domain_strategy": "ipv4_only"
+              "mtu": $mtu
             },
             {
-              "type": "block",
-              "tag": "block-out"
+              "type": "direct",
+              "tag": "direct"
             }
           ],
           "route": {
-            "rules": [
-              {
-                "ip_cidr": ["::/0"],
-                "outbound": "block-out"
-              }
-            ],
             "final": "proton-out"
           }
         }
@@ -491,12 +475,6 @@ class WireGuardExitTunnel(
         includeKeepaliveField: Boolean = false
     ): String {
         val cleanV4 = if (v4.contains('/')) v4 else "$v4/32"
-        val localAddresses = mutableListOf("\"$cleanV4\"")
-        if (v6.isNotBlank()) {
-            val safeV6 = if (v6.contains('/')) v6 else "$v6/128"
-            localAddresses.add("\"$safeV6\"")
-        }
-
         val keepaliveProp = if (includeKeepaliveField) ",\n              \"keepalive\": 25" else ""
 
         val tunInboundBlock = if (includeTunInbound) {
@@ -526,14 +504,12 @@ class WireGuardExitTunnel(
               {
                 "tag": "dns-cf-tcp",
                 "address": "tcp://1.1.1.1",
-                "detour": "proton-out",
-                "strategy": "ipv4_only"
+                "detour": "proton-out"
               },
               {
                 "tag": "dns-google-tcp",
                 "address": "tcp://8.8.8.8",
-                "detour": "proton-out",
-                "strategy": "ipv4_only"
+                "detour": "proton-out"
               }
             ],
             "final": "dns-cf-tcp",
@@ -546,16 +522,14 @@ class WireGuardExitTunnel(
               "tag": "socks-wg-exit-in",
               "listen": "127.0.0.1",
               "listen_port": $listenPort,
-              "sniff": true,
-              "domain_strategy": "ipv4_only"
+              "sniff": true
             },
             {
               "type": "http",
               "tag": "http-wg-exit-in",
               "listen": "127.0.0.1",
               "listen_port": ${listenPort - 1},
-              "sniff": true,
-              "domain_strategy": "ipv4_only"
+              "sniff": true
             }
           ],
           "outbounds": [
@@ -576,24 +550,17 @@ class WireGuardExitTunnel(
               "detour": "warp-out",
               "server": "$endpointHost",
               "server_port": $endpointPort,
-              "local_address": [${localAddresses.joinToString(", ")}],
+              "local_address": ["$cleanV4"],
               "private_key": "$privateKey",
               "peer_public_key": "$publicKey",
-              "mtu": $mtu,
-              "domain_strategy": "ipv4_only"$keepaliveProp
+              "mtu": $mtu$keepaliveProp
             },
             {
-              "type": "block",
-              "tag": "block-out"
+              "type": "direct",
+              "tag": "direct"
             }
           ],
           "route": {
-            "rules": [
-              {
-                "ip_cidr": ["::/0"],
-                "outbound": "block-out"
-              }
-            ],
             "final": "proton-out"
           }
         }
@@ -681,8 +648,12 @@ class WireGuardExitTunnel(
         val bestEndpoint = resolveBestSavedWarpEndpoint(workDir)
 
         for (dir in searchDirs) {
-            for (fn in listOf("aether.toml", "aether-wg.toml", "aether-singbox-warp.toml")) {
-                val f = File(dir, fn)
+            if (!dir.exists() || !dir.isDirectory) continue
+            val priorityNames = listOf("aether.toml", "aether-wg.toml", "aether-singbox-warp.toml", "aether-masque.toml")
+            val allTomls = (priorityNames.map { File(dir, it) } +
+                (dir.listFiles()?.filter { it.name.endsWith(".toml") && !it.name.contains("secondary") && !it.name.contains("gool") } ?: emptyList()))
+                .distinctBy { it.absolutePath }
+            for (f in allTomls) {
                 if (f.exists() && f.length() > 0) {
                     val parsed = parseWarpIdentityFromToml(f, customPrivateKey, bestEndpoint)
                     if (parsed != null) return parsed
@@ -690,7 +661,11 @@ class WireGuardExitTunnel(
             }
         }
 
+        // Register a real Cloudflare WARP identity through Layer-1's active SOCKS5 proxy (primarySocksHost:primarySocksPort)
         val keyPair = WireGuardCrypto.generateKeyPair()
+        val registered = registerWarpViaLayer1Socks(keyPair, bestEndpoint, workDir)
+        if (registered != null) return registered
+
         return WarpIdentity(
             deviceId = UUID.randomUUID().toString(),
             accessToken = UUID.randomUUID().toString(),
@@ -703,6 +678,77 @@ class WireGuardExitTunnel(
             clientId = "AAAA",
             reserved = listOf(0, 0, 0)
         )
+    }
+
+    private fun registerWarpViaLayer1Socks(
+        keyPair: WireGuardCrypto.KeyPair,
+        bestEndpoint: Pair<String, Int>,
+        workDir: File
+    ): WarpIdentity? {
+        return try {
+            val proxy = if (isPortListening(primarySocksHost, primarySocksPort)) {
+                java.net.Proxy(java.net.Proxy.Type.SOCKS, InetSocketAddress(primarySocksHost, primarySocksPort))
+            } else {
+                java.net.Proxy.NO_PROXY
+            }
+            val url = java.net.URI("https://api.cloudflareclient.com/v0a2158/reg").toURL()
+            val conn = (url.openConnection(proxy) as java.net.HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 8000
+                readTimeout = 8000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("CF-Client-Version", "a-6.30-3596")
+                setRequestProperty("User-Agent", "okhttp/3.12.1")
+            }
+            val payload = """{"key":"${keyPair.publicKey}","install_id":"","fcm_token":"","model":"PC","serial_number":"${UUID.randomUUID()}","locale":"en_US"}"""
+            conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+            if (conn.responseCode !in 200..299) return null
+            val resp = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val v4 = Regex(""""v4"\s*:\s*"([^"]+)"""").find(resp)?.groupValues?.get(1)?.substringBefore('/') ?: "172.16.0.2"
+            val v6 = Regex(""""v6"\s*:\s*"([^"]+)"""").find(resp)?.groupValues?.get(1)?.substringBefore('/') ?: "2606:4700:110::2"
+            val clientId = Regex(""""client_id"\s*:\s*"([^"]+)"""").find(resp)?.groupValues?.get(1) ?: "AAAA"
+            val reserved = mutableListOf(0, 0, 0)
+            runCatching {
+                val b = Base64.getDecoder().decode(clientId)
+                if (b.size >= 3) {
+                    reserved[0] = b[0].toInt() and 0xFF
+                    reserved[1] = b[1].toInt() and 0xFF
+                    reserved[2] = b[2].toInt() and 0xFF
+                }
+            }
+            val id = WarpIdentity(
+                deviceId = UUID.randomUUID().toString(),
+                accessToken = UUID.randomUUID().toString(),
+                endpoint = bestEndpoint.first,
+                port = bestEndpoint.second,
+                ipv4 = v4,
+                ipv6 = v6,
+                privateKey = keyPair.privateKey,
+                publicKey = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=",
+                clientId = clientId,
+                reserved = reserved
+            )
+            runCatching {
+                File(workDir, "aether-singbox-warp.toml").writeText(
+                    """
+                    device_id = "${id.deviceId}"
+                    access_token = "${id.accessToken}"
+                    ipv4 = "${id.ipv4}"
+                    ipv6 = "${id.ipv6}"
+                    wg_private_key = "${id.privateKey}"
+                    wg_peer_public_key = "${id.publicKey}"
+                    client_id = "${id.clientId}"
+                    assigned_endpoint = "${id.endpoint}:${id.port}"
+                    """.trimIndent()
+                )
+            }
+            LogRepository.i("[WgExit] Registered fresh Cloudflare WARP identity for Stage 2 (${id.ipv4})", "WgExit")
+            id
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun parseWarpIdentityFromToml(

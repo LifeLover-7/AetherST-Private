@@ -94,7 +94,21 @@ class AetherProcessRunner(private val context: Context) {
                         updateState(ConnectionStatus.RECONNECTING, attemptId)
                         delay(waitTime.milliseconds)
                     } else {
-                        LogRepository.i("Starting system core...")
+                        LogRepository.i("=== AetherST Engine v2.4.0 (Hybrid Layer-1 libaether.so + Layer-2 Sing-box v1.14.4) ===")
+                        LogRepository.i("Starting Layer-1 Aether anti-DPI core...")
+                        runCatching {
+                            val staleSingBoxCfg = java.io.File(context.filesDir, "config.json")
+                            if (staleSingBoxCfg.exists()) staleSingBoxCfg.delete()
+                            context.filesDir.listFiles()?.forEach { f ->
+                                if (f.name.endsWith(".lastconn") || f.name.endsWith(".json")) {
+                                    val txt = runCatching { f.readText() }.getOrDefault("")
+                                    if (txt.contains("37.19.199.139") || txt.contains("185.159.157.")) {
+                                        f.delete()
+                                        LogRepository.i("[CacheClean] Purged poisoned cache file: ${f.name}")
+                                    }
+                                }
+                            }
+                        }
                         lastBindAddress = bindAddress
                     }
 

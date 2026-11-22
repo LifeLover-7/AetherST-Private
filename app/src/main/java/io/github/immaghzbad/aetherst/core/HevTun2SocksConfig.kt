@@ -29,12 +29,11 @@ object HevTun2SocksConfig {
         sb.append("\nsocks5:\n")
         sb.append("  address: $socksAddress\n")
         sb.append("  port: $socksPort\n")
+        // Always use RFC 1928 standard SOCKS5 UDP ASSOCIATE ('udp', cmd=0x03) instead of proprietary
+        // fwd-udp-in-tcp ('tcp', cmd=0x05) which triggers 'socks5: unsupported command 5' on standard cores.
         when (udpMode.lowercase().trim()) {
-            "udp" -> sb.append("  udp: 'udp'\n")
-            "tcp" -> sb.append("  udp: 'tcp'\n")
-            "true", "icmp" -> sb.append("  udp: 'tcp'\n")
-            "off", "disable", "disabled", "none" -> { }
-            else -> sb.append("  udp: 'tcp'\n")
+            "off", "disable", "disabled", "none", "" -> { }
+            else -> sb.append("  udp: 'udp'\n")
         }
 
         sb.append("\nmapdns:\n")

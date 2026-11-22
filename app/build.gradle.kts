@@ -6,10 +6,7 @@ plugins {
 }
 
 run {
-  val legacyBridge = File(projectDir, "src/main/java/io/github/immaghzbad/aetherst/core/SocksTunBridge.kt")
-  if (legacyBridge.exists()) {
-    legacyBridge.delete()
-  }
+  // SocksTunBridge retained
   val dupRelPaths = listOf(
     "composeApp/src/commonMain/kotlin/io/github/immaghzbad/aetherst/ui/DashboardScreen.kt",
     "composeApp/src/commonMain/kotlin/io/github/immaghzbad/aetherst/ui/FirefoxVpnDialog.kt",
@@ -93,8 +90,8 @@ android {
     applicationId = "io.github.immaghzbad.aetherst"
     minSdk = 26
     targetSdk = 35
-    versionCode = 27
-    versionName = "2.2.0"
+    versionCode = 30
+    versionName = "2.4.1"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
