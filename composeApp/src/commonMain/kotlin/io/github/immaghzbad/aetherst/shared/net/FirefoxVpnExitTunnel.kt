@@ -758,7 +758,7 @@ class FirefoxVpnExitTunnel(
         fun close() {
             if (closed.getAndSet(true)) return
             if (directSocket != null) {
-                runCatching { directSocket.close() }
+                runCatching { directSocket?.close() }
             } else {
                 runCatching { session.sendDataFrame(streamId, ByteArray(0), 0, 0, endStream = true) }
                 session.sendRstStream(streamId)

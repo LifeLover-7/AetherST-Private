@@ -595,13 +595,12 @@ class WireGuardExitTunnel(
             logThread = Thread({
                 try {
                     BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
-                        var line: String?
-                        while (proc.isAlive && reader.readLine().also { line = it } != null) {
-                            val l = line ?: break
-                            if (l.contains("ERROR", ignoreCase = true) || l.contains("FATAL", ignoreCase = true) || l.contains("[-]", ignoreCase = true)) {
-                                LogRepository.e("[WgExitCore] $l", "WgExit")
+                        while (proc.isAlive) {
+                            val line = reader.readLine() ?: break
+                            if (line.contains("ERROR", ignoreCase = true) || line.contains("FATAL", ignoreCase = true) || line.contains("[-]", ignoreCase = true)) {
+                                LogRepository.e("[WgExitCore] $line", "WgExit")
                             } else {
-                                LogRepository.i("[WgExitCore] $l", "WgExit")
+                                LogRepository.i("[WgExitCore] $line", "WgExit")
                             }
                         }
                     }
