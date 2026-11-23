@@ -6,6 +6,7 @@ import io.github.immaghzbad.aetherst.shared.model.CustomWireGuardConfig
 import io.github.immaghzbad.aetherst.shared.util.WireGuardConfigParser
 import java.io.BufferedReader
 import java.io.DataInputStream
+import java.io.EOFException
 import java.io.File
 import java.io.InputStream
 import java.io.InputStreamReader
@@ -16,6 +17,9 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import javax.net.ssl.SNIHostName
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
 import java.security.SecureRandom
 import java.util.Base64
 import java.util.UUID
@@ -523,8 +527,14 @@ class WireGuardExitTunnel(
             }.getOrDefault(".")
             val workDir = File(workDirStr).apply { mkdirs() }
 
-            val singBoxBin = binaryPath?.takeIf { File(it).exists() } ?: findSingBoxBinary()
-            val aetherBin = findAetherBinary(singBoxBin, workDir)
+            // Keep the raw binary path for locating sibling libaether.so, but only run sing-box
+            // when its own executable reports the exact schema version required by these configs.
+            val rawSingBoxBin = binaryPath?.takeIf { File(it).exists() } ?: findSingBoxBinary()
+            val singBoxBin = rawSingBoxBin?.takeIf { isSingBoxV144(it) }
+            if (rawSingBoxBin != null && singBoxBin == null) {
+                LogRepository.w("[WgExit] sing-box binary is missing, unexecutable, or not v1.14.4; disabling Sing-box methods and retaining native Aether fallback", "WgExit")
+            }
+            val aetherBin = findAetherBinary(rawSingBoxBin, workDir)
 
             val parsedEndpoint = WireGuardConfigParser.parseEndpointHostPort(config.endpoint)
             if (parsedEndpoint == null) {
@@ -820,24 +830,37 @@ class WireGuardExitTunnel(
             }, "WgExit-Logger").apply { isDaemon = true; start() }
 
             val deadline = System.currentTimeMillis() + waitMs
+            var nextProbeAt = 0L
+            var lastProbeSummary = "local SOCKS listener did not become ready"
             while (isRunning.get() && System.currentTimeMillis() < deadline) {
-                if (!proc.isAlive) return false
-                if (isPortListening("127.0.0.1", localListenPort)) {
+                if (!proc.isAlive) {
+                    val exitCode = runCatching { proc.exitValue() }.getOrNull()
+                    LogRepository.e("[WgExit] Child process exited before exit-IP verification (exitCode=$exitCode, command=${cmd.firstOrNull()})", "WgExit")
+                    return false
+                }
+                val now = System.currentTimeMillis()
+                if (now >= nextProbeAt && isPortListening("127.0.0.1", localListenPort)) {
+                    nextProbeAt = now + 1000L
                     val probe = probeExitViaSocks(localListenPort)
-                    if (probe != null && probe.ip.isNotBlank() && !probe.ip.startsWith("104.28.") && !probe.country.equals("IR", ignoreCase = true)) {
+                    if (probe != null && probe.ip.isNotBlank() && !probe.ip.startsWith("104.28.") &&
+                        !probe.country.equals("IR", ignoreCase = true) && probe.country.length == 2) {
                         verifiedExitIp = probe.ip
-                        if (probe.country.length == 2) {
-                            runCatching {
-                                IpInfoRepository.updateFromExitLine(probe.ip, probe.country, "ProtonWG")
-                            }
+                        runCatching {
+                            IpInfoRepository.updateFromExitLine(probe.ip, probe.country, "ProtonWG")
                         }
+                        LogRepository.i("[WgExit] Exit verification passed through local SOCKS: ${probe.ip} (${probe.country})", "WgExit")
                         return true
                     }
+                    lastProbeSummary = "exit probe returned no valid non-primary exit IP"
                 }
                 Thread.sleep(120)
             }
+            if (proc.isAlive) {
+                LogRepository.e("[WgExit] Child process stayed alive but Layer-2 SOCKS exit verification timed out: $lastProbeSummary", "WgExit")
+            }
             false
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            LogRepository.e("[WgExit] Child launch/verification exception: ${e.javaClass.simpleName}: ${e.message}", "WgExit")
             false
         }
     }
@@ -1511,6 +1534,31 @@ class WireGuardExitTunnel(
         }.getOrDefault(host)
     }
 
+    private fun isSingBoxV144(path: String): Boolean {
+        val file = File(path)
+        if (!file.isFile || !file.canExecute()) {
+            LogRepository.w("[WgExit] sing-box candidate is not an executable file: $path", "WgExit")
+            return false
+        }
+        return try {
+            val process = ProcessBuilder(file.absolutePath, "version").redirectErrorStream(true).start()
+            val finished = process.waitFor(4, TimeUnit.SECONDS)
+            if (!finished) {
+                process.destroyForcibly()
+                LogRepository.w("[WgExit] sing-box version command timed out: $path", "WgExit")
+                return false
+            }
+            val output = process.inputStream.bufferedReader().use { it.readText() }.trim()
+            val version = Regex("""(?i)sing-box\s+version\s+([0-9]+\.[0-9]+\.[0-9]+)""")
+                .find(output)?.groupValues?.getOrNull(1)
+            LogRepository.i("[WgExit] Runtime sing-box version=${version ?: "unrecognized"}; required=1.14.4; path=$path", "WgExit")
+            process.exitValue() == 0 && version == "1.14.4"
+        } catch (e: Exception) {
+            LogRepository.w("[WgExit] Could not verify sing-box runtime version at $path: ${e.javaClass.simpleName}: ${e.message}", "WgExit")
+            false
+        }
+    }
+
     private fun findSingBoxBinary(): String? {
         val binName = if ((System.getProperty("os.name") ?: "").lowercase().contains("win")) "sing-box.exe" else "sing-box"
         val candidates = listOf(
@@ -1539,56 +1587,124 @@ class WireGuardExitTunnel(
 
     private fun probeExitViaSocks(socksPort: Int): ExitProbeResult? {
         if (!isRunning.get()) return null
-        val targets = listOf(
-            byteArrayOf(1, 1, 1, 1) to "1.1.1.1",
-            byteArrayOf(1, 0, 0, 1) to "1.0.0.1"
-        )
-        for ((ipBytes, hostHeader) in targets) {
-            if (!isRunning.get()) return null
-            try {
-                Socket().use { socket ->
-                    socket.soTimeout = 2200
-                    socket.connect(InetSocketAddress("127.0.0.1", socksPort), 1200)
-                    val out = socket.getOutputStream()
-                    val input = socket.getInputStream()
-                    out.write(byteArrayOf(0x05, 0x01, 0x00))
-                    out.flush()
-                    val authResp = ByteArray(2)
-                    readFully(input, authResp)
-                    if (authResp[0] == 0x05.toByte() && authResp[1] == 0x00.toByte()) {
-                        val req = byteArrayOf(
-                            0x05, 0x01, 0x00, 0x01,
-                            ipBytes[0], ipBytes[1], ipBytes[2], ipBytes[3],
-                            0x00, 0x50
-                        )
-                        out.write(req)
-                        out.flush()
-                        val connResp = ByteArray(4)
-                        readFully(input, connResp)
-                        if (connResp[1] == 0x00.toByte()) {
-                            when (connResp[3]) {
-                                0x01.toByte() -> readFully(input, ByteArray(6))
-                                0x03.toByte() -> {
-                                    val len = input.read()
-                                    if (len > 0) readFully(input, ByteArray(len + 2))
-                                }
-                                0x04.toByte() -> readFully(input, ByteArray(18))
-                            }
-                            val httpReq = "GET /cdn-cgi/trace HTTP/1.1\r\nHost: $hostHeader\r\nUser-Agent: curl/8.5.0\r\nConnection: close\r\n\r\n"
-                            out.write(httpReq.toByteArray(Charsets.US_ASCII))
-                            out.flush()
-                            val text = input.bufferedReader(Charsets.US_ASCII).readText()
-                            val ip = Regex("""(?m)^ip=(.+)$""").find(text)?.groupValues?.get(1)?.trim().orEmpty()
-                            val loc = Regex("""(?m)^loc=(.+)$""").find(text)?.groupValues?.get(1)?.trim().orEmpty()
-                            if (ip.isNotBlank()) {
-                                return ExitProbeResult(ip = ip, country = loc)
-                            }
-                        }
-                    }
+        val host = "www.cloudflare.com"
+        try {
+            Socket().use { proxySocket ->
+                proxySocket.soTimeout = 6500
+                proxySocket.tcpNoDelay = true
+                proxySocket.connect(InetSocketAddress("127.0.0.1", socksPort), 2500)
+                val input = DataInputStream(proxySocket.getInputStream())
+                val output = proxySocket.getOutputStream()
+
+                // RFC 1928 greeting: no-authentication only.
+                output.write(byteArrayOf(0x05, 0x01, 0x00))
+                output.flush()
+                val authVersion = input.readUnsignedByte()
+                val authMethod = input.readUnsignedByte()
+                if (authVersion != 0x05 || authMethod != 0x00) {
+                    throw java.io.IOException("SOCKS5 auth negotiation failed (version=$authVersion method=$authMethod)")
                 }
-            } catch (_: Exception) {}
+
+                // Use ATYP=DOMAIN so DNS resolution occurs inside the exit tunnel and TLS receives a real SNI.
+                val hostBytes = host.toByteArray(Charsets.US_ASCII)
+                if (hostBytes.isEmpty() || hostBytes.size > 255) throw java.io.IOException("Invalid probe hostname")
+                val request = byteArrayOf(0x05, 0x01, 0x00, 0x03, hostBytes.size.toByte()) +
+                    hostBytes + byteArrayOf(0x01, 0xBB.toByte()) // TCP/443
+                output.write(request)
+                output.flush()
+
+                val response = ByteArray(4)
+                readFully(input, response)
+                val version = response[0].toInt() and 0xFF
+                val rep = response[1].toInt() and 0xFF
+                val atyp = response[3].toInt() and 0xFF
+                if (version != 0x05 || rep != 0x00) {
+                    throw java.io.IOException("SOCKS5 CONNECT rejected (version=$version REP=$rep ATYP=$atyp)")
+                }
+                when (atyp) {
+                    0x01 -> readFully(input, ByteArray(6))
+                    0x03 -> {
+                        val boundLength = input.read()
+                        if (boundLength < 0) throw EOFException("EOF reading SOCKS5 bound-domain length")
+                        readFully(input, ByteArray(boundLength + 2))
+                    }
+                    0x04 -> readFully(input, ByteArray(18))
+                    else -> throw java.io.IOException("SOCKS5 CONNECT returned invalid BND.ATYP=$atyp")
+                }
+
+                // Keep platform CA and hostname verification enabled. Never use Trust-All here.
+                val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
+                val sslSocket = factory.createSocket(proxySocket, host, 443, true) as SSLSocket
+                sslSocket.use { ssl ->
+                    ssl.soTimeout = 6500
+                    val parameters = ssl.sslParameters
+                    parameters.serverNames = listOf(SNIHostName(host))
+                    parameters.endpointIdentificationAlgorithm = "HTTPS"
+                    ssl.sslParameters = parameters
+                    ssl.startHandshake()
+
+                    val requestText = "GET /cdn-cgi/trace HTTP/1.1\r\n" +
+                        "Host: $host\r\n" +
+                        "User-Agent: AetherST/2.4.4 (exit-check)\r\n" +
+                        "Accept: text/plain\r\n" +
+                        "Connection: close\r\n\r\n"
+                    ssl.outputStream.write(requestText.toByteArray(Charsets.US_ASCII))
+                    ssl.outputStream.flush()
+
+                    val reader = BufferedReader(InputStreamReader(ssl.inputStream, Charsets.US_ASCII))
+                    val statusLine = reader.readLine() ?: throw EOFException("HTTPS exit probe returned no status line")
+                    val statusCode = statusLine.split(' ').getOrNull(1)?.toIntOrNull() ?: -1
+                    val headers = mutableMapOf<String, String>()
+                    while (true) {
+                        val line = reader.readLine() ?: throw EOFException("EOF inside HTTPS exit-probe headers")
+                        if (line.isEmpty()) break
+                        val colon = line.indexOf(':')
+                        if (colon > 0) headers[line.substring(0, colon).trim().lowercase()] = line.substring(colon + 1).trim()
+                    }
+                    if (statusCode !in 200..299) throw java.io.IOException("Cloudflare trace HTTP status=$statusCode")
+
+                    val body = if (headers["transfer-encoding"]?.contains("chunked", ignoreCase = true) == true) {
+                        readChunkedAsciiBody(reader)
+                    } else {
+                        reader.readText()
+                    }
+                    val ip = Regex("""(?m)^ip=([^\r\n]+)\s*$""").find(body)?.groupValues?.get(1)?.trim().orEmpty()
+                    val loc = Regex("""(?m)^loc=([A-Za-z]{2})\s*$""").find(body)?.groupValues?.get(1)?.uppercase().orEmpty()
+                    if (ip.isBlank() || loc.length != 2) {
+                        throw java.io.IOException("Cloudflare trace body lacked a valid ip/loc (status=$statusCode)")
+                    }
+                    LogRepository.i("[WgExit] HTTPS exit probe through SOCKS succeeded: $ip ($loc)", "WgExit")
+                    return ExitProbeResult(ip = ip, country = loc)
+                }
+            }
+        } catch (e: Exception) {
+            LogRepository.w("[WgExit] HTTPS exit probe via SOCKS 127.0.0.1:$socksPort failed: ${e.javaClass.simpleName}: ${e.message}", "WgExit")
         }
         return null
+    }
+
+    private fun readChunkedAsciiBody(reader: BufferedReader): String {
+        val body = StringBuilder()
+        while (true) {
+            val sizeLine = reader.readLine() ?: throw EOFException("EOF reading HTTP chunk size")
+            val size = sizeLine.substringBefore(';').trim().toIntOrNull(16)
+                ?: throw java.io.IOException("Invalid HTTP chunk size: $sizeLine")
+            if (size == 0) {
+                while (true) {
+                    val trailer = reader.readLine() ?: break
+                    if (trailer.isEmpty()) break
+                }
+                break
+            }
+            repeat(size) {
+                val ch = reader.read()
+                if (ch < 0) throw EOFException("EOF inside HTTP chunk body")
+                body.append(ch.toChar())
+            }
+            val chunkTerminator = reader.readLine()
+            if (chunkTerminator == null) throw EOFException("EOF after HTTP chunk")
+        }
+        return body.toString()
     }
 
     private fun readFully(input: InputStream, buffer: ByteArray) {

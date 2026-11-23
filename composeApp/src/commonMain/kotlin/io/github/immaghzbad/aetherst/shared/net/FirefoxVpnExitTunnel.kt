@@ -37,6 +37,8 @@ import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.security.KeyStore
+import java.security.cert.CertificateException
+import java.security.cert.X509Certificate
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -372,7 +374,32 @@ class FirefoxVpnExitTunnel(
         private fun createSystemTrustManagers(): Array<javax.net.ssl.TrustManager> {
             val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
             tmf.init(null as KeyStore?)
-            return tmf.trustManagers
+            val delegate = tmf.trustManagers.filterIsInstance<X509TrustManager>().firstOrNull()
+                ?: throw IllegalStateException("Android system X509TrustManager is unavailable")
+
+            // Diagnostic wrapper only: it logs the peer chain on failure but delegates trust decisions
+            // unchanged to Android's system CA store. No custom CA and no Trust-All fallback is added.
+            val diagnostic = object : X509TrustManager {
+                override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+                    delegate.checkClientTrusted(chain, authType)
+                }
+
+                override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+                    val summary = chain.orEmpty().mapIndexed { index, cert ->
+                        "#$index subject=${cert.subjectX500Principal.name}; issuer=${cert.issuerX500Principal.name}; " +
+                            "notBefore=${cert.notBefore.time}; notAfter=${cert.notAfter.time}; sig=${cert.sigAlgName}"
+                    }.joinToString(" | ")
+                    try {
+                        delegate.checkServerTrusted(chain, authType)
+                    } catch (e: CertificateException) {
+                        LogRepository.e("[FirefoxVpn] Android system CA rejected server chain (authType=$authType): $summary; cause=${e.message}", "FirefoxVpn")
+                        throw e
+                    }
+                }
+
+                override fun getAcceptedIssuers(): Array<X509Certificate> = delegate.acceptedIssuers
+            }
+            return arrayOf(diagnostic)
         }
 
         private fun verifyEdgeHostname(ssl: SSLSocket, expectedHost: String) {
