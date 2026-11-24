@@ -582,7 +582,8 @@ class AetherProcessRunner(private val context: Context) {
             inputJob.cancel()
             val exitCode = try { withContext(Dispatchers.IO) { proc.waitFor() } } catch (_: Exception) { -1 }
             if (currentAttemptId.get() == attemptId) {
-                LogRepository.i("Core process terminated (Exit code: $exitCode)")
+                val unexpected = if (_connectionStatus.value == ConnectionStatus.RUNNING) "unexpectedly " else ""
+                LogRepository.w("Core process terminated ${unexpected}(Exit code: $exitCode, attemptId=$attemptId)")
             }
             exitCode == 0
         } catch (e: CancellationException) {
@@ -861,32 +862,36 @@ class AetherProcessRunner(private val context: Context) {
         return if (isIp) "ip:$trimmed" else "domain:$trimmed"
     }
 
-    fun stop() {
-        currentAttemptId.incrementAndGet()
-        goolOuterValidated = false
-        LastMimHops.clear()
-        _connectionStatus.value = ConnectionStatus.STOPPED
-
+    fun stop(caller: String = "unknown", reason: String = "unspecified") {
+        var hadActive: Boolean
         var jobToCancel: Job?
         var procToDestroy: Process?
 
         synchronized(lock) {
+            hadActive = runnerJob != null || process != null || _connectionStatus.value != ConnectionStatus.STOPPED
             jobToCancel = runnerJob
             procToDestroy = process
             runnerJob = null
             process = null
         }
 
+        currentAttemptId.incrementAndGet()
+        goolOuterValidated = false
+        LastMimHops.clear()
+        _connectionStatus.value = ConnectionStatus.STOPPED
+
         jobToCancel?.cancel()
         try {
             procToDestroy?.destroyForcibly()
         } catch (_: Exception) {}
 
-        LogRepository.i("System core shutdown initiated.")
+        if (hadActive) {
+            LogRepository.i("System core shutdown initiated (caller=$caller, reason=$reason).")
+        }
     }
 
     fun release() {
-        stop()
+        stop(caller = "process_runner_release", reason = "runner_released")
         scope.cancel()
     }
 

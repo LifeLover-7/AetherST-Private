@@ -53,9 +53,9 @@ class AetherTileService : TileService() {
         when (state) {
             ConnectionStatus.RUNNING -> {
                 if (config.connectionMode == ConnectionMode.TUNNEL) {
-                    AetherVpnService.stopVpn(this)
+                    AetherVpnService.stopVpn(this, caller = "quick_settings_tile", reason = "user_tile_disconnect")
                 } else {
-                    AetherProxyService.stopProxy(this)
+                    AetherProxyService.stopProxy(this, caller = "quick_settings_tile", reason = "user_tile_disconnect")
                 }
             }
             ConnectionStatus.STOPPED, ConnectionStatus.ERROR -> {

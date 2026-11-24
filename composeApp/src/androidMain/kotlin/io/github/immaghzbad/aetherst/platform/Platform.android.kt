@@ -71,10 +71,12 @@ class AndroidVpnController(private val context: Context) : VpnController {
         context.startForegroundService(intent)
     }
 
-    override fun stopVpn() {
+    override fun stopVpn(caller: String, reason: String) {
         val intent = Intent().apply {
             setClassName(context.packageName, "io.github.immaghzbad.aetherst.service.AetherVpnService")
             action = "io.github.immaghzbad.aetherst.ACTION_STOP"
+            putExtra("stop_caller", caller)
+            putExtra("stop_reason", reason)
         }
         context.startService(intent)
     }
@@ -87,26 +89,32 @@ class AndroidVpnController(private val context: Context) : VpnController {
         context.startForegroundService(intent)
     }
 
-    override fun stopProxy() {
+    override fun stopProxy(caller: String, reason: String) {
         val intent = Intent().apply {
             setClassName(context.packageName, "io.github.immaghzbad.aetherst.service.AetherProxyService")
             action = "io.github.immaghzbad.aetherst.PROXY_STOP"
+            putExtra("stop_caller", caller)
+            putExtra("stop_reason", reason)
         }
         context.startService(intent)
     }
 
-    override fun restartVpn() {
+    override fun restartVpn(caller: String, reason: String) {
         val intent = Intent().apply {
             setClassName(context.packageName, "io.github.immaghzbad.aetherst.service.AetherVpnService")
             action = "io.github.immaghzbad.aetherst.ACTION_RESTART"
+            putExtra("stop_caller", caller)
+            putExtra("stop_reason", reason)
         }
         context.startForegroundService(intent)
     }
 
-    override fun restartProxy() {
+    override fun restartProxy(caller: String, reason: String) {
         val intent = Intent().apply {
             setClassName(context.packageName, "io.github.immaghzbad.aetherst.service.AetherProxyService")
             action = "io.github.immaghzbad.aetherst.PROXY_RESTART"
+            putExtra("stop_caller", caller)
+            putExtra("stop_reason", reason)
         }
         context.startForegroundService(intent)
     }

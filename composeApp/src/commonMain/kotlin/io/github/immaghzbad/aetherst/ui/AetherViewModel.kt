@@ -159,9 +159,9 @@ class AetherViewModel(platformContext: PlatformContext) : ViewModel() {
             } else {
                 ConnectionController.markStatus(ConnectionStatus.STOPPING)
                 if (cfg.connectionMode == ConnectionMode.TUNNEL) {
-                    vpnController.stopVpn()
+                    vpnController.stopVpn(caller = "ui_toggle", reason = "user_disconnect")
                 } else {
-                    vpnController.stopProxy()
+                    vpnController.stopProxy(caller = "ui_toggle", reason = "user_disconnect")
                 }
             }
         } catch (exception: Exception) {
@@ -196,7 +196,11 @@ private fun hasActiveNetworkInterface(): Boolean {
         viewModelScope.launch {
             try {
                 val mode = config.value.connectionMode
-                if (mode == ConnectionMode.TUNNEL) vpnController.stopVpn() else vpnController.stopProxy()
+                if (mode == ConnectionMode.TUNNEL) {
+                    vpnController.stopVpn(caller = "ui_force_stop", reason = "user_force_stop")
+                } else {
+                    vpnController.stopProxy(caller = "ui_force_stop", reason = "user_force_stop")
+                }
             } catch (e: Exception) {
                 LogRepository.e("[UI] Force stop backend teardown failed: ${e.message}")
             }
@@ -284,7 +288,11 @@ private fun hasActiveNetworkInterface(): Boolean {
 
         viewModelScope.launch {
             val oldCfg = config.value
-            if (oldCfg.connectionMode == ConnectionMode.TUNNEL) vpnController.stopVpn() else vpnController.stopProxy()
+            if (oldCfg.connectionMode == ConnectionMode.TUNNEL) {
+                vpnController.stopVpn(caller = "ui_config_restart", reason = "config_changed")
+            } else {
+                vpnController.stopProxy(caller = "ui_config_restart", reason = "config_changed")
+            }
 
             withTimeoutOrNull(5.seconds) {
                 connectionStatus.first { it == ConnectionStatus.STOPPED || it == ConnectionStatus.ERROR }

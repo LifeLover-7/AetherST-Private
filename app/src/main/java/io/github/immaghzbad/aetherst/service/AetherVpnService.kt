@@ -64,6 +64,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.InputStream
+import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -93,6 +94,8 @@ class AetherVpnService : VpnService() {
     private var statsJob: Job? = null
     private var lastHevUpstream: String? = null
     private var lastBridgeUpstream: String? = null
+    @Volatile private var activeTunMtu: Int = 1280
+    @Volatile private var activeTunHasIpv6: Boolean = true
 
     private var isUserInitiatedStop = false
     private var wasEverRunning = false
@@ -106,6 +109,8 @@ class AetherVpnService : VpnService() {
         const val ACTION_STOP = "io.github.immaghzbad.aetherst.ACTION_STOP"
         const val ACTION_RESTART = "io.github.immaghzbad.aetherst.ACTION_RESTART"
         const val ACTION_SWITCH_HEV = "io.github.immaghzbad.aetherst.SWITCH_HEV"
+        const val EXTRA_STOP_CALLER = "stop_caller"
+        const val EXTRA_STOP_REASON = "stop_reason"
         const val CHANNEL_ID = "aether_vpn_status_v2"
         const val ALERT_CHANNEL_ID = "aether_vpn_alerts"
         const val NOTIFICATION_ID = 1001
@@ -120,8 +125,12 @@ class AetherVpnService : VpnService() {
             false
         }
 
-        fun stopVpn(context: Context): Boolean = runCatching {
-            val intent = Intent(context, AetherVpnService::class.java).apply { action = ACTION_STOP }
+        fun stopVpn(context: Context, caller: String = "service_helper", reason: String = "stop_requested"): Boolean = runCatching {
+            val intent = Intent(context, AetherVpnService::class.java).apply {
+                action = ACTION_STOP
+                putExtra(EXTRA_STOP_CALLER, caller)
+                putExtra(EXTRA_STOP_REASON, reason)
+            }
             context.startService(intent)
             true
         }.getOrElse {
@@ -129,8 +138,12 @@ class AetherVpnService : VpnService() {
             false
         }
 
-        fun restartVpn(context: Context): Boolean = runCatching {
-            val intent = Intent(context, AetherVpnService::class.java).apply { action = ACTION_RESTART }
+        fun restartVpn(context: Context, caller: String = "service_helper", reason: String = "restart_requested"): Boolean = runCatching {
+            val intent = Intent(context, AetherVpnService::class.java).apply {
+                action = ACTION_RESTART
+                putExtra(EXTRA_STOP_CALLER, caller)
+                putExtra(EXTRA_STOP_REASON, reason)
+            }
             context.startForegroundService(intent)
             true
         }.getOrElse {
@@ -310,11 +323,15 @@ class AetherVpnService : VpnService() {
             }
             ACTION_RESTART -> {
                 isUserInitiatedStop = false
-                restartTunnel(commandCounter.incrementAndGet())
+                val caller = intent.getStringExtra(EXTRA_STOP_CALLER) ?: "intent_restart"
+                val reason = intent.getStringExtra(EXTRA_STOP_REASON) ?: "restart_requested"
+                restartTunnel(commandCounter.incrementAndGet(), caller, reason)
             }
             ACTION_STOP -> {
                 isUserInitiatedStop = true
-                stopVpnService(commandCounter.incrementAndGet())
+                val caller = intent.getStringExtra(EXTRA_STOP_CALLER) ?: "intent_stop"
+                val reason = intent.getStringExtra(EXTRA_STOP_REASON) ?: "stop_requested"
+                stopVpnService(commandCounter.incrementAndGet(), caller, reason)
             }
             ACTION_SWITCH_HEV -> {
                 val host = intent.getStringExtra("host") ?: "127.0.0.1"
@@ -354,7 +371,7 @@ class AetherVpnService : VpnService() {
         }
         scope.launch {
             if (config.connectionMode != ConnectionMode.PROXY_ONLY) {
-                getController().stop()
+                getController().stop(caller = "system_vpn_revoke", reason = "vpn_revoked_by_system")
             }
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
@@ -435,15 +452,14 @@ class AetherVpnService : VpnService() {
                 )
                 ensureCurrentAttempt(attemptId)
 
-                // گام ۳: ایجاد رابط TUN با MTU بهینه (1120 برای زنجیره‌سازی دو لایه وایرگارد جهت جلوگیری از MTU Blackhole)
+                // گام ۳: ایجاد رابط TUN با MTU سازگار با IPv6 (حداقل 1280 برای dual-stack؛ MTU داخلی Proton WG همچنان 1120 می‌ماند)
                 if (vpnInterface == null) {
                     if (!establishVpnTun(attemptId, effectiveEngine)) throw IllegalStateException("TUN establishment failed")
                 }
                 ensureCurrentAttempt(attemptId)
                 val descriptor = vpnInterface ?: throw IllegalStateException("TUN descriptor unavailable")
 
-                val maxSafeMtu = if (config.exitNodeMode == ExitNodeMode.CUSTOM_WG) 1120 else 1280
-                val effectiveMtu = maxSafeMtu.coerceAtMost(config.mtu.coerceIn(576, 9000))
+                val effectiveMtu = activeTunMtu
                 SocksGate.setReady(SocksReadiness.PROBED_OK)
 
                 if (effectiveEngine == TunnelEngine.HEV_TUN2SOCKS) {
@@ -518,37 +534,62 @@ class AetherVpnService : VpnService() {
         if (activeAttemptId.get() != attemptId) throw IllegalStateException("Connection attempt invalidated")
     }
 
-    private fun establishVpnTun(attemptId: Long, engine: TunnelEngine): Boolean = runCatching {
-        val config = AetherConfigRepository.getInstance(getSettings(PlatformContext(this))).config.value
-        val maxSafeMtu = if (config.exitNodeMode == ExitNodeMode.CUSTOM_WG) 1120 else 1280
-        val effectiveMtu = maxSafeMtu.coerceAtMost(config.mtu.coerceIn(576, 9000))
+    private fun resolveTunMtu(config: io.github.immaghzbad.aetherst.shared.model.AetherConfig, includeIpv6: Boolean): Int {
+        // Keep Android TUN MTU distinct from Layer-2 WireGuard internal MTU (1120 in sing-box).
+        // RFC 8200 / Linux addrconf requires link MTU >= 1280 whenever IPv6 addresses are assigned;
+        // otherwise VpnService.Builder.establish() fails ioctl(SIOCSIFADDR) with "Cannot set address".
+        if (includeIpv6) {
+            return config.mtu.coerceIn(1280, 1280)
+        }
+        val maxIpv4Cap = if (config.exitNodeMode == ExitNodeMode.CUSTOM_WG) 1120 else 1280
+        return config.mtu.coerceIn(576, maxIpv4Cap)
+    }
+
+    private fun hasPhysicalIpv6Route(): Boolean {
+        return try {
+            val cm = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
+            val net = cm.activeNetwork ?: return false
+            cm.getLinkProperties(net)?.routes?.any { route ->
+                route.isDefaultRoute && route.destination.address is Inet6Address
+            } == true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun buildVpnBuilder(
+        config: io.github.immaghzbad.aetherst.shared.model.AetherConfig,
+        engine: TunnelEngine,
+        tunMtu: Int,
+        includeIpv6: Boolean
+    ): Builder {
         val pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         val builder = Builder()
-            .setMtu(effectiveMtu)
+            .setMtu(tunMtu)
             .setSession("AetherST Tunnel")
             .setConfigureIntent(PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), pendingFlags))
-
-        val wgConfig = if (config.exitNodeMode == ExitNodeMode.CUSTOM_WG) config.customWgConfig else null
-        val supportsIpv6 = config.effectiveIpMode() == AetherIpMode.DUAL || config.effectiveIpMode() == AetherIpMode.IPV6 || config.ipv6Leak
-        val filteredWg = wgConfig?.filterForPrimarySupport(supportsIpv6)
 
         // استک lwIP در HEV_TUN2SOCKS و SocksTunBridge روی 198.18.0.1/24 و MapDNS 198.18.0.2 کار می‌کند؛
         // آدرس داخلی وایرگارد لایه دوم (مثل 10.2.0.2) متعلق به netstack داخلی sing-box است و نباید روی TUN اندروید ست شود.
         builder.addAddress("198.18.0.1", 24)
-        builder.addAddress("fd00::1", 120)
         builder.addRoute("0.0.0.0", 0)
+
+        if (includeIpv6) {
+            builder.addAddress("fd00::1", 120)
+            runCatching { builder.addRoute("::", 0) }.onFailure { err ->
+                LogRepository.w("[Tun] Failed to add IPv6 default route ::/0: ${err.message}")
+            }
+        }
 
         if (engine == TunnelEngine.HEV_TUN2SOCKS) {
             builder.addDnsServer(HevTun2SocksConfig.MAP_DNS_ADDRESS)
         } else {
             builder.addDnsServer("1.1.1.1")
             builder.addDnsServer("8.8.8.8")
-            builder.addDnsServer("2606:4700:4700::1111")
-            builder.addDnsServer("2001:4860:4860::8888")
-        }
-
-        if ((filteredWg?.allowedIpsV6?.isNotEmpty() == true || config.ipv6Leak) && Build.VERSION.SDK_INT > Build.VERSION_CODES.O_MR1) {
-            runCatching { builder.addRoute("::", 0) }
+            if (includeIpv6) {
+                builder.addDnsServer("2606:4700:4700::1111")
+                builder.addDnsServer("2001:4860:4860::8888")
+            }
         }
 
         if (config.tunnelAllApps) {
@@ -613,18 +654,71 @@ class AetherVpnService : VpnService() {
                 }
             }
         }
+        return builder
+    }
 
-        vpnInterface = builder.establish()
-        if (vpnInterface == null) {
-            val prep = VpnService.prepare(this@AetherVpnService)
-            LogRepository.e("[Tun] [attempt=$attemptId] Failed: builder.establish() returned null prepare=${prep != null}")
-            return@runCatching false
+    private fun establishVpnTun(attemptId: Long, engine: TunnelEngine): Boolean {
+        val config = AetherConfigRepository.getInstance(getSettings(PlatformContext(this))).config.value
+        val ipMode = config.effectiveIpMode()
+        val wantIpv6 = ipMode == AetherIpMode.DUAL || ipMode == AetherIpMode.IPV6 || config.ipv6Leak
+
+        fun tryEstablish(modeLabel: String, tunMtu: Int, includeIpv6: Boolean): ParcelFileDescriptor? {
+            val builder = buildVpnBuilder(config, engine, tunMtu, includeIpv6)
+            LogRepository.i(
+                "[Tun] [attempt=$attemptId] [$modeLabel] Preparing establish(): tunMtu=$tunMtu " +
+                    "configMtu=${config.mtu} exitNode=${config.exitNodeMode} ipMode=$ipMode " +
+                    "ipv6Leak=${config.ipv6Leak} includeIpv6=$includeIpv6 engine=$engine"
+            )
+            return try {
+                val pfd = builder.establish()
+                if (pfd == null) {
+                    val prep = VpnService.prepare(this@AetherVpnService)
+                    LogRepository.e("[Tun] [attempt=$attemptId] [$modeLabel] Failed: builder.establish() returned null prepare=${prep != null}")
+                } else if (activeAttemptId.get() != attemptId) {
+                    runCatching { pfd.close() }
+                    LogRepository.w("[Tun] [attempt=$attemptId] [$modeLabel] Discarded descriptor: attempt invalidated during establish()")
+                    return null
+                }
+                pfd
+            } catch (t: Throwable) {
+                LogRepository.e(
+                    "[Tun] [attempt=$attemptId] [$modeLabel] establish() threw ${t::class.java.simpleName}: " +
+                        "${t.localizedMessage}\n${t.stackTraceToString()}"
+                )
+                null
+            }
         }
-        LogRepository.i("[Tun] [attempt=$attemptId] Established mtu=$effectiveMtu engine=$engine")
-        true
-    }.getOrElse {
-        LogRepository.e("[Tun] [attempt=$attemptId] Failed: ${it.localizedMessage}")
-        false
+
+        if (wantIpv6) {
+            val dualStackMtu = resolveTunMtu(config, includeIpv6 = true)
+            val dualStackPfd = tryEstablish("dual-stack", dualStackMtu, includeIpv6 = true)
+            if (dualStackPfd != null) {
+                vpnInterface = dualStackPfd
+                activeTunMtu = dualStackMtu
+                activeTunHasIpv6 = true
+                LogRepository.i("[Tun] [attempt=$attemptId] Established mode=dual-stack mtu=$dualStackMtu engine=$engine")
+                return true
+            }
+            if (VpnService.prepare(this@AetherVpnService) != null) {
+                return false
+            }
+            val physIpv6 = hasPhysicalIpv6Route()
+            LogRepository.w(
+                "[Tun] [attempt=$attemptId] Dual-stack TUN failed; running independent ipv4-only establish " +
+                    "(physicalIpv6=$physIpv6, ipv6Leak=${config.ipv6Leak})"
+            )
+        }
+
+        val ipv4Mtu = resolveTunMtu(config, includeIpv6 = false)
+        val ipv4Pfd = tryEstablish("ipv4-only", ipv4Mtu, includeIpv6 = false)
+        if (ipv4Pfd != null) {
+            vpnInterface = ipv4Pfd
+            activeTunMtu = ipv4Mtu
+            activeTunHasIpv6 = false
+            LogRepository.i("[Tun] [attempt=$attemptId] Established mode=ipv4-only mtu=$ipv4Mtu engine=$engine")
+            return true
+        }
+        return false
     }
 
     private suspend fun rollback(attemptId: Long, reason: String) {
@@ -638,11 +732,12 @@ class AetherVpnService : VpnService() {
         }
         cleanupResources(attemptId)
         if (!pauseOnly) {
-            getController().stop()
+            getController().stop(caller = "vpn_startup_rollback", reason = reason, isFailureRollback = true)
         }
     }
 
-    private fun stopVpnService(commandId: Long) {
+    private fun stopVpnService(commandId: Long, caller: String = "intent_stop", reason: String = "stop_requested") {
+        LogRepository.i("[VpnService] Stop requested (cmd=$commandId, caller=$caller, reason=$reason)")
         autoReconnectJob?.cancel()
         autoReconnectJob = null
         wasEverRunning = false
@@ -656,14 +751,14 @@ class AetherVpnService : VpnService() {
         runCatching { customSocksRelay?.stop() }
 
         scope.launch(Dispatchers.IO) {
-            runCatching { getController().stop() }
+            runCatching { getController().stop(caller = caller, reason = reason) }
             withTimeoutOrNull(350.milliseconds) {
                 runCatching { startupJob?.join() }
             }
             cleanupResources(attemptId, forceTeardown = true)
 
             withContext(Dispatchers.Main) {
-                if (isUserInitiatedStop) {
+                if (isUserInitiatedStop && commandCounter.get() == commandId) {
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
                 }
@@ -671,7 +766,8 @@ class AetherVpnService : VpnService() {
         }
     }
 
-    private fun restartTunnel(commandId: Long) {
+    private fun restartTunnel(commandId: Long, caller: String = "intent_restart", reason: String = "restart_requested") {
+        LogRepository.i("[VpnService] Restart requested (cmd=$commandId, caller=$caller, reason=$reason)")
         autoReconnectJob?.cancel()
         autoReconnectJob = null
         wasEverRunning = false
@@ -681,7 +777,7 @@ class AetherVpnService : VpnService() {
             stopStatsJob()
 
             cleanupResources(attemptId, forceTeardown = true)
-            runCatching { getController().stop() }.onFailure {
+            runCatching { getController().stop(caller = caller, reason = reason) }.onFailure {
                 LogRepository.e("[VpnService] Controller stop failed during restart: ${it.localizedMessage}")
             }
 
@@ -757,8 +853,7 @@ class AetherVpnService : VpnService() {
                 val target = "$targetHost:$targetPort"
                 SocksGate.setReady(SocksReadiness.PROBED_OK)
 
-                val maxSafeMtu = if (cfg.exitNodeMode == ExitNodeMode.CUSTOM_WG) 1120 else 1280
-                val effectiveMtu = maxSafeMtu.coerceAtMost(cfg.mtu.coerceIn(576, 9000))
+                val effectiveMtu = activeTunMtu
 
                 when (activeTunnelEngine) {
                     TunnelEngine.HEV_TUN2SOCKS -> {
@@ -873,8 +968,7 @@ class AetherVpnService : VpnService() {
         val hevSettings = switchHevSettings ?: return
         delay(300.milliseconds)
         val newEngine = HevTun2SocksEngine()
-        val maxSafeMtu = if (cfg.exitNodeMode == ExitNodeMode.CUSTOM_WG) 1120 else 1280
-        val effectiveMtu = maxSafeMtu.coerceAtMost(cfg.mtu.coerceIn(576, 9000))
+        val effectiveMtu = activeTunMtu
         val ok = newEngine.start(descriptor, host, port, effectiveMtu, activeAttemptId.get(), hevSettings, cfg.hevUdpMode)
         stateMutex.withLock {
             if (ok) {
@@ -1088,7 +1182,16 @@ class AetherVpnService : VpnService() {
     private fun buildNotification(statusText: String): Notification {
         val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         val contentIntent = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), flags)
-        val stopIntent = PendingIntent.getService(this, 1, Intent(this, AetherVpnService::class.java).apply { action = ACTION_STOP }, flags)
+        val stopIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, AetherVpnService::class.java).apply {
+                action = ACTION_STOP
+                putExtra(EXTRA_STOP_CALLER, "notification_action")
+                putExtra(EXTRA_STOP_REASON, "user_notification_disconnect")
+            },
+            flags
+        )
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("AetherST Tunnel")

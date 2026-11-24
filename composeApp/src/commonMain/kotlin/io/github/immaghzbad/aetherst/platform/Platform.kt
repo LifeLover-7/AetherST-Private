@@ -8,11 +8,11 @@ expect class PlatformContext
 
 interface VpnController {
     fun startVpn()
-    fun stopVpn()
-    fun restartVpn()
+    fun stopVpn(caller: String = "ui", reason: String = "user_disconnect")
+    fun restartVpn(caller: String = "ui", reason: String = "user_restart")
     fun startProxy()
-    fun stopProxy()
-    fun restartProxy()
+    fun stopProxy(caller: String = "ui", reason: String = "user_disconnect")
+    fun restartProxy(caller: String = "ui", reason: String = "user_restart")
     fun prepareVpn(onPermissionRequired: () -> Unit): Boolean
     fun isVpnPrepared(): Boolean
     fun submitLoginCode(code: String)

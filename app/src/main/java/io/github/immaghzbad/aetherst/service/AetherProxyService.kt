@@ -33,6 +33,8 @@ class AetherProxyService : Service() {
         const val ACTION_START = "io.github.immaghzbad.aetherst.PROXY_START"
         const val ACTION_STOP = "io.github.immaghzbad.aetherst.PROXY_STOP"
         const val ACTION_RESTART = "io.github.immaghzbad.aetherst.PROXY_RESTART"
+        const val EXTRA_STOP_CALLER = "stop_caller"
+        const val EXTRA_STOP_REASON = "stop_reason"
         const val CHANNEL_ID = "aether_proxy_status"
         const val NOTIFICATION_ID = 1002
 
@@ -45,8 +47,12 @@ class AetherProxyService : Service() {
             false
         }
 
-        fun stopProxy(context: Context): Boolean = runCatching {
-            val intent = Intent(context, AetherProxyService::class.java).apply { action = ACTION_STOP }
+        fun stopProxy(context: Context, caller: String = "proxy_helper", reason: String = "stop_requested"): Boolean = runCatching {
+            val intent = Intent(context, AetherProxyService::class.java).apply {
+                action = ACTION_STOP
+                putExtra(EXTRA_STOP_CALLER, caller)
+                putExtra(EXTRA_STOP_REASON, reason)
+            }
             context.startService(intent)
             true
         }.getOrElse {
@@ -54,8 +60,12 @@ class AetherProxyService : Service() {
             false
         }
 
-        fun restartProxy(context: Context): Boolean = runCatching {
-            val intent = Intent(context, AetherProxyService::class.java).apply { action = ACTION_RESTART }
+        fun restartProxy(context: Context, caller: String = "proxy_helper", reason: String = "restart_requested"): Boolean = runCatching {
+            val intent = Intent(context, AetherProxyService::class.java).apply {
+                action = ACTION_RESTART
+                putExtra(EXTRA_STOP_CALLER, caller)
+                putExtra(EXTRA_STOP_REASON, reason)
+            }
             context.startForegroundService(intent)
             true
         }.getOrElse {
@@ -91,11 +101,15 @@ class AetherProxyService : Service() {
             }
             ACTION_RESTART -> {
                 showInitialNotification()
-                restartProxyService(commandCounter.incrementAndGet())
+                val caller = intent.getStringExtra(EXTRA_STOP_CALLER) ?: "proxy_intent_restart"
+                val reason = intent.getStringExtra(EXTRA_STOP_REASON) ?: "restart_requested"
+                restartProxyService(commandCounter.incrementAndGet(), caller, reason)
             }
             ACTION_STOP -> {
                 showInitialNotification()
-                stopProxyService(commandCounter.incrementAndGet())
+                val caller = intent.getStringExtra(EXTRA_STOP_CALLER) ?: "proxy_intent_stop"
+                val reason = intent.getStringExtra(EXTRA_STOP_REASON) ?: "stop_requested"
+                stopProxyService(commandCounter.incrementAndGet(), caller, reason)
             }
             else -> {
                 LogRepository.i("[ProxyService] System-initiated start with null intent ignored (START_NOT_STICKY)")
@@ -118,12 +132,13 @@ class AetherProxyService : Service() {
         }
     }
 
-    private fun restartProxyService(commandId: Long) {
+    private fun restartProxyService(commandId: Long, caller: String = "proxy_restart", reason: String = "restart_requested") {
+        LogRepository.i("[ProxyService] Restart requested (cmd=$commandId, caller=$caller, reason=$reason)")
         scope.launch {
             startupJob?.cancelAndJoin()
             if (commandCounter.get() != commandId) return@launch
 
-            runCatching { getController().stop() }.onFailure {
+            runCatching { getController().stop(caller = caller, reason = reason) }.onFailure {
                 LogRepository.e("[ProxyService] Controller stop failed during restart: ${it.localizedMessage}")
             }
 
@@ -132,12 +147,13 @@ class AetherProxyService : Service() {
         }
     }
 
-    private fun stopProxyService(commandId: Long) {
+    private fun stopProxyService(commandId: Long, caller: String = "proxy_stop", reason: String = "stop_requested") {
+        LogRepository.i("[ProxyService] Stop requested (cmd=$commandId, caller=$caller, reason=$reason)")
         scope.launch {
             startupJob?.cancelAndJoin()
             if (commandCounter.get() != commandId) return@launch
 
-            runCatching { getController().stop() }.onFailure {
+            runCatching { getController().stop(caller = caller, reason = reason) }.onFailure {
                 LogRepository.e("[ProxyService] Controller stop failed: ${it.localizedMessage}")
             }
             runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
@@ -195,7 +211,16 @@ class AetherProxyService : Service() {
     private fun buildNotification(statusText: String): Notification {
         val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         val contentIntent = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), flags)
-        val stopIntent = PendingIntent.getService(this, 1, Intent(this, AetherProxyService::class.java).apply { action = ACTION_STOP }, flags)
+        val stopIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, AetherProxyService::class.java).apply {
+                action = ACTION_STOP
+                putExtra(EXTRA_STOP_CALLER, "proxy_notification_action")
+                putExtra(EXTRA_STOP_REASON, "user_notification_disconnect")
+            },
+            flags
+        )
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("AetherST Proxy")

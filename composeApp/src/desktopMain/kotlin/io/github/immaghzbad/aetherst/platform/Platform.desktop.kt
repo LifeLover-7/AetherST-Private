@@ -32,11 +32,11 @@ actual class PlatformContext
 class DesktopVpnController(private val context: PlatformContext) : VpnController {
     private val connectionController get() = ConnectionController.getImpl(context)
     override fun startVpn() = connectionController.start()
-    override fun stopVpn() = connectionController.stop()
-    override fun restartVpn() { connectionController.stop(); connectionController.start() }
+    override fun stopVpn(caller: String, reason: String) = connectionController.stop()
+    override fun restartVpn(caller: String, reason: String) { connectionController.stop(); connectionController.start() }
     override fun startProxy() = connectionController.start()
-    override fun stopProxy() = connectionController.stop()
-    override fun restartProxy() { connectionController.stop(); connectionController.start() }
+    override fun stopProxy(caller: String, reason: String) = connectionController.stop()
+    override fun restartProxy(caller: String, reason: String) { connectionController.stop(); connectionController.start() }
     override fun submitLoginCode(code: String) = ConnectionController.submitLoginCode(code)
     override fun prepareVpn(onPermissionRequired: () -> Unit): Boolean = true
     override fun isVpnPrepared(): Boolean = true

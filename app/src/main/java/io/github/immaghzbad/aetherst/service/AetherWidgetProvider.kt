@@ -221,7 +221,11 @@ class AetherWidgetProvider : AppWidgetProvider() {
                         val status = ConnectionController.status.value
                         if (status == ConnectionStatus.STARTING || status == ConnectionStatus.VALIDATING || status == ConnectionStatus.DATAPLANE_VALIDATED || status == ConnectionStatus.SOCKS_READY || status == ConnectionStatus.STOPPING) return@launch
                         if (status == ConnectionStatus.RUNNING || status == ConnectionStatus.RECONNECTING) {
-                            if (config.connectionMode == ConnectionMode.TUNNEL) AetherVpnService.stopVpn(context) else AetherProxyService.stopProxy(context)
+                            if (config.connectionMode == ConnectionMode.TUNNEL) {
+                                AetherVpnService.stopVpn(context, caller = "home_widget", reason = "user_widget_disconnect")
+                            } else {
+                                AetherProxyService.stopProxy(context, caller = "home_widget", reason = "user_widget_disconnect")
+                            }
                         } else if (status == ConnectionStatus.STOPPED || status == ConnectionStatus.ERROR || status == ConnectionStatus.FAILED) {
                             if (config.connectionMode == ConnectionMode.TUNNEL) AetherVpnService.startVpn(context) else AetherProxyService.startProxy(context)
                         }
@@ -235,7 +239,11 @@ class AetherWidgetProvider : AppWidgetProvider() {
                         if (status == ConnectionStatus.STARTING || status == ConnectionStatus.VALIDATING || status == ConnectionStatus.DATAPLANE_VALIDATED || status == ConnectionStatus.SOCKS_READY || status == ConnectionStatus.STOPPING) return@launch
                         repository.updateConfig(currentConfig.copy(protocol = nextProtocol))
                         if (status == ConnectionStatus.RUNNING || status == ConnectionStatus.RECONNECTING) {
-                            if (currentConfig.connectionMode == ConnectionMode.TUNNEL) AetherVpnService.restartVpn(context) else AetherProxyService.restartProxy(context)
+                            if (currentConfig.connectionMode == ConnectionMode.TUNNEL) {
+                                AetherVpnService.restartVpn(context, caller = "home_widget", reason = "widget_protocol_change")
+                            } else {
+                                AetherProxyService.restartProxy(context, caller = "home_widget", reason = "widget_protocol_change")
+                            }
                         }
                         updateAllWidgets(context)
                     }

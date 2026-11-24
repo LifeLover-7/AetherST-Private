@@ -43,6 +43,9 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val runner = AetherProcessRunner(appContext)
     private val mutex = Mutex()
+    private val stopLock = Any()
+    private var activeStopDeferred: CompletableDeferred<Unit>? = null
+    @Volatile private var internalRunnerRestarting = false
     private val activeAttemptId = AtomicLong(0)
     private val loginCodeChannel = Channel<String>(Channel.CONFLATED)
 
@@ -1083,8 +1086,13 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
         if (!validatedOk && activeAttemptId.get() == attemptId) {
             when {
                 config.exitNodeMode == ExitNodeMode.CUSTOM_WG -> {
-                    runner.stop()
-                    delay(400.milliseconds)
+                    internalRunnerRestarting = true
+                    try {
+                        runner.stop(caller = "fallback_retry", reason = "custom_wg_alt_carrier_retry")
+                        delay(400.milliseconds)
+                    } finally {
+                        internalRunnerRestarting = false
+                    }
                     if (activeAttemptId.get() != attemptId) return false
                     notifyStatusChanged(appContext, ConnectionStatus.STARTING)
                     val altProto = if (config.protocol == AetherProtocol.WG) AetherProtocol.MASQUE else AetherProtocol.WG
@@ -1092,15 +1100,25 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
                     validatedOk = startAetherValidated(config.copy(protocol = altProto, h2Mode = true, h2Fragment = true), bindAddress, attemptId)
                 }
                 config.protocol == AetherProtocol.GOOL && !config.goolClassic -> {
-                    runner.stop()
-                    delay(400.milliseconds)
+                    internalRunnerRestarting = true
+                    try {
+                        runner.stop(caller = "fallback_retry", reason = "gool_classic_fallback")
+                        delay(400.milliseconds)
+                    } finally {
+                        internalRunnerRestarting = false
+                    }
                     if (activeAttemptId.get() != attemptId) return false
                     notifyStatusChanged(appContext, ConnectionStatus.STARTING)
                     validatedOk = startAetherValidated(config.copy(goolClassic = true), bindAddress, attemptId)
                 }
                 config.protocol == AetherProtocol.MIM -> {
-                    runner.stop()
-                    delay(400.milliseconds)
+                    internalRunnerRestarting = true
+                    try {
+                        runner.stop(caller = "fallback_retry", reason = "mim_to_gool_fallback")
+                        delay(400.milliseconds)
+                    } finally {
+                        internalRunnerRestarting = false
+                    }
                     if (activeAttemptId.get() != attemptId) return false
                     notifyStatusChanged(appContext, ConnectionStatus.STARTING)
                     validatedOk = startAetherValidated(config.copy(protocol = AetherProtocol.GOOL, mimEnabled = false, goolClassic = false), bindAddress, attemptId)
@@ -1291,47 +1309,78 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
         return true
     }
 
-    override suspend fun stop() {
+    override suspend fun stop() = stop(caller = "controller_interface", reason = "stop_requested")
+
+    suspend fun stop(caller: String, reason: String, isFailureRollback: Boolean = false) {
+        val existingStop: CompletableDeferred<Unit>?
+        val ownStop: CompletableDeferred<Unit>?
+        synchronized(stopLock) {
+            val inflight = activeStopDeferred
+            if (inflight != null) {
+                existingStop = inflight
+                ownStop = null
+            } else {
+                existingStop = null
+                ownStop = CompletableDeferred<Unit>().also { activeStopDeferred = it }
+            }
+        }
+        if (existingStop != null) {
+            LogRepository.i("[Controller] Concurrent stop coalesced (caller=$caller, reason=$reason)")
+            existingStop.await()
+            return
+        }
+
         stopTimer()
-        runCatching { runner.stop() }
-        mutex.withLock {
-            if (_status.value == ConnectionStatus.STOPPED) {
-                stopTimer()
-                ActiveProxyProvider.psiphonProxyUrl = null
-                ActiveProxyProvider.torProxyUrl = null
-                notifyStatusChanged(appContext, ConnectionStatus.STOPPED)
-                return@withLock
-            }
-
-            psiphonChaining = false
-            torChaining = false
-            val attemptId = activeAttemptId.get()
-            notifyStatusChanged(appContext, ConnectionStatus.STOPPING)
-            LogRepository.i("[Controller] Stopping core")
-
-            try {
-                activeAttemptId.set(0)
-                runner.stop()
-                ActiveProxyProvider.psiphonProxyUrl = null
-                ActiveProxyProvider.torProxyUrl = null
-                notifyStatusChanged(appContext, ConnectionStatus.STOPPED)
-                withTimeoutOrNull(2500.milliseconds) {
-                    withContext(Dispatchers.IO) {
-                        if (CloakController.isRunning()) runNativeBounded(1000L, "Cloak.stop") { CloakController.stop() }
-                        if (PsiphonController.isRunning()) runNativeBounded(1000L, "Psiphon.stop") { PsiphonController.stop() }
-                        if (TorController.isRunning()) runNativeBounded(1000L, "Tor.stop") { TorController.stop() }
-                    }
+        try {
+            mutex.withLock {
+                if (_status.value == ConnectionStatus.STOPPED && caller != "ui_force_stop") {
+                    LogRepository.i("[Controller] Stop ignored; already STOPPED (caller=$caller, reason=$reason)")
+                    ActiveProxyProvider.psiphonProxyUrl = null
+                    ActiveProxyProvider.torProxyUrl = null
+                    notifyStatusChanged(appContext, ConnectionStatus.STOPPED)
+                    return@withLock
                 }
-            } catch (e: Exception) {
-                LogRepository.e("[Controller] Stop teardown error: ${e.localizedMessage}")
-            } finally {
-                ActiveProxyProvider.psiphonProxyUrl = null
-                ActiveProxyProvider.torProxyUrl = null
-                stopTimer()
-                updateIsWaitingForCode(false)
-                notifyStatusChanged(appContext, ConnectionStatus.STOPPED)
-                LogRepository.i("[Controller] Core stopped")
+
+                psiphonChaining = false
+                torChaining = false
+                activeAttemptId.set(0)
+                // ثبت وضعیت STOPPING پیش از قطع Process برای تفکیک توقف عمدی/Rollback از خروج غیرمنتظره باینری
+                notifyStatusChanged(appContext, ConnectionStatus.STOPPING)
+                if (isFailureRollback) {
+                    LogRepository.w("[Controller] Stopping core for rollback (caller=$caller, reason=$reason)")
+                } else {
+                    LogRepository.i("[Controller] Stopping core (caller=$caller, reason=$reason)")
+                }
+
+                try {
+                    runner.stop(caller = caller, reason = reason)
+                    ActiveProxyProvider.psiphonProxyUrl = null
+                    ActiveProxyProvider.torProxyUrl = null
+                    withTimeoutOrNull(2500.milliseconds) {
+                        withContext(Dispatchers.IO) {
+                            if (CloakController.isRunning()) runNativeBounded(1000L, "Cloak.stop") { CloakController.stop() }
+                            if (PsiphonController.isRunning()) runNativeBounded(1000L, "Psiphon.stop") { PsiphonController.stop() }
+                            if (TorController.isRunning()) runNativeBounded(1000L, "Tor.stop") { TorController.stop() }
+                        }
+                    }
+                } catch (e: Exception) {
+                    LogRepository.e("[Controller] Stop teardown error (caller=$caller): ${e.localizedMessage}")
+                } finally {
+                    ActiveProxyProvider.psiphonProxyUrl = null
+                    ActiveProxyProvider.torProxyUrl = null
+                    stopTimer()
+                    updateIsWaitingForCode(false)
+                    notifyStatusChanged(appContext, ConnectionStatus.STOPPED)
+                    LogRepository.i("[Controller] Core stopped (caller=$caller, reason=$reason)")
+                }
             }
+        } finally {
+            synchronized(stopLock) {
+                if (activeStopDeferred === ownStop) {
+                    activeStopDeferred = null
+                }
+            }
+            ownStop?.complete(Unit)
         }
     }
 
@@ -1372,7 +1421,7 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
         if (activeAttemptId.get() == attemptId) {
             activeAttemptId.set(0)
         }
-        runner.stop()
+        runner.stop(caller = "controller_cleanup", reason = "startup_cleanup")
         updateIsWaitingForCode(false)
         runCatching {
             var r = loginCodeChannel.tryReceive()
@@ -1384,7 +1433,7 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
     private fun handleCoreStatus(coreStatus: ConnectionStatus) {
         _status.update { current ->
             if (current == ConnectionStatus.STOPPED) return@update current
-            if (psiphonChaining || torChaining) return@update current
+            if (psiphonChaining || torChaining || internalRunnerRestarting) return@update current
             if (current == ConnectionStatus.STOPPING && coreStatus != ConnectionStatus.STOPPED) {
                 return@update current
             }
