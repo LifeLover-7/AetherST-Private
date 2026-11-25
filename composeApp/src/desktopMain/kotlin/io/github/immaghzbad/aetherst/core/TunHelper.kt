@@ -39,15 +39,13 @@ object TunHelper {
 
         try {
             val context = PlatformContext()
-            try {
-                getBinaryManager(context).prepareBinary("hev-socks5-tunnel.exe")
-            } catch (_: Exception) {}
+            val hevExePath = getBinaryManager(context).prepareBinary("hev-socks5-tunnel.exe")
 
             val dataDir = getSystemUtils(context).getFilesDir()
             val dataDirFile = File(dataDir)
 
             File(dataDir, HEV_YAML).writeText(buildHevConfig(socksTargetPort, safeMtu, udpMode))
-            writeParams(socksTargetPort, dataDirFile, safeMtu, bypassExes, blockedExes, tunnelAllApps, directIps)
+            writeParams(socksTargetPort, dataDirFile, safeMtu, bypassExes, blockedExes, tunnelAllApps, directIps, hevExePath)
             File(dataDir, STOP_FLAG).delete()
             writeHelperScript(dataDirFile)
 
@@ -148,7 +146,8 @@ object TunHelper {
         bypassExes: Set<String> = emptySet(),
         blockedExes: Set<String> = emptySet(),
         tunnelAllApps: Boolean = true,
-        directIps: List<String> = emptyList()
+        directIps: List<String> = emptyList(),
+        hevExePath: String
     ) {
         val endpointIps = collectEndpointIps().joinToString(",") { "\"$it\"" }
         val validBypass = bypassExes.filter { it.isNotBlank() && it.endsWith(".exe", ignoreCase = true) }
@@ -156,8 +155,9 @@ object TunHelper {
         val bypassJson = validBypass.joinToString(",") { "\"${it.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
         val blockedJson = validBlocked.joinToString(",") { "\"${it.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
         val directIpsJson = directIps.filter { it.isNotBlank() }.joinToString(",") { "\"${it.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
+        val hevExeEscaped = hevExePath.replace("\\", "\\\\").replace("\"", "\\\"")
         val json = """
-        {"tunName":"$TUN_NAME","tunIp":"$TUN_IPV4","dnsFake":"$DNS_FAKE","socksPort":$socksTargetPort,"targetSocksPort":$socksTargetPort,"mtu":$mtu,"endpointIps":[$endpointIps],"bypassExes":[$bypassJson],"blockedExes":[$blockedJson],"tunnelAllApps":$tunnelAllApps,"directIps":[$directIpsJson]}
+        {"tunName":"$TUN_NAME","tunIp":"$TUN_IPV4","dnsFake":"$DNS_FAKE","socksPort":$socksTargetPort,"targetSocksPort":$socksTargetPort,"mtu":$mtu,"hevExe":"$hevExeEscaped","endpointIps":[$endpointIps],"bypassExes":[$bypassJson],"blockedExes":[$blockedJson],"tunnelAllApps":$tunnelAllApps,"directIps":[$directIpsJson]}
         """.trimIndent()
         File(dataDir, PARAMS_FILE).writeText(json)
     }
@@ -227,16 +227,17 @@ object TunHelper {
         |}
         |L "helper started (app pid ${'$'}AppPid) data=${'$'}data bin=${'$'}bin"
         |${'$'}params = Get-Content (Join-Path ${'$'}data '$PARAMS_FILE') -Raw | ConvertFrom-Json
-        |${'$'}exe = Join-Path ${'$'}bin 'hev-socks5-tunnel.exe'
+        |${'$'}exe = if (${'$'}params.hevExe) { ${'$'}params.hevExe } else { Join-Path ${'$'}bin 'hev-socks5-tunnel.exe' }
         |${'$'}yml = Join-Path ${'$'}data '$HEV_YAML'
         |${'$'}stopFile = Join-Path ${'$'}data '$STOP_FLAG'
         |if (-not (Test-Path ${'$'}exe)) {
-        |  ${'$'}alt = Join-Path ${'$'}data 'hev-socks5-tunnel.exe'
+        |  ${'$'}alt = Join-Path ${'$'}bin 'hev-socks5-tunnel.exe'
         |  if (Test-Path ${'$'}alt) { ${'$'}exe = ${'$'}alt }
         |}
         |if (-not (Test-Path ${'$'}exe)) { L "ERROR: hev binary missing at ${'$'}exe"; exit 1 }
         |if (-not (Test-Path ${'$'}yml)) { L "ERROR: yml missing at ${'$'}yml"; exit 1 }
-        |${'$'}hev = Start-Process -FilePath ${'$'}exe -ArgumentList "`"${'$'}yml`"" -WorkingDirectory ${'$'}bin -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path ${'$'}data '$HEV_OUT') -RedirectStandardError (Join-Path ${'$'}data '$HEV_ERR')
+        |${'$'}exeDir = Split-Path ${'$'}exe -Parent
+        |${'$'}hev = Start-Process -FilePath ${'$'}exe -ArgumentList "`"${'$'}yml`"" -WorkingDirectory ${'$'}exeDir -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path ${'$'}data '$HEV_OUT') -RedirectStandardError (Join-Path ${'$'}data '$HEV_ERR')
         |L "hev started pid ${'$'}(${'$'}hev.Id) exe=${'$'}exe yml=${'$'}yml"
         |${'$'}ifIndex = ${'$'}null
         |for (${'$'}i = 0; ${'$'}i -lt 40; ${'$'}i++) {

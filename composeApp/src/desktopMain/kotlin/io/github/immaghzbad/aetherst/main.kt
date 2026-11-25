@@ -65,6 +65,14 @@ private fun sweepChildProcesses() {
         ProcessBuilder("taskkill", "/F", "/T", "/IM", "psiphon-tunnel-core.exe")
             .redirectErrorStream(true).start().waitFor(5, TimeUnit.SECONDS)
     }
+    runCatching {
+        ProcessBuilder("taskkill", "/F", "/T", "/IM", "sing-box.exe")
+            .redirectErrorStream(true).start().waitFor(5, TimeUnit.SECONDS)
+    }
+    runCatching {
+        ProcessBuilder("taskkill", "/F", "/T", "/IM", "cloak.exe")
+            .redirectErrorStream(true).start().waitFor(5, TimeUnit.SECONDS)
+    }
 }
 
 private fun cleanTempFiles() {

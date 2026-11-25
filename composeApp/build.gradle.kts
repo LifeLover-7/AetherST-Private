@@ -106,10 +106,36 @@ val buildCloakWindows by tasks.registering(Exec::class) {
         }
     }
 }
+val desktopBinSourceDir = project.layout.projectDirectory.dir("src/desktopMain/resources/bin")
+val preparedDesktopAppResourcesDir = project.layout.buildDirectory.dir("desktopAppResources")
+
+val prepareDesktopAppResources = tasks.register<Sync>("prepareDesktopAppResources") {
+    dependsOn(buildCloakWindows)
+    description = "Stage required Windows runtime binaries and DLLs for Compose Desktop distribution"
+    into(preparedDesktopAppResourcesDir)
+    from(desktopBinSourceDir) {
+        include(
+            "aether.exe",
+            "sing-box.exe",
+            "hev-socks5-tunnel.exe",
+            "psiphon-tunnel-core.exe",
+            "msys-2.0.dll",
+            "wintun.dll",
+            "cloak.exe",
+            "sing-box.version"
+        )
+        into("windows/bin")
+    }
+}
+
 tasks.named<ProcessResources>("desktopProcessResources") {
     dependsOn(buildCloakWindows)
     // Avoid duplicate bundling in JAR; appResourcesRootDir provides binaries externally in the distribution
     exclude("bin/**")
+}
+
+tasks.matching { it.name.startsWith("prepareAppResources") }.configureEach {
+    dependsOn(prepareDesktopAppResources)
 }
 
 compose.desktop {
@@ -146,7 +172,7 @@ compose.desktop {
 
             modules("java.instrument", "jdk.unsupported")
 
-            appResourcesRootDir.set(project.layout.projectDirectory.dir("src/desktopMain/resources"))
+            appResourcesRootDir.set(preparedDesktopAppResourcesDir)
 
             windows {
                 dirChooser = true

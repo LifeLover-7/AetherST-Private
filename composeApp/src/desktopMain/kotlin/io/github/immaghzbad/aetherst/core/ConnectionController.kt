@@ -136,7 +136,7 @@ actual object ConnectionController {
         }
 
         private suspend fun doStart() {
-            LogRepository.i("[Controller] Initializing Sing-box connection process...", "AetherSystem")
+            LogRepository.i("[Controller] Initializing Aether Layer-1 core connection process...", "AetherSystem")
             if (!canReachGatewayOrInternet()) {
                 throw IllegalStateException("No internet connection detected")
             }
@@ -214,7 +214,7 @@ actual object ConnectionController {
             }
 
             if (!coreReady) {
-                LogRepository.e("[Controller] Sing-box core connection timed out")
+                LogRepository.e("[Controller] Aether Layer-1 core connection timed out")
                 doStop()
                 _status.value = ConnectionStatus.ERROR
                 return
@@ -285,9 +285,12 @@ actual object ConnectionController {
                     effectiveConfig.customWgConfig
                 }
                 if (targetWgCfg.isValid()) {
-                    val binaryPath = runCatching {
+                    val binaryPath = try {
                         io.github.immaghzbad.aetherst.shared.core.getBinaryManager(context).prepareBinary("sing-box")
-                    }.getOrNull()
+                    } catch (e: Exception) {
+                        LogRepository.e("[Controller] Failed to prepare sing-box.exe for Custom WireGuard exit: ${e.message}", "WireGuard")
+                        throw IllegalStateException("sing-box.exe missing or unusable: ${e.message}", e)
+                    }
                     val tunnel = io.github.immaghzbad.aetherst.shared.net.WireGuardExitTunnel(
                         config = targetWgCfg,
                         binaryPath = binaryPath,
@@ -330,9 +333,12 @@ actual object ConnectionController {
                 }
             } else if (effectiveConfig.exitNodeMode == ExitNodeMode.FIREFOX_VPN) {
                 _status.value = ConnectionStatus.VALIDATING
-                val binaryPath = runCatching {
+                val binaryPath = try {
                     io.github.immaghzbad.aetherst.shared.core.getBinaryManager(context).prepareBinary("sing-box")
-                }.getOrNull()
+                } catch (e: Exception) {
+                    LogRepository.e("[Controller] Failed to prepare sing-box.exe for Firefox VPN exit: ${e.message}", "FirefoxVpn")
+                    throw IllegalStateException("sing-box.exe missing or unusable: ${e.message}", e)
+                }
                 val tunnel = io.github.immaghzbad.aetherst.shared.net.FirefoxVpnExitTunnel(
                     token = effectiveConfig.firefoxVpnToken,
                     country = effectiveConfig.firefoxVpnCountry,
@@ -549,7 +555,7 @@ actual object ConnectionController {
         }
 
         private fun doStop() {
-            LogRepository.i("[Controller] Stopping all Sing-box components")
+            LogRepository.i("[Controller] Stopping all Aether/Sing-box components")
             watchdogJob?.cancel()
             watchdogJob = null
             reconnectJob?.cancel()

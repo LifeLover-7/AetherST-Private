@@ -41,6 +41,7 @@ object PsiphonController {
         if (running && process?.isAlive == true) return true
         if (isStarting.getAndSet(true)) return false
 
+        var resolvedBinaryPath = ""
         return try {
             val baseDir = File(getSystemUtils(context).getFilesDir())
             val psiphonDir = File(baseDir, "psiphon")
@@ -51,6 +52,7 @@ object PsiphonController {
 
             val binManager = getBinaryManager(context)
             val binaryPath = binManager.prepareBinary("psiphon-tunnel-core.exe")
+            resolvedBinaryPath = binaryPath
 
             val serverListFile = File(psiphonDir, "server_entries.txt")
             copyServerEntries(psiphonDir)
@@ -59,7 +61,7 @@ object PsiphonController {
             val configJson = buildPsiphonConfig(psiphonDir, port, config.psiphonEgressRegion, upstream)
             configFile.writeText(configJson)
 
-            LogRepository.i("[Psiphon] Launching core on port $port with serverList (Egress=${config.psiphonEgressRegion.ifBlank { "Auto" }})...", "Psiphon")
+            LogRepository.i("[Psiphon] Launching core on port $port from $binaryPath (Egress=${config.psiphonEgressRegion.ifBlank { "Auto" }})...", "Psiphon")
 
             val command = mutableListOf(binaryPath, "-config", configFile.absolutePath)
             if (serverListFile.exists() && serverListFile.length() > 0) {
@@ -89,6 +91,10 @@ object PsiphonController {
                             parsePsiphonOutput(context, line)
                         }
                     }
+                    val exitCode = runCatching { proc.waitFor() }.getOrDefault(-1)
+                    if (running) {
+                        LogRepository.e("[Psiphon] Process terminated unexpectedly (exitCode=$exitCode, exe=$binaryPath)", "Psiphon")
+                    }
                 } catch (_: Exception) {}
             }
 
@@ -98,7 +104,11 @@ object PsiphonController {
             isStarting.set(false)
             running = false
             connected = false
-            LogRepository.e("[Psiphon] Launch error: ${e.message}", "Psiphon")
+            val f = File(resolvedBinaryPath)
+            LogRepository.e(
+                "[Psiphon] Launch error: ${e.message} | exe=$resolvedBinaryPath exists=${f.exists()} size=${if (f.isFile) f.length() else -1} arch=${System.getProperty("os.arch")}\n${e.stackTraceToString().take(2000)}",
+                "Psiphon"
+            )
             false
         }
     }
@@ -161,6 +171,18 @@ object PsiphonController {
         val target = File(psiphonDir, "server_entries.txt")
         if (target.exists() && target.length() > 10) return
         try {
+            val resDir = System.getProperty("compose.application.resources.dir")?.takeIf { it.isNotBlank() }
+            if (resDir != null) {
+                val packaged = listOf(
+                    File(resDir, "bin/server_entries.txt"),
+                    File(resDir, "server_entries.txt"),
+                    File(resDir, "windows/bin/server_entries.txt")
+                ).firstOrNull { it.isFile && it.length() > 10 }
+                if (packaged != null) {
+                    packaged.copyTo(target, overwrite = true)
+                    return
+                }
+            }
             val stream = javaClass.getResourceAsStream("/server_entries.txt")
                 ?: javaClass.getResourceAsStream("/bin/server_entries.txt")
                 ?: javaClass.classLoader.getResourceAsStream("server_entries.txt")
