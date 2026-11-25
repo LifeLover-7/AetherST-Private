@@ -483,7 +483,7 @@ fun ZeroTrustLoginDialog(
                 Text(text = "Zero Trust Login", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.ExtraBold, color = Color.White, fontSize = (20 * scaleFactor).sp)
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    text = "A one-time code was sent to your email. Please enter it below to authorize this device.",
+                    text = io.github.immaghzbad.aetherst.shared.i18n.LocalAppStrings.current.ZERO_TRUST_LOGIN_SUB,
                     style = MaterialTheme.typography.bodyMedium,
                     color = IosNavInactiveGrey,
                     textAlign = TextAlign.Center,
@@ -520,7 +520,7 @@ fun ZeroTrustLoginDialog(
                 Spacer(modifier = Modifier.height(32.dp))
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     TextButton(onClick = onDismiss, modifier = Modifier.weight(1f).height(50.dp), shape = RoundedCornerShape(14.dp)) {
-                        Text("Cancel", color = IosNavInactiveGrey, fontWeight = FontWeight.Medium)
+                        Text(io.github.immaghzbad.aetherst.shared.i18n.LocalAppStrings.current.CANCEL, color = IosNavInactiveGrey, fontWeight = FontWeight.Medium)
                     }
                     Button(
                         onClick = { if (code.length == 6) onSubmit(code) },
@@ -529,7 +529,7 @@ fun ZeroTrustLoginDialog(
                         colors = ButtonDefaults.buttonColors(containerColor = IosNavActiveBlue),
                         shape = RoundedCornerShape(14.dp)
                     ) {
-                        Text("Verify", fontWeight = FontWeight.Bold)
+                        Text(io.github.immaghzbad.aetherst.shared.i18n.LocalAppStrings.current.VERIFY, fontWeight = FontWeight.Bold)
                     }
                 }
             }

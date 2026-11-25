@@ -888,6 +888,9 @@ interface AppStrings {
     val ROUTING_PRIMARY_PROTOCOL: String
     val ROUTING_EXIT_NODE: String
     val ROUTING_CONNECTION_MODE: String
+
+    val ZT_FREE_PLAN_TITLE: String
+    val ZT_FREE_PLAN_GUIDE: String
 }
 
 val LocalAppStrings = compositionLocalOf<AppStrings> { StringsEn }

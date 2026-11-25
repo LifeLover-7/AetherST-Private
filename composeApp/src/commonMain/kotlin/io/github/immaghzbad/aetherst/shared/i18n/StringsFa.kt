@@ -888,4 +888,7 @@ object StringsFa : AppStrings {
     override val ROUTING_PRIMARY_PROTOCOL = "پروتکل اولیه"
     override val ROUTING_EXIT_NODE = "لایه خروج دوم (Exit Node)"
     override val ROUTING_CONNECTION_MODE = "حالت اتصال سیستم"
+
+    override val ZT_FREE_PLAN_TITLE = "Cloudflare Zero Trust (پلن رایگان · تا ۵۰ کاربر)"
+    override val ZT_FREE_PLAN_GUIDE = "۱. در one.dash.cloudflare.com یک تیم رایگان بسازید و ثبت‌نام WARP (کد یک‌بارمصرف ایمیل) را فعال کنید.\n۲. در زیر فقط نام کوتاه تیم (مثلاً my-org بدون .cloudflareaccess.com) را وارد کنید.\n۳. یک‌بار با ایمیل یا توکن دستی JWT در بخش پیشرفته وارد شوید."
 }

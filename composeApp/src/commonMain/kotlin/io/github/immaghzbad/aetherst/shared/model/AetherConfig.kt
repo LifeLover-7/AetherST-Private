@@ -365,9 +365,25 @@ data class AetherConfig(
         return if (httpVersion != MasqueHttpVersion.AUTO) httpVersion else if (h2Mode) MasqueHttpVersion.H2 else MasqueHttpVersion.H3
     }
 
+    companion object {
+        fun sanitizeTeamName(raw: String): String {
+            var s = raw.trim()
+            if (s.startsWith("https://", ignoreCase = true)) s = s.substring(8)
+            else if (s.startsWith("http://", ignoreCase = true)) s = s.substring(7)
+            s = s.substringBefore('/')
+            val cfSuffixIdx = s.indexOf(".cloudflareaccess.com", ignoreCase = true)
+            if (cfSuffixIdx >= 0) {
+                s = s.substring(0, cfSuffixIdx)
+            }
+            return s.trim()
+        }
+    }
+
+    fun normalizedTeamName(): String = sanitizeTeamName(teamName)
+
     fun zeroTrustError(): String? {
         if (protocol != AetherProtocol.ZERO_TRUST) return null
-        if (teamName.isBlank()) return "Organization Team Name is required for Zero Trust"
+        if (normalizedTeamName().isBlank()) return "Organization Team Name is required for Zero Trust"
         val hasEmail = accessEmail.isNotBlank()
         val hasServiceToken = accessId.isNotBlank() || accessSecret.isNotBlank()
         val hasToken = accessToken.isNotBlank()
@@ -379,7 +395,7 @@ data class AetherConfig(
 
     fun zeroTrustErrorLocalized(strings: AppStrings): String? {
         if (protocol != AetherProtocol.ZERO_TRUST) return null
-        if (teamName.isBlank()) return strings.TOAST_ZT_TEAM_REQUIRED
+        if (normalizedTeamName().isBlank()) return strings.TOAST_ZT_TEAM_REQUIRED
         val hasEmail = accessEmail.isNotBlank()
         val hasServiceToken = accessId.isNotBlank() || accessSecret.isNotBlank()
         val hasToken = accessToken.isNotBlank()
@@ -391,9 +407,11 @@ data class AetherConfig(
 
     fun effectiveZeroTrustConfig(): AetherConfig {
         if (protocol != AetherProtocol.ZERO_TRUST) return this
-        if (!ztStaySignedIn) return this.copy(accessToken = "", accessId = "", accessSecret = "")
-        if (accessToken.isNotBlank() && ztTokenExpiry != 0L && ztTokenExpiry < System.currentTimeMillis()) return this.copy(accessToken = "")
-        return this
+        val cleanTeam = normalizedTeamName()
+        val base = if (cleanTeam != teamName) this.copy(teamName = cleanTeam) else this
+        if (!base.ztStaySignedIn) return base.copy(accessToken = "", accessId = "", accessSecret = "")
+        if (base.accessToken.isNotBlank() && base.ztTokenExpiry != 0L && base.ztTokenExpiry < System.currentTimeMillis()) return base.copy(accessToken = "")
+        return base
     }
 
     @OptIn(ExperimentalEncodingApi::class)

@@ -888,5 +888,8 @@ object StringsEn : AppStrings {
     override val ROUTING_PRIMARY_PROTOCOL = "Primary Protocol"
     override val ROUTING_EXIT_NODE = "Exit Node (Secondary Hop)"
     override val ROUTING_CONNECTION_MODE = "Connection Mode"
+
+    override val ZT_FREE_PLAN_TITLE = "Cloudflare Zero Trust (Free Plan · Up to 50 Users)"
+    override val ZT_FREE_PLAN_GUIDE = "1. Create a free team at one.dash.cloudflare.com and enable WARP Device Enrollment (One-Time PIN).\n2. Enter only your Team Name slug below (e.g. my-org, without .cloudflareaccess.com).\n3. Sign in once with your Email OTP or paste an existing WARP JWT in Advanced."
 }
 
