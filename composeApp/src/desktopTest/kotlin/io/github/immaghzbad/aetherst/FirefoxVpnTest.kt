@@ -1,0 +1,619 @@
+package io.github.immaghzbad.aetherst
+
+import io.github.immaghzbad.aetherst.shared.data.LogRepository
+import io.github.immaghzbad.aetherst.shared.model.AetherLogLevel
+import io.github.immaghzbad.aetherst.shared.net.FirefoxVpnExitTunnel
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.nio.file.Files
+import java.security.KeyStore
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import javax.net.ssl.KeyManagerFactory
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLServerSocket
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.TrustManager
+import javax.net.ssl.TrustManagerFactory
+import kotlin.concurrent.thread
+
+class FirefoxVpnTest {
+
+    private lateinit var tempDir: File
+    private lateinit var serverSslContext: SSLContext
+    private lateinit var clientTrustManagers: Array<TrustManager>
+    private val closables = mutableListOf<AutoCloseable>()
+
+    @Before
+    fun setUp() {
+        tempDir = Files.createTempDirectory("aetherst-firefox-test-").toFile()
+        LogRepository.currentAppLogLevel = AetherLogLevel.INFO
+        LogRepository.clear()
+
+        val p12File = File(tempDir, "test-edge.p12")
+        val password = "testpassword".toCharArray()
+        val keytoolName = if (System.getProperty("os.name").lowercase().contains("win")) "keytool.exe" else "keytool"
+        val keytoolPath = File(File(System.getProperty("java.home"), "bin"), keytoolName).absolutePath
+        val proc = ProcessBuilder(
+            keytoolPath,
+            "-genkeypair",
+            "-alias", "firefox-test",
+            "-keyalg", "RSA",
+            "-keysize", "2048",
+            "-validity", "30",
+            "-storetype", "PKCS12",
+            "-keystore", p12File.absolutePath,
+            "-storepass", String(password),
+            "-keypass", String(password),
+            "-dname", "CN=127.0.0.1, O=AetherST-Test",
+            "-ext", "SAN=DNS:localhost,DNS:www.cloudflare.com,IP:127.0.0.1,IP:1.1.1.1"
+        ).redirectErrorStream(true).start()
+        val ok = proc.waitFor(20, TimeUnit.SECONDS)
+        val out = proc.inputStream.bufferedReader().readText()
+        assertTrue("keytool must generate test keystore: $out", ok && proc.exitValue() == 0 && p12File.exists())
+
+        val ks = KeyStore.getInstance("PKCS12")
+        FileInputStream(p12File).use { ks.load(it, password) }
+
+        val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()).apply {
+            init(ks, password)
+        }
+        val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
+            init(ks)
+        }
+        serverSslContext = SSLContext.getInstance("TLS").apply {
+            init(kmf.keyManagers, null, null)
+        }
+        clientTrustManagers = tmf.trustManagers
+    }
+
+    @After
+    fun tearDown() {
+        closables.forEach { runCatching { it.close() } }
+        closables.clear()
+        tempDir.deleteRecursively()
+    }
+
+    private fun startTlsServer(alpnProtocol: String = "h2"): SSLServerSocket {
+        val ss = serverSslContext.serverSocketFactory.createServerSocket(
+            0, 16, InetAddress.getByName("127.0.0.1")
+        ) as SSLServerSocket
+        ss.soTimeout = 10_000
+        if (alpnProtocol.isNotEmpty()) {
+            ss.sslParameters = ss.sslParameters.apply {
+                applicationProtocols = arrayOf(alpnProtocol)
+            }
+        }
+        closables.add(ss)
+        return ss
+    }
+
+    private fun readH2Frame(inp: DataInputStream): Triple<Int, Int, Pair<Int, ByteArray>> {
+        val hdr = ByteArray(9)
+        inp.readFully(hdr)
+        val len = ((hdr[0].toInt() and 0xFF) shl 16) or ((hdr[1].toInt() and 0xFF) shl 8) or (hdr[2].toInt() and 0xFF)
+        val type = hdr[3].toInt() and 0xFF
+        val flags = hdr[4].toInt() and 0xFF
+        val sid = ((hdr[5].toInt() and 0x7F) shl 24) or ((hdr[6].toInt() and 0xFF) shl 16) or ((hdr[7].toInt() and 0xFF) shl 8) or (hdr[8].toInt() and 0xFF)
+        val payload = ByteArray(len)
+        if (len > 0) inp.readFully(payload)
+        return Triple(type, flags, sid to payload)
+    }
+
+    private fun writeH2Frame(out: OutputStream, type: Int, flags: Int, streamId: Int, payload: ByteArray) {
+        val len = payload.size
+        val hdr = byteArrayOf(
+            ((len ushr 16) and 0xFF).toByte(),
+            ((len ushr 8) and 0xFF).toByte(),
+            (len and 0xFF).toByte(),
+            (type and 0xFF).toByte(),
+            (flags and 0xFF).toByte(),
+            ((streamId ushr 24) and 0x7F).toByte(),
+            ((streamId ushr 16) and 0xFF).toByte(),
+            ((streamId ushr 8) and 0xFF).toByte(),
+            (streamId and 0xFF).toByte()
+        )
+        synchronized(out) {
+            out.write(hdr)
+            if (len > 0) out.write(payload)
+            out.flush()
+        }
+    }
+
+    private fun hpackLiteralIncremental(name: String, value: String): ByteArray {
+        val nameBytes = name.toByteArray(Charsets.UTF_8)
+        val valBytes = value.toByteArray(Charsets.UTF_8)
+        val out = ByteArrayOutputStream()
+        out.write(0x40)
+        out.write(nameBytes.size)
+        out.write(nameBytes)
+        out.write(valBytes.size)
+        out.write(valBytes)
+        return out.toByteArray()
+    }
+
+    private fun hpackLiteralNeverIndexed(name: String, value: String): ByteArray {
+        val nameBytes = name.toByteArray(Charsets.UTF_8)
+        val valBytes = value.toByteArray(Charsets.UTF_8)
+        val out = ByteArrayOutputStream()
+        out.write(0x00)
+        out.write(nameBytes.size)
+        out.write(nameBytes)
+        out.write(valBytes.size)
+        out.write(valBytes)
+        return out.toByteArray()
+    }
+
+    private fun startTraceHttpsTarget(traceBody: String): Int {
+        val targetSs = startTlsServer(alpnProtocol = "")
+        thread(start = true, isDaemon = true, name = "TestHttpsTarget") {
+            while (!targetSs.isClosed) {
+                try {
+                    val s = targetSs.accept() as SSLSocket
+                    s.soTimeout = 5_000
+                    thread(start = true, isDaemon = true) {
+                        s.use { sock ->
+                            sock.startHandshake()
+                            val reader = sock.inputStream.bufferedReader()
+                            while (true) {
+                                val line = reader.readLine() ?: break
+                                if (line.isEmpty()) break
+                            }
+                            val resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n$traceBody"
+                            sock.outputStream.write(resp.toByteArray(Charsets.US_ASCII))
+                            sock.outputStream.flush()
+                        }
+                    }
+                } catch (_: Exception) {
+                    break
+                }
+            }
+        }
+        return targetSs.localPort
+    }
+
+    @Test
+    fun h2ConnectWith407DynamicTableContinuationAndHttpsExitProbe() {
+        val tracePort = startTraceHttpsTarget("fl=21f1\nh=1.1.1.1\nip=203.0.113.42\nloc=DE\n")
+        val edgeSs = startTlsServer("h2")
+        val sawBearerThenProxyPass = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        thread(start = true, isDaemon = true, name = "MockFirefoxEdgeH2") {
+            try {
+                (edgeSs.accept() as SSLSocket).use { sock ->
+                    sock.soTimeout = 8_000
+                    sock.startHandshake()
+                    val inp = DataInputStream(sock.inputStream)
+                    val out = sock.outputStream
+                    val preface = ByteArray(24)
+                    inp.readFully(preface)
+                    assertEquals("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", String(preface, Charsets.US_ASCII))
+
+                    // Server SETTINGS + wait client SETTINGS
+                    writeH2Frame(out, 0x04, 0x00, 0, ByteArray(0))
+
+                    var seenFirstHeaders = false
+                    var activeStreamId = -1
+                    var upstreamSock: Socket? = null
+
+                    while (!sock.isClosed) {
+                        val (type, flags, sidPayload) = readH2Frame(inp)
+                        val (sid, payload) = sidPayload
+                        when (type) {
+                            0x04 -> if ((flags and 0x01) == 0) writeH2Frame(out, 0x04, 0x01, 0, ByteArray(0))
+                            0x01 -> {
+                                val decoded = String(payload, Charsets.ISO_8859_1)
+                                if (!seenFirstHeaders) {
+                                    seenFirstHeaders = true
+                                    assertTrue("First attempt should send Bearer", decoded.contains("Bearer test-jwt"))
+                                    // Send 407 split across HEADERS (dynamic insert) + CONTINUATION (END_HEADERS)
+                                    val part1 = ByteArrayOutputStream().apply {
+                                        write(hpackLiteralIncremental(":status", "407"))
+                                    }.toByteArray()
+                                    val part2 = ByteArrayOutputStream().apply {
+                                        write(hpackLiteralIncremental("proxy-authenticate", "ProxyPass realm=\"mozilla\""))
+                                    }.toByteArray()
+                                    writeH2Frame(out, 0x01, 0x00, sid, part1)
+                                    writeH2Frame(out, 0x09, 0x04, sid, part2)
+                                } else {
+                                    assertTrue("Retry attempt should send ProxyPass", decoded.contains("ProxyPass test-jwt"))
+                                    sawBearerThenProxyPass.set(true)
+                                    activeStreamId = sid
+                                    // Static index 8 = :status 200 (0x88) + dynamic index 62 ("proxy-authenticate")
+                                    val h200 = byteArrayOf(0x88.toByte(), (0x80 or 62).toByte())
+                                    writeH2Frame(out, 0x01, 0x04, sid, h200)
+
+                                    val target = Socket("127.0.0.1", tracePort)
+                                    upstreamSock = target
+                                    closables.add(target)
+                                    thread(start = true, isDaemon = true, name = "RelayDown") {
+                                        val buf = ByteArray(4096)
+                                        try {
+                                            val tIn: InputStream = target.inputStream
+                                            while (true) {
+                                                val n = tIn.read(buf)
+                                                if (n < 0) break
+                                                writeH2Frame(out, 0x00, 0x00, sid, buf.copyOfRange(0, n))
+                                            }
+                                        } catch (_: Exception) {
+                                        } finally {
+                                            runCatching { writeH2Frame(out, 0x00, 0x01, sid, ByteArray(0)) }
+                                        }
+                                    }
+                                }
+                            }
+                            0x00 -> {
+                                if (sid == activeStreamId && payload.isNotEmpty()) {
+                                    upstreamSock?.outputStream?.apply {
+                                        write(payload)
+                                        flush()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        val tunnel = FirefoxVpnExitTunnel(token = "test-jwt", country = "DE", binaryPath = null, workingDir = tempDir.absolutePath)
+        tunnel.setRunningForTest(true)
+        val session = FirefoxVpnExitTunnel.H2ConnectSession(
+            edgeHost = "127.0.0.1",
+            edgePort = edgeSs.localPort,
+            socksHost = "127.0.0.1",
+            socksPort = 0,
+            proxyPassProvider = { "test-jwt" },
+            runningCheck = { true },
+            directTcpWithoutSocks = true,
+            edgeTrustManagersOverride = clientTrustManagers,
+            probeTrustManagersOverride = clientTrustManagers
+        )
+        closables.add(AutoCloseable { session.close() })
+
+        assertTrue("Edge TLS + ALPN h2 connect must succeed: ${session.lastFailureSummary()}", session.connect())
+        val outcome = tunnel.verifyEdgeSessionConnectAndExitIp(session, listOf("1.1.1.1" to 443))
+
+        assertTrue("Must have retried Bearer -> ProxyPass", sawBearerThenProxyPass.get())
+        assertEquals("ProxyPass", session.preferredAuthScheme)
+        assertNull("Probe failure must be null, got: ${outcome.failureReason}", outcome.failureReason)
+        assertEquals("203.0.113.42", outcome.exitIp)
+    }
+
+    @Test
+    fun h2Connect400WithErrorBodyCapturedInFailureSummary() {
+        val edgeSs = startTlsServer("h2")
+        thread(start = true, isDaemon = true, name = "MockFirefoxEdge400") {
+            while (!edgeSs.isClosed) {
+                try {
+                    val sock = edgeSs.accept() as SSLSocket
+                    sock.soTimeout = 5_000
+                    thread(start = true, isDaemon = true) {
+                        runCatching {
+                            sock.use { s ->
+                                s.startHandshake()
+                                if (s.applicationProtocol == "h2") {
+                                    val inp = DataInputStream(s.inputStream)
+                                    val out = s.outputStream
+                                    inp.readFully(ByteArray(24))
+                                    writeH2Frame(out, 0x04, 0x00, 0, ByteArray(0))
+                                    while (!s.isClosed) {
+                                        val (type, flags, sidPayload) = readH2Frame(inp)
+                                        val (sid, _) = sidPayload
+                                        when (type) {
+                                            0x04 -> if ((flags and 0x01) == 0) writeH2Frame(out, 0x04, 0x01, 0, ByteArray(0))
+                                            0x01 -> {
+                                                val h400 = ByteArrayOutputStream().apply {
+                                                    write(hpackLiteralNeverIndexed(":status", "400"))
+                                                    write(hpackLiteralNeverIndexed("content-type", "text/plain"))
+                                                }.toByteArray()
+                                                writeH2Frame(out, 0x01, 0x04, sid, h400)
+                                                writeH2Frame(out, 0x00, 0x01, sid, "parsing JWT failed".toByteArray(Charsets.UTF_8))
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    s.outputStream.write("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                                    s.outputStream.flush()
+                                }
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                    break
+                }
+            }
+        }
+
+        val tunnel = FirefoxVpnExitTunnel(token = "bad-jwt", country = "US", binaryPath = null, workingDir = tempDir.absolutePath)
+        tunnel.setRunningForTest(true)
+        val session = FirefoxVpnExitTunnel.H2ConnectSession(
+            edgeHost = "127.0.0.1",
+            edgePort = edgeSs.localPort,
+            socksHost = "127.0.0.1",
+            socksPort = 0,
+            proxyPassProvider = { "bad-jwt" },
+            runningCheck = { true },
+            directTcpWithoutSocks = true,
+            edgeTrustManagersOverride = clientTrustManagers,
+            probeTrustManagersOverride = clientTrustManagers
+        )
+        closables.add(AutoCloseable { session.close() })
+
+        assertTrue(session.connect())
+        val outcome = tunnel.verifyEdgeSessionConnectAndExitIp(session, listOf("1.1.1.1" to 443))
+
+        assertNull(outcome.exitIp)
+        val failure = outcome.failureReason.orEmpty()
+        assertTrue("Failure must contain HTTP 400: $failure", failure.contains("400"))
+        assertTrue("Failure must preserve error DATA body: $failure", failure.contains("parsing JWT failed"))
+        assertTrue(session.lastFailureSummary().orEmpty().contains("parsing JWT failed"))
+    }
+
+    @Test
+    fun h2GoAwayDecodedAndReportedCleanly() {
+        val edgeSs = startTlsServer("h2")
+        val sentGoAway = CountDownLatch(1)
+        thread(start = true, isDaemon = true, name = "MockFirefoxEdgeGoAway") {
+            try {
+                (edgeSs.accept() as SSLSocket).use { sock ->
+                    sock.soTimeout = 5_000
+                    sock.startHandshake()
+                    val inp = DataInputStream(sock.inputStream)
+                    val out = sock.outputStream
+                    inp.readFully(ByteArray(24))
+                    writeH2Frame(out, 0x04, 0x00, 0, ByteArray(0))
+                    val debug = "rate-limit-edge".toByteArray(Charsets.UTF_8)
+                    val goAwayPayload = byteArrayOf(0, 0, 0, 0, 0, 0, 0, 2) + debug
+                    writeH2Frame(out, 0x07, 0x00, 0, goAwayPayload)
+                    sentGoAway.countDown()
+                    Thread.sleep(250)
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        val session = FirefoxVpnExitTunnel.H2ConnectSession(
+            edgeHost = "127.0.0.1",
+            edgePort = edgeSs.localPort,
+            socksHost = "127.0.0.1",
+            socksPort = 0,
+            proxyPassProvider = { "jwt" },
+            runningCheck = { true },
+            directTcpWithoutSocks = true,
+            edgeTrustManagersOverride = clientTrustManagers
+        )
+        closables.add(AutoCloseable { session.close() })
+
+        assertTrue(session.connect())
+        assertTrue(sentGoAway.await(5, TimeUnit.SECONDS))
+        Thread.sleep(150)
+        assertNull(session.openConnectStream("1.1.1.1", 443, timeoutMs = 1_000L))
+        val summary = session.lastFailureSummary().orEmpty()
+        assertTrue("Expected GOAWAY in summary: $summary", summary.contains("GOAWAY"))
+        assertTrue("Expected err=2 in summary: $summary", summary.contains("err=2"))
+        assertTrue("Expected debug text in summary: $summary", summary.contains("rate-limit-edge"))
+    }
+
+    @Test
+    fun decodeH2HeadersStatefulTracksDynamicTableAcrossFrames() {
+        val dynamicTable = mutableListOf<Pair<String, String>>()
+        val frame1 = ByteArrayOutputStream().apply {
+            write(hpackLiteralIncremental("proxy-authenticate", "ProxyPass realm=\"moz\""))
+            write(hpackLiteralNeverIndexed(":status", "407"))
+        }.toByteArray()
+        val decoded1 = FirefoxVpnExitTunnel.decodeH2HeadersStateful(frame1, 0, frame1.size, dynamicTable)
+        assertEquals(407, decoded1.status)
+        assertEquals("ProxyPass realm=\"moz\"", decoded1.headers["proxy-authenticate"])
+
+        // Frame 2 uses static index 8 (:status 200) and dynamic table index 62
+        val frame2 = byteArrayOf(0x88.toByte(), (0x80 or 62).toByte())
+        val decoded2 = FirefoxVpnExitTunnel.decodeH2HeadersStateful(frame2, 0, frame2.size, dynamicTable)
+        assertEquals(200, decoded2.status)
+        assertEquals("ProxyPass realm=\"moz\"", decoded2.headers["proxy-authenticate"])
+    }
+
+    @Test
+    fun exitProbeRejectsIranLocAndPlaintextHttpWithoutIp() {
+        val irTracePort = startTraceHttpsTarget("ip=5.160.10.20\nloc=IR\n")
+        val plainServer = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+        closables.add(plainServer)
+        thread(start = true, isDaemon = true, name = "Plaintext301Server") {
+            while (!plainServer.isClosed) {
+                try {
+                    plainServer.accept().use { s ->
+                        s.outputStream.write("HTTP/1.1 301 Moved Permanently\r\nLocation: https://cloudflare.com/\r\nConnection: close\r\n\r\n".toByteArray())
+                        s.outputStream.flush()
+                    }
+                } catch (_: Exception) {
+                    break
+                }
+            }
+        }
+
+        val edgeSs = startTlsServer("h2")
+        thread(start = true, isDaemon = true, name = "MockFirefoxEdgeProbeRouter") {
+            try {
+                (edgeSs.accept() as SSLSocket).use { sock ->
+                    sock.startHandshake()
+                    val inp = DataInputStream(sock.inputStream)
+                    val out = sock.outputStream
+                    inp.readFully(ByteArray(24))
+                    writeH2Frame(out, 0x04, 0x00, 0, ByteArray(0))
+                    var streamCount = 0
+                    val streamSocks = java.util.concurrent.ConcurrentHashMap<Int, Socket>()
+                    while (!sock.isClosed) {
+                        val (type, flags, sidPayload) = readH2Frame(inp)
+                        val (sid, payload) = sidPayload
+                        when (type) {
+                            0x04 -> if ((flags and 0x01) == 0) writeH2Frame(out, 0x04, 0x01, 0, ByteArray(0))
+                            0x01 -> {
+                                streamCount++
+                                writeH2Frame(out, 0x01, 0x04, sid, byteArrayOf(0x88.toByte()))
+                                val destPort = if (streamCount == 1) irTracePort else plainServer.localPort
+                                val target = Socket("127.0.0.1", destPort)
+                                streamSocks[sid] = target
+                                closables.add(target)
+                                thread(start = true, isDaemon = true) {
+                                    val buf = ByteArray(4096)
+                                    try {
+                                        while (true) {
+                                            val n = target.inputStream.read(buf)
+                                            if (n < 0) break
+                                            writeH2Frame(out, 0x00, 0x00, sid, buf.copyOfRange(0, n))
+                                        }
+                                    } catch (_: Exception) {
+                                    } finally {
+                                        runCatching { writeH2Frame(out, 0x00, 0x01, sid, ByteArray(0)) }
+                                    }
+                                }
+                            }
+                            0x00 -> {
+                                if (payload.isNotEmpty()) {
+                                    streamSocks[sid]?.outputStream?.apply { write(payload); flush() }
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        val tunnel = FirefoxVpnExitTunnel(token = "jwt", country = "DE", binaryPath = null, workingDir = tempDir.absolutePath)
+        tunnel.setRunningForTest(true)
+        val session = FirefoxVpnExitTunnel.H2ConnectSession(
+            edgeHost = "127.0.0.1",
+            edgePort = edgeSs.localPort,
+            socksHost = "127.0.0.1",
+            socksPort = 0,
+            proxyPassProvider = { "jwt" },
+            runningCheck = { true },
+            directTcpWithoutSocks = true,
+            edgeTrustManagersOverride = clientTrustManagers,
+            probeTrustManagersOverride = clientTrustManagers
+        )
+        closables.add(AutoCloseable { session.close() })
+        assertTrue(session.connect())
+
+        val irOutcome = tunnel.verifyEdgeSessionConnectAndExitIp(session, listOf("1.1.1.1" to 443))
+        assertNull(irOutcome.exitIp)
+        assertTrue("IR exit must be rejected: ${irOutcome.failureReason}", irOutcome.failureReason.orEmpty().contains("IR"))
+
+        val plainOutcome = tunnel.verifyEdgeSessionConnectAndExitIp(session, listOf("1.1.1.1" to 443))
+        assertNull(plainOutcome.exitIp)
+        assertNotNull(plainOutcome.failureReason)
+    }
+
+    @Test
+    fun parseRemoteSettingsServerListParsesMozillaSchemaAndSkipsQuarantined() {
+        val sampleJson = """
+            {
+              "data": [
+                {
+                  "code": "de",
+                  "name": "Germany",
+                  "cities": [
+                    {
+                      "name": "Frankfurt",
+                      "servers": [
+                        {
+                          "hostname": "de-fra-bad.example.net",
+                          "quarantined": true,
+                          "protocols": [{"name": "connect", "host": "de-fra-bad.example.net", "port": 2499}]
+                        },
+                        {
+                          "hostname": "lime121.m1.fastly-masque.net",
+                          "quarantined": false,
+                          "protocols": [
+                            {"name": "wireguard", "host": "198.51.100.1", "port": 51820},
+                            {"name": "connect", "host": "lime121.m1.fastly-masque.net", "port": 2499}
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "country": "us",
+                  "name": "United States",
+                  "cities": [
+                    {
+                      "code": "nyc",
+                      "servers": [
+                        {"hostname": "us-nyc-fallback.example.net"}
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val servers = FirefoxVpnExitTunnel.parseRemoteSettingsServerList(sampleJson)
+        assertEquals(2, servers.size)
+        assertFalse(servers.any { it.host.contains("bad") })
+        assertEquals("DE", servers[0].countryCode)
+        assertEquals("lime121.m1.fastly-masque.net", servers[0].host)
+        assertEquals(2499, servers[0].port)
+        assertEquals("US", servers[1].countryCode)
+        assertEquals(2499, servers[1].port)
+    }
+
+    @Test
+    fun logRepositoryRedactsJwtAndProxyPassSecrets() {
+        val sampleJwt = "eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OHNlY3JldCJ9.c2lnbmF0dXJlX3ZhbHVl"
+        LogRepository.i("proxy-authorization: Bearer $sampleJwt", "FirefoxVpnTest")
+        LogRepository.i("ProxyPass $sampleJwt raw=$sampleJwt", "FirefoxVpnTest")
+
+        val messages = LogRepository.logs.value.map { it.message }
+        assertEquals(2, messages.size)
+        messages.forEach { msg ->
+            assertFalse("JWT leaked in log message: $msg", msg.contains("eyJ"))
+            assertFalse("Payload leaked in log message: $msg", msg.contains("c2lnbmF0dXJl"))
+            assertTrue("Expected redaction placeholder in: $msg", msg.contains("[REDACTED"))
+        }
+    }
+
+    @Test
+    fun userCancellationDoesNotLogFailure() {
+        val edgeSs = startTlsServer("h2")
+        val tunnel = FirefoxVpnExitTunnel(token = "jwt", country = "DE", binaryPath = null, workingDir = tempDir.absolutePath)
+        tunnel.setRunningForTest(false)
+
+        val session = FirefoxVpnExitTunnel.H2ConnectSession(
+            edgeHost = "127.0.0.1",
+            edgePort = edgeSs.localPort,
+            socksHost = "127.0.0.1",
+            socksPort = 0,
+            proxyPassProvider = { "jwt" },
+            runningCheck = { false },
+            directTcpWithoutSocks = true,
+            edgeTrustManagersOverride = clientTrustManagers
+        )
+        closables.add(AutoCloseable { session.close() })
+
+        assertFalse(session.connect())
+        assertEquals("Cancelled by user", session.lastFailureSummary())
+        assertTrue(
+            "Expected no FirefoxVpn error/warn logs on cancellation",
+            LogRepository.logs.value.none { it.tag == "FirefoxVpn" }
+        )
+    }
+}

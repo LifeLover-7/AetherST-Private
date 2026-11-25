@@ -31,8 +31,10 @@ object LogRepository {
     private val sensitivePatterns = listOf(
         "access_token", "cert_pem", "key_pem", "private_key",
         "wg_private_key", "wg_peer_public_key", "client_id",
-        "Authorization", "Bearer"
+        "Authorization", "Proxy-Authorization", "Bearer", "ProxyPass",
+        "fxa_token", "proxy_pass"
     )
+    private val jwtRegex = Regex("""\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b""")
 
     fun initialize(settings: Settings) {
         if (this.settings != null) return
@@ -87,10 +89,10 @@ object LogRepository {
     }
 
     private fun sanitize(input: String): String {
-        var output = input
+        var output = input.replace(jwtRegex, "[REDACTED_JWT]")
         for (pattern in sensitivePatterns) {
             if (output.contains(pattern, ignoreCase = true)) {
-                output = output.replace(Regex("$pattern[:\\s=]+[^\\s,;]+", RegexOption.IGNORE_CASE), "$pattern: [REDACTED]")
+                output = output.replace(Regex("$pattern[:\\s=]+(?:Bearer\\s+|ProxyPass\\s+)?[^\\s,;\"']+", RegexOption.IGNORE_CASE), "$pattern: [REDACTED]")
             }
         }
         return output
