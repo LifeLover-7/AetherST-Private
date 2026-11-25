@@ -55,7 +55,7 @@ class WireGuardExitTunnel(
     private val binaryPath: String? = null,
     private val workingDir: String? = null,
     private val primarySocksHost: String = "127.0.0.1",
-    private val primarySocksPort: Int = 2021,
+    private val primarySocksPort: Int = 2020,
     val localListenPort: Int = 10805,
     private val protectDatagramSocket: ((DatagramSocket) -> Boolean)? = null
 ) {
@@ -1784,7 +1784,7 @@ class WireGuardExitTunnel(
 
             val executor = Executors.newFixedThreadPool(valid.size.coerceIn(1, 8))
             val updated = ConcurrentHashMap<String, Long>()
-            val activeSocksPort = listOf(1819, 2021).firstOrNull { pt ->
+            val activeSocksPort = listOf(2020, 1819, 2021).firstOrNull { pt ->
                 runCatching { Socket().use { it.connect(InetSocketAddress("127.0.0.1", pt), 120); true } }.getOrDefault(false)
             }
 

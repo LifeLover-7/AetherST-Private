@@ -78,7 +78,7 @@ actual object ConnectionController {
         private var prevRx = 0L
 
         @Volatile private var tunnelModeStarted = false
-        @Volatile private var activeTargetPort = 2021
+        @Volatile private var activeTargetPort = 2020
         @Volatile private var isPsiphonActive = false
         @Volatile private var isUserInitiatedStop = false
         @Volatile private var wgExitTunnel: io.github.immaghzbad.aetherst.shared.net.WireGuardExitTunnel? = null
@@ -160,8 +160,8 @@ actual object ConnectionController {
             baseTx = getWintunBytes().first
             baseRx = getWintunBytes().second
 
-            val configuredUserSocks = effectiveConfig.socksPort.toIntOrNull() ?: 2021
-            val configuredUserHttp = (effectiveConfig.httpPort.toIntOrNull() ?: 2020).let {
+            val configuredUserSocks = effectiveConfig.socksPort.toIntOrNull() ?: 2020
+            val configuredUserHttp = (effectiveConfig.httpPort.toIntOrNull() ?: 2021).let {
                 if (it == configuredUserSocks) configuredUserSocks + 1 else it
             }
             val internalCoreSocks = DesktopRoutingManager.findFreeLoopbackPort(configuredUserSocks, configuredUserHttp)

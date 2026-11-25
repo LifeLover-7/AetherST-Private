@@ -51,7 +51,7 @@ class AetherProcessRunner(private val context: Context) {
     private val currentAttemptId = AtomicLong(0)
     private var goolOuterValidated = false
     private var dataPlaneOk = false
-    private var lastBindAddress: String = "127.0.0.1:2021"
+    private var lastBindAddress: String = "127.0.0.1:2020"
     private val isReconnecting = AtomicBoolean(false)
 
     private val _connectionStatus = MutableStateFlow(ConnectionStatus.STOPPED)
@@ -715,7 +715,7 @@ class AetherProcessRunner(private val context: Context) {
                     lower.contains("warp-in-warp ready") ||
                     (goolOuterValidated && lower.contains("serving socks5") && !lower.contains("[outer]")) ||
                     (lower.contains("socks") && lower.contains("listening") && lower.contains("1819")) ||
-                    (lower.contains("socks") && lower.contains("listening") && (lower.contains("2021") || (lastBindAddress.isNotEmpty() && lower.contains(lastBindAddress.lowercase())))) ||
+                    (lower.contains("socks") && lower.contains("listening") && (lower.contains("2020") || (lastBindAddress.isNotEmpty() && lower.contains(lastBindAddress.lowercase())))) ||
                     (lower.contains("exit location") && lower.contains("accepted")) -> {
                         quickRetryPending.set(false)
                         dataPlaneOk = true
@@ -741,7 +741,7 @@ class AetherProcessRunner(private val context: Context) {
                     lower.contains("masque-in-masque exit:") ||
                     lower.contains("mim ready") ||
                     lower.contains("mim exit:") ||
-                    (lower.contains("socks") && lower.contains("listening") && (lower.contains("1819") || lower.contains("2021"))) ||
+                    (lower.contains("socks") && lower.contains("listening") && (lower.contains("1819") || lower.contains("2020") || (lastBindAddress.isNotEmpty() && lower.contains(lastBindAddress.lowercase())))) ||
                     (lower.contains("exit location") && lower.contains("accepted")) -> {
                         quickRetryPending.set(false)
                         dataPlaneOk = true
@@ -775,7 +775,7 @@ class AetherProcessRunner(private val context: Context) {
                 updateState(ConnectionStatus.DATAPLANE_VALIDATED, attemptId)
                 if (lower.contains("serving socks5") ||
                     (lower.contains("socks") && lower.contains("listening") && lower.contains("1819")) ||
-                    (lower.contains("socks") && lower.contains("listening") && (lower.contains("2021") || (lastBindAddress.isNotEmpty() && lower.contains(lastBindAddress.lowercase())))) ||
+                    (lower.contains("socks") && lower.contains("listening") && (lower.contains("2020") || (lastBindAddress.isNotEmpty() && lower.contains(lastBindAddress.lowercase())))) ||
                     lower.contains("exposing socks5")) {
                     updateState(ConnectionStatus.SOCKS_READY, attemptId)
                 }

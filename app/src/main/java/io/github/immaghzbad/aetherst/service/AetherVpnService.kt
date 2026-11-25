@@ -425,7 +425,7 @@ class AetherVpnService : VpnService() {
 
                 // گام ۱.۵: راه‌اندازی سایفون در صورت فعال بودن ExitNodeMode.PSIPHON_POOL
                 if (config.exitNodeMode == ExitNodeMode.PSIPHON_POOL && !PsiphonController.isRunning()) {
-                    val httpUpstream = "http://127.0.0.1:${config.httpPort.ifBlank { "2020" }}"
+                    val httpUpstream = "http://127.0.0.1:${config.httpPort.ifBlank { "2021" }}"
                     LogRepository.i("[VpnService] Starting Psiphon core over primary core (upstream=$httpUpstream)")
                     PsiphonController.start(this@AetherVpnService, config, upstream = httpUpstream)
                     var wait = 0
@@ -992,7 +992,7 @@ class AetherVpnService : VpnService() {
         when (config.exitNodeMode) {
             ExitNodeMode.DIRECT -> {
                 val host = config.socksHost.ifBlank { "127.0.0.1" }
-                val port = config.socksPort.toIntOrNull() ?: 2021
+                val port = config.socksPort.toIntOrNull() ?: 2020
                 return host to port
             }
             ExitNodeMode.PSIPHON_POOL -> {
@@ -1012,7 +1012,7 @@ class AetherVpnService : VpnService() {
                     if (forceRefresh || wgExitTunnel == null || wgExitTunnel?.isHealthy() != true) {
                         runCatching { wgExitTunnel?.stop() }
                         wgExitTunnel = null
-                        val primaryPort = config.socksPort.toIntOrNull() ?: 2021
+                        val primaryPort = config.socksPort.toIntOrNull() ?: 2020
                         val binaryFile = io.github.immaghzbad.aetherst.core.BinaryManager.prepareSingBoxBinary(this@AetherVpnService)
                         val tunnel = WireGuardExitTunnel(
                             config = targetWgCfg,
@@ -1048,7 +1048,7 @@ class AetherVpnService : VpnService() {
                     if (forceRefresh || customSocksRelay == null) {
                         runCatching { customSocksRelay?.stop() }
                         customSocksRelay = null
-                        val primaryPort = config.socksPort.toIntOrNull() ?: 2021
+                        val primaryPort = config.socksPort.toIntOrNull() ?: 2020
                         val relay = CustomSocks5Relay(
                             listenPort = localPort,
                             primarySocksHost = "127.0.0.1",
@@ -1076,7 +1076,7 @@ class AetherVpnService : VpnService() {
                 if (forceRefresh || firefoxVpnTunnel == null || firefoxVpnTunnel?.isHealthy() != true) {
                     runCatching { firefoxVpnTunnel?.stop() }
                     firefoxVpnTunnel = null
-                    val primaryPort = config.socksPort.toIntOrNull() ?: 2021
+                    val primaryPort = config.socksPort.toIntOrNull() ?: 2020
                     val binaryFile = io.github.immaghzbad.aetherst.core.BinaryManager.prepareSingBoxBinary(this@AetherVpnService)
                     val tunnel = io.github.immaghzbad.aetherst.shared.net.FirefoxVpnExitTunnel(
                         token = config.firefoxVpnToken,
@@ -1239,21 +1239,23 @@ class AetherVpnService : VpnService() {
     }
 
     private fun createNotificationChannel() {
-        val statusChannel = NotificationChannel(CHANNEL_ID, "AetherST Tunnel", NotificationManager.IMPORTANCE_DEFAULT).apply {
-            setSound(null, null)
-            enableVibration(false)
-            enableLights(false)
-            setShowBadge(false)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val statusChannel = NotificationChannel(CHANNEL_ID, "AetherST Tunnel", NotificationManager.IMPORTANCE_DEFAULT).apply {
+                setSound(null, null)
+                enableVibration(false)
+                enableLights(false)
+                setShowBadge(false)
+            }
+            val alertChannel = NotificationChannel(ALERT_CHANNEL_ID, "AetherST Alerts", NotificationManager.IMPORTANCE_HIGH).apply {
+                description = "Notifications for unexpected disconnections"
+                enableVibration(true)
+                enableLights(true)
+                setShowBadge(true)
+            }
+            val manager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+            manager.createNotificationChannel(statusChannel)
+            manager.createNotificationChannel(alertChannel)
         }
-        val alertChannel = NotificationChannel(ALERT_CHANNEL_ID, "AetherST Alerts", NotificationManager.IMPORTANCE_HIGH).apply {
-            description = "Notifications for unexpected disconnections"
-            enableVibration(true)
-            enableLights(true)
-            setShowBadge(true)
-        }
-        val manager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-        manager.createNotificationChannel(statusChannel)
-        manager.createNotificationChannel(alertChannel)
     }
 
     override fun onDestroy() {

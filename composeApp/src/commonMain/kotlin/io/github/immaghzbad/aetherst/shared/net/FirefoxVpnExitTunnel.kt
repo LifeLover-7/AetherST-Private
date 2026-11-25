@@ -89,7 +89,7 @@ class FirefoxVpnExitTunnel(
     private val binaryPath: String?,
     private val workingDir: String,
     private val primarySocksHost: String = "127.0.0.1",
-    private val primarySocksPort: Int = 2021,
+    private val primarySocksPort: Int = 2020,
     val localListenPort: Int = 10810
 ) {
     private val isRunning = AtomicBoolean(false)
@@ -1926,7 +1926,7 @@ class FirefoxVpnExitTunnel(
 
         suspend fun fetchLiveServerOptions(
             socksHost: String = "127.0.0.1",
-            socksPort: Int = 2021
+            socksPort: Int = 2020
         ): List<FirefoxServerOption> = withContext(Dispatchers.IO) {
             val combined = mutableListOf<FirefoxServerOption>()
             combined.addAll(BUILTIN_SERVER_OPTIONS)
@@ -2053,7 +2053,7 @@ class FirefoxVpnExitTunnel(
         fun resolveLiveProxyPassJwt(
             rawTokenOrBundle: String,
             socksHost: String = "127.0.0.1",
-            socksPort: Int = 2021,
+            socksPort: Int = 2020,
             forceRefresh: Boolean = false
         ): String? {
             val trimmed = rawTokenOrBundle.trim()
@@ -2122,7 +2122,7 @@ class FirefoxVpnExitTunnel(
         suspend fun exchangeSessionOrOAuthForProxyPass(
             rawTokenOrJson: String,
             socksHost: String = "127.0.0.1",
-            socksPort: Int = 2021
+            socksPort: Int = 2020
         ): Result<String> = withContext(Dispatchers.IO) {
             runCatching {
                 val trimmed = rawTokenOrJson.trim()
@@ -2191,7 +2191,7 @@ class FirefoxVpnExitTunnel(
             sessionTokenHex: String,
             code: String,
             socksHost: String = "127.0.0.1",
-            socksPort: Int = 2021
+            socksPort: Int = 2020
         ): Result<String> = withContext(Dispatchers.IO) {
             runCatching {
                 val cleanCode = code.trim()
@@ -2241,7 +2241,7 @@ class FirefoxVpnExitTunnel(
             password: String,
             unblockCode: String = "",
             socksHost: String = "127.0.0.1",
-            socksPort: Int = 2021
+            socksPort: Int = 2020
         ): Result<String> = withContext(Dispatchers.IO) {
             runCatching {
                 val cleanEmail = email.trim().lowercase()

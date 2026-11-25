@@ -16,7 +16,7 @@ class LocalHttpProxyServer(
     private val listenHost: String = "127.0.0.1",
     private val listenPort: Int = 10809,
     private val targetHost: String = "127.0.0.1",
-    private val targetPort: Int = 2021,
+    private val targetPort: Int = 2020,
     private val routingEngine: RoutingEngine
 ) {
     data class Stats(val txBytes: Long = 0, val rxBytes: Long = 0)

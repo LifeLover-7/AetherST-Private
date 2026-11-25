@@ -22,7 +22,7 @@ class AetherProcessRunner(private val context: PlatformContext) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val currentAttemptId = AtomicLong(0)
     private var goolOuterValidated = false
-    private var lastBindAddress: String = "127.0.0.1:2021"
+    private var lastBindAddress: String = "127.0.0.1:2020"
 
     private val _connectionStatus = MutableStateFlow(ConnectionStatus.STOPPED)
     val connectionStatus: StateFlow<ConnectionStatus> = _connectionStatus.asStateFlow()
@@ -104,7 +104,7 @@ class AetherProcessRunner(private val context: PlatformContext) {
             command.add(effectiveNoise)
 
             val httpBindHost = bindAddress.substringBefore(':')
-            val actualHttpPort = config.httpPort.ifBlank { "2020" }
+            val actualHttpPort = config.httpPort.ifBlank { "2021" }
             val forceHttpProxy = config.httpProxyEnabled || config.exitNodeMode != ExitNodeMode.DIRECT
             if (forceHttpProxy) {
                 command.add("--http-proxy")
@@ -489,7 +489,7 @@ class AetherProcessRunner(private val context: PlatformContext) {
                     lower.contains("warp-in-warp exit:") ||
                     (goolOuterValidated && lower.contains("serving socks5") && !lower.contains("[outer]")) ||
                     (lower.contains("socks") && lower.contains("listening") && lower.contains("1819")) ||
-                    (lower.contains("socks") && lower.contains("listening") && lower.contains("2021")) ||
+                    (lower.contains("socks") && lower.contains("listening") && (lower.contains("2020") || (lastBindAddress.isNotEmpty() && lower.contains(lastBindAddress.lowercase())))) ||
                     (lower.contains("exit location") && lower.contains("accepted"))
                 ) {
                     updateState(ConnectionStatus.RUNNING, attemptId)

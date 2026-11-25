@@ -717,7 +717,7 @@ private fun hasActiveNetworkInterface(): Boolean {
                 if (!psiphon.isNullOrEmpty()) {
                     psiphon.removePrefix("socks5://").removePrefix("socks://").split(":").getOrNull(1)?.toIntOrNull() ?: 3080
                 } else {
-                    cfg.socksPort.toIntOrNull() ?: 2021
+                    cfg.socksPort.toIntOrNull() ?: 2020
                 }
             }
         }
@@ -771,7 +771,7 @@ private fun hasActiveNetworkInterface(): Boolean {
                             if (!psiphon.isNullOrEmpty()) {
                                 psiphon.removePrefix("socks5://").removePrefix("socks://").split(":").getOrNull(1)?.toIntOrNull() ?: 3080
                             } else {
-                                cfg.socksPort.toIntOrNull() ?: 2021
+                                cfg.socksPort.toIntOrNull() ?: 2020
                             }
                         }
                     }
@@ -856,7 +856,7 @@ private fun hasActiveNetworkInterface(): Boolean {
                                     if (!psiphon.isNullOrEmpty()) {
                                         psiphon.removePrefix("socks5://").removePrefix("socks://").split(":").getOrNull(1)?.toIntOrNull() ?: 3080
                                     } else {
-                                        cfg.socksPort.toIntOrNull() ?: 2021
+                                        cfg.socksPort.toIntOrNull() ?: 2020
                                     }
                                 }
                             }

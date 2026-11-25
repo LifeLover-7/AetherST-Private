@@ -27,6 +27,8 @@ class AetherConfigRepository private constructor(private val settings: Settings)
                 INSTANCE ?: AetherConfigRepository(settings).also { INSTANCE = it }
             }
         }
+
+        internal fun createForTest(settings: Settings): AetherConfigRepository = AetherConfigRepository(settings)
     }
 
     init {
@@ -118,8 +120,8 @@ class AetherConfigRepository private constructor(private val settings: Settings)
             noDataCheck = settings.getBoolean("${prefix}no_data_check", false),
             quickReconnect = settings.getBoolean("${prefix}quick_reconnect", true),
             socksHost = cleanHost,
-            socksPort = settings.getString("${prefix}socks_port", "2021"),
-            httpPort = settings.getString("${prefix}http_port", "2020"),
+            socksPort = settings.getString("${prefix}socks_port", "2020"),
+            httpPort = settings.getString("${prefix}http_port", "2021"),
             appLogLevel = runCatching { AetherLogLevel.valueOf(appLogLevelStr) }.getOrDefault(AetherLogLevel.INFO),
             coreLogLevel = runCatching { AetherLogLevel.valueOf(coreLogLevelStr) }.getOrDefault(AetherLogLevel.INFO),
             peer = settings.getString("${prefix}peer", ""),
@@ -318,10 +320,10 @@ class AetherConfigRepository private constructor(private val settings: Settings)
         if ((out.psiphonChainOuter == "wg" || out.psiphonChainOuter == "gool") && out.psiphonChainMode == PsiphonChainMode.FALLBACK) {
             out = out.copy(psiphonChainMode = PsiphonChainMode.AUTO)
         }
-        val sPort = out.socksPort.toIntOrNull() ?: 2021
-        val hPort = out.httpPort.toIntOrNull() ?: 2020
+        val sPort = out.socksPort.toIntOrNull() ?: 2020
+        val hPort = out.httpPort.toIntOrNull() ?: 2021
         if (sPort == hPort) {
-            out = out.copy(httpPort = if (sPort == 2021) "2020" else (sPort + 1).toString())
+            out = out.copy(httpPort = if (sPort == 2020) "2021" else (sPort + 1).toString())
         }
         return out
     }
