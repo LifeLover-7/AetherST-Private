@@ -891,5 +891,12 @@ object StringsEn : AppStrings {
 
     override val ZT_FREE_PLAN_TITLE = "Cloudflare Zero Trust (Free Plan · Up to 50 Users)"
     override val ZT_FREE_PLAN_GUIDE = "1. Create a free team at one.dash.cloudflare.com and enable WARP Device Enrollment (One-Time PIN).\n2. Enter only your Team Name slug below (e.g. my-org, without .cloudflareaccess.com).\n3. Sign in once with your Email OTP or paste an existing WARP JWT in Advanced."
+
+    override val CAT_GENERAL_BACKUP = "General, Theme & Backup"
+    override val CAT_GENERAL_BACKUP_SUB = "Language, theme, connect button, backup & reset"
+    override val CAT_ADVANCED_CORE = "Advanced Core & Tuning"
+    override val CAT_ADVANCED_CORE_SUB = "Ports, peer IPs, obfuscation, diagnostics & TUN engine"
+    override val PROTOCOL_ADVANCED_TUNING = "Advanced Transport & Obfuscation"
+    override val IR_DIRECT_BADGE = "IR Direct"
 }
 

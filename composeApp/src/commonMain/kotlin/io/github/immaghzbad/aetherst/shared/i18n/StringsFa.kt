@@ -891,4 +891,11 @@ object StringsFa : AppStrings {
 
     override val ZT_FREE_PLAN_TITLE = "Cloudflare Zero Trust (پلن رایگان · تا ۵۰ کاربر)"
     override val ZT_FREE_PLAN_GUIDE = "۱. در one.dash.cloudflare.com یک تیم رایگان بسازید و ثبت‌نام WARP (کد یک‌بارمصرف ایمیل) را فعال کنید.\n۲. در زیر فقط نام کوتاه تیم (مثلاً my-org بدون .cloudflareaccess.com) را وارد کنید.\n۳. یک‌بار با ایمیل یا توکن دستی JWT در بخش پیشرفته وارد شوید."
+
+    override val CAT_GENERAL_BACKUP = "عمومی، ظاهر و بکاپ"
+    override val CAT_GENERAL_BACKUP_SUB = "زبان، پوسته، دکمه اتصال، نسخه پشتیبان و بازنشانی"
+    override val CAT_ADVANCED_CORE = "تنظیمات پیشرفته هسته و شبکه"
+    override val CAT_ADVANCED_CORE_SUB = "پورت‌ها، همتاها، لاگ، مبهم‌سازی و موتور TUN"
+    override val PROTOCOL_ADVANCED_TUNING = "تنظیمات پیشرفته انتقال و مبهم‌سازی"
+    override val IR_DIRECT_BADGE = "ایران مستقیم"
 }

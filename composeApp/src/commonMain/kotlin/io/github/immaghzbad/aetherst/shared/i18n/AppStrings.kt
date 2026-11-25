@@ -891,6 +891,13 @@ interface AppStrings {
 
     val ZT_FREE_PLAN_TITLE: String
     val ZT_FREE_PLAN_GUIDE: String
+
+    val CAT_GENERAL_BACKUP: String
+    val CAT_GENERAL_BACKUP_SUB: String
+    val CAT_ADVANCED_CORE: String
+    val CAT_ADVANCED_CORE_SUB: String
+    val PROTOCOL_ADVANCED_TUNING: String
+    val IR_DIRECT_BADGE: String
 }
 
 val LocalAppStrings = compositionLocalOf<AppStrings> { StringsEn }

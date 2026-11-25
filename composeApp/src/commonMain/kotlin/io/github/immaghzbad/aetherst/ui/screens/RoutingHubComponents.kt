@@ -136,6 +136,15 @@ fun RoutingHubCard(
                                 scaleFactor = scaleFactor
                             )
                         }
+
+                        if (config.bypassIran) {
+                            HubBadge(
+                                text = strings.IR_DIRECT_BADGE,
+                                bg = Color(0xFF143825),
+                                fg = Color(0xFF4ADE80),
+                                scaleFactor = scaleFactor
+                            )
+                        }
                     }
                 }
             }
