@@ -604,7 +604,7 @@ class WireGuardExitTunnel(
                         m1File.writeText(bridgeJson)
                         configFile = m1File
 
-                        if (launchAndVerifyProcess(listOf(singBoxBin, "run", "-c", m1File.absolutePath), workDir, waitMs = 6_500L)) {
+                        if (launchAndVerifyProcess(listOf(singBoxBin, "run", "-c", m1File.absolutePath), workDir, waitMs = 8_500L)) {
                             LogRepository.i(
                                 "[WgExit] Method 1A connected! ProtonVPN exit verified via Sing-box 1.14.4 Endpoint + 0.0.0.0:0 SOCKS5 UDP bridge ($endpointHost:$tryPort -> Exit IP: $verifiedExitIp)",
                                 "WgExit"
@@ -653,7 +653,7 @@ class WireGuardExitTunnel(
                 m1bFile.writeText(detourJson)
                 configFile = m1bFile
 
-                if (launchAndVerifyProcess(listOf(singBoxBin, "run", "-c", m1bFile.absolutePath), workDir, waitMs = 5_500L)) {
+                if (launchAndVerifyProcess(listOf(singBoxBin, "run", "-c", m1bFile.absolutePath), workDir, waitMs = 7_500L)) {
                     LogRepository.i(
                         "[WgExit] Method 1B connected! ProtonVPN exit verified via Sing-box 1.14.4 Endpoint detour ($endpointHost:$tryPort -> Exit IP: $verifiedExitIp)",
                         "WgExit"
@@ -796,6 +796,28 @@ class WireGuardExitTunnel(
         }
     }
 
+    private fun runSingBoxCheck(singBoxBin: String, configPath: String, workDir: File): String? {
+        return runCatching {
+            val checkProc = ProcessBuilder(singBoxBin, "check", "-c", configPath)
+                .directory(workDir)
+                .redirectErrorStream(true)
+                .start()
+            val finished = checkProc.waitFor(4, TimeUnit.SECONDS)
+            if (!finished) {
+                checkProc.destroyForcibly()
+                return "sing-box check timed out after 4s"
+            }
+            val output = checkProc.inputStream.bufferedReader().use { it.readText().trim() }
+            if (checkProc.exitValue() == 0) {
+                null
+            } else {
+                "exit=${checkProc.exitValue()}${if (output.isNotEmpty()) ": $output" else ""}"
+            }
+        }.getOrElse { e ->
+            "exception ${e.javaClass.simpleName}: ${e.message}"
+        }
+    }
+
     private fun launchAndVerifyProcess(
         cmd: List<String>,
         workDir: File,
@@ -805,6 +827,15 @@ class WireGuardExitTunnel(
         return try {
             stopChildProcessOnly()
             if (!isRunning.get()) return false
+            val exeName = File(cmd.firstOrNull().orEmpty()).name
+            if (cmd.size >= 4 && exeName.contains("sing-box", ignoreCase = true) && cmd[1] == "run" && cmd[2] == "-c") {
+                val checkFailure = runSingBoxCheck(cmd[0], cmd[3], workDir)
+                if (checkFailure != null) {
+                    lastErrorMessage = "sing-box config validation failed ($checkFailure)"
+                    LogRepository.e("[WgExit] $lastErrorMessage", "WgExit")
+                    return false
+                }
+            }
             val pb = ProcessBuilder(cmd)
             pb.directory(workDir)
             if (extraEnv.isNotEmpty()) {
@@ -814,11 +845,16 @@ class WireGuardExitTunnel(
             val proc = pb.start()
             process = proc
 
+            val recentLines = java.util.Collections.synchronizedList(mutableListOf<String>())
             logThread = Thread({
                 try {
                     BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
-                        while (proc.isAlive) {
+                        while (true) {
                             val line = reader.readLine() ?: break
+                            synchronized(recentLines) {
+                                if (recentLines.size >= 15) recentLines.removeAt(0)
+                                recentLines.add(line)
+                            }
                             if (line.contains("ERROR", ignoreCase = true) || line.contains("FATAL", ignoreCase = true) || line.contains("[-]", ignoreCase = true)) {
                                 LogRepository.e("[WgExitCore] $line", "WgExit")
                             } else {
@@ -834,8 +870,11 @@ class WireGuardExitTunnel(
             var lastProbeSummary = "local SOCKS listener did not become ready"
             while (isRunning.get() && System.currentTimeMillis() < deadline) {
                 if (!proc.isAlive) {
+                    runCatching { logThread?.join(400) }
                     val exitCode = runCatching { proc.exitValue() }.getOrNull()
-                    LogRepository.e("[WgExit] Child process exited before exit-IP verification (exitCode=$exitCode, command=${cmd.firstOrNull()})", "WgExit")
+                    val tail = synchronized(recentLines) { recentLines.takeLast(5).joinToString(" | ") }
+                    lastErrorMessage = "$exeName exited early (exitCode=$exitCode)${if (tail.isNotEmpty()) ": $tail" else ""}"
+                    LogRepository.e("[WgExit] Child process exited before exit-IP verification (exitCode=$exitCode, command=$exeName, tail=$tail)", "WgExit")
                     return false
                 }
                 val now = System.currentTimeMillis()
@@ -856,11 +895,13 @@ class WireGuardExitTunnel(
                 Thread.sleep(120)
             }
             if (proc.isAlive) {
-                LogRepository.e("[WgExit] Child process stayed alive but Layer-2 SOCKS exit verification timed out: $lastProbeSummary", "WgExit")
+                lastErrorMessage = "$exeName stayed alive on port $localListenPort but Layer-2 exit verification timed out ($lastProbeSummary)"
+                LogRepository.e("[WgExit] $lastErrorMessage", "WgExit")
             }
             false
         } catch (e: Exception) {
-            LogRepository.e("[WgExit] Child launch/verification exception: ${e.javaClass.simpleName}: ${e.message}", "WgExit")
+            lastErrorMessage = "Child launch/verification exception (${e.javaClass.simpleName}): ${e.message}"
+            LogRepository.e("[WgExit] $lastErrorMessage", "WgExit")
             false
         }
     }

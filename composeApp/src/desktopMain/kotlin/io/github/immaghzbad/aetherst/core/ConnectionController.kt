@@ -35,6 +35,9 @@ actual object ConnectionController {
     private val _sessionTraffic = MutableStateFlow(SessionTraffic())
     actual val sessionTraffic: StateFlow<SessionTraffic> = _sessionTraffic.asStateFlow()
 
+    private val _lastError = MutableStateFlow<String?>(null)
+    val lastError: StateFlow<String?> = _lastError.asStateFlow()
+
     actual fun markStatus(status: ConnectionStatus) {
         _status.value = status
     }
@@ -113,6 +116,7 @@ actual object ConnectionController {
                     ) return@withLock
 
                     isUserInitiatedStop = false
+                    _lastError.value = null
                     watchdogJob?.cancel()
                     watchdogJob = null
                     reconnectJob?.cancel()
@@ -126,7 +130,9 @@ actual object ConnectionController {
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Throwable) {
-                            LogRepository.e("[Controller] Connection error: ${e.message}")
+                            val msg = e.message ?: e.javaClass.simpleName
+                            _lastError.value = msg
+                            LogRepository.e("[Controller] Connection error: $msg")
                             doStop()
                             _status.value = ConnectionStatus.ERROR
                         }
@@ -166,7 +172,7 @@ actual object ConnectionController {
                     if (!isUserInitiatedStop) {
                         if (s == ConnectionStatus.ERROR || s == ConnectionStatus.FAILED) {
                             if (_status.value == ConnectionStatus.RUNNING && effectiveConfig.smartReconnect) {
-                                LogRepository.w("[Controller] Sing-box reported $s during active session. Starting auto-reconnect...", "Watchdog")
+                                LogRepository.w("[Controller] Aether Layer-1 core reported $s during active session. Starting auto-reconnect...", "Watchdog")
                                 triggerPersistentReconnect(effectiveConfig, coreSocksPort, actualHttpPort)
                                 return@collect
                             }
@@ -214,7 +220,14 @@ actual object ConnectionController {
             }
 
             if (!coreReady) {
-                LogRepository.e("[Controller] Aether Layer-1 core connection timed out")
+                val procErr = PlatformProcess.lastFailureSummary
+                val errMsg = if (!procErr.isNullOrBlank()) {
+                    "Aether Layer-1 core failed: $procErr"
+                } else {
+                    "Aether Layer-1 core connection timed out (127.0.0.1:$coreSocksPort)"
+                }
+                _lastError.value = errMsg
+                LogRepository.e("[Controller] $errMsg")
                 doStop()
                 _status.value = ConnectionStatus.ERROR
                 return
@@ -226,7 +239,7 @@ actual object ConnectionController {
             if (effectiveConfig.exitNodeMode == ExitNodeMode.PSIPHON_POOL && PsiphonController.isSupported(effectiveConfig)) {
                 _status.value = ConnectionStatus.VALIDATING
                 val upstreamUrl = "http://127.0.0.1:$actualHttpPort"
-                LogRepository.i("[Controller] Chaining Psiphon over Sing-box HTTP proxy $upstreamUrl", "Psiphon")
+                LogRepository.i("[Controller] Chaining Psiphon over Aether Layer-1 HTTP proxy $upstreamUrl", "Psiphon")
 
                 val psiphonStarted = PsiphonController.start(
                     context = context,
@@ -333,12 +346,9 @@ actual object ConnectionController {
                 }
             } else if (effectiveConfig.exitNodeMode == ExitNodeMode.FIREFOX_VPN) {
                 _status.value = ConnectionStatus.VALIDATING
-                val binaryPath = try {
+                val binaryPath = runCatching {
                     io.github.immaghzbad.aetherst.shared.core.getBinaryManager(context).prepareBinary("sing-box")
-                } catch (e: Exception) {
-                    LogRepository.e("[Controller] Failed to prepare sing-box.exe for Firefox VPN exit: ${e.message}", "FirefoxVpn")
-                    throw IllegalStateException("sing-box.exe missing or unusable: ${e.message}", e)
-                }
+                }.getOrNull()
                 val tunnel = io.github.immaghzbad.aetherst.shared.net.FirefoxVpnExitTunnel(
                     token = effectiveConfig.firefoxVpnToken,
                     country = effectiveConfig.firefoxVpnCountry,
@@ -353,9 +363,9 @@ actual object ConnectionController {
                     firefoxVpnTunnel = tunnel
                     effectiveTargetPort = effectiveConfig.firefoxVpnPort
                     ActiveProxyProvider.firefoxVpnPort = effectiveConfig.firefoxVpnPort
-                    LogRepository.i("[Controller] Sing-box Firefox VPN Exit ready on port ${effectiveConfig.firefoxVpnPort} (Exit IP: ${tunnel.verifiedExitIp ?: "Active"})", "FirefoxVpn")
+                    LogRepository.i("[Controller] Firefox VPN Exit ready on port ${effectiveConfig.firefoxVpnPort} (Exit IP: ${tunnel.verifiedExitIp ?: "Active"})", "FirefoxVpn")
                 } else {
-                    val err = tunnel.lastErrorMessage ?: "Firefox VPN authentication or Sing-box outbound failed"
+                    val err = tunnel.lastErrorMessage ?: "Firefox VPN authentication or HTTP/2 CONNECT failed"
                     throw IllegalStateException(err)
                 }
             }
@@ -405,7 +415,7 @@ actual object ConnectionController {
                         val portOk = probePort("127.0.0.1", coreSocksPort)
                         if (!portOk) {
                             consecutiveFailures++
-                            LogRepository.w("[Controller] Sing-box port $coreSocksPort probe failed ($consecutiveFailures/3)", "Watchdog")
+                            LogRepository.w("[Controller] Aether Layer-1 port $coreSocksPort probe failed ($consecutiveFailures/3)", "Watchdog")
                             if (consecutiveFailures >= 3) {
                                 if (effectiveConfig.smartReconnect && !isUserInitiatedStop) {
                                     triggerPersistentReconnect(effectiveConfig, coreSocksPort, actualHttpPort)
@@ -430,7 +440,7 @@ actual object ConnectionController {
                 val maxAttempts = effectiveConfig.reconnectRetryLimit.coerceIn(5, 60)
                 while (isActive && !isUserInitiatedStop && attempt < maxAttempts) {
                     attempt++
-                    LogRepository.i("[Controller] Sing-box Reconnect attempt $attempt of $maxAttempts...", "Watchdog")
+                    LogRepository.i("[Controller] Aether Layer-1 Reconnect attempt $attempt of $maxAttempts...", "Watchdog")
 
                     try { wgExitTunnel?.stop() } catch (_: Throwable) {}
                     wgExitTunnel = null
@@ -473,7 +483,7 @@ actual object ConnectionController {
 
                         if (ready) {
                             _status.value = ConnectionStatus.RUNNING
-                            LogRepository.i("[Controller] Sing-box reconnect SUCCESSFUL!", "Watchdog")
+                            LogRepository.i("[Controller] Aether Layer-1 reconnect SUCCESSFUL!", "Watchdog")
                             return@launch
                         }
                     } catch (e: Exception) {
@@ -484,6 +494,7 @@ actual object ConnectionController {
                 }
 
                 if (!isUserInitiatedStop && _status.value == ConnectionStatus.RECONNECTING) {
+                    _lastError.value = PlatformProcess.lastFailureSummary ?: "Reconnect attempts exhausted"
                     _status.value = ConnectionStatus.ERROR
                     doStop()
                 }

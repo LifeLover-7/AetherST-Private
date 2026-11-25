@@ -52,6 +52,7 @@ actual class PlatformProcess actual constructor() {
         )
         launchContext = ctx
         destroyedByCaller.set(false)
+        lastFailureSummary = null
         recentStdout.clear()
         recentStderr.clear()
 
@@ -62,15 +63,14 @@ actual class PlatformProcess actual constructor() {
                 !exeFile.exists() -> "Executable does not exist on disk"
                 else -> "Executable path is not a regular file"
             }
-            LogRepository.e(
-                formatProcessFailureReport(
-                    title = "Process launch aborted before creation",
-                    ctx = ctx,
-                    reason = reason,
-                    error = IllegalStateException(reason)
-                ),
-                "AetherSystem"
+            val report = formatProcessFailureReport(
+                title = "Process launch aborted before creation",
+                ctx = ctx,
+                reason = reason,
+                error = IllegalStateException(reason)
             )
+            lastFailureSummary = "${exeFile.name}: $reason"
+            LogRepository.e(report, "AetherSystem")
             return@withContext false
         }
 
@@ -99,6 +99,9 @@ actual class PlatformProcess actual constructor() {
                 runCatching { stdoutThread?.join(500) }
                 runCatching { stderrThread?.join(500) }
                 val exitCode = runCatching { proc.exitValue() }.getOrDefault(-1)
+                val stderrTail = snapshotBuffer(recentStderr)
+                val tailHint = stderrTail.lastOrNull()?.take(140) ?: snapshotBuffer(recentStdout).lastOrNull()?.take(140).orEmpty()
+                lastFailureSummary = "${exeFile.name} exited immediately (code=$exitCode)${if (tailHint.isNotBlank()) ": $tailHint" else ""}"
                 LogRepository.e(
                     formatProcessFailureReport(
                         title = "Process exited immediately after creation",
@@ -106,7 +109,7 @@ actual class PlatformProcess actual constructor() {
                         reason = "Immediate exit within startup window (exitCode=$exitCode)",
                         exitCode = exitCode,
                         stdoutTail = snapshotBuffer(recentStdout),
-                        stderrTail = snapshotBuffer(recentStderr)
+                        stderrTail = stderrTail
                     ),
                     "AetherSystem"
                 )
@@ -115,6 +118,8 @@ actual class PlatformProcess actual constructor() {
 
             true
         } catch (e: Throwable) {
+            val winErr = extractWindowsErrorCode(e)
+            lastFailureSummary = "${exeFile.name} launch failed (${e.javaClass.simpleName}${if (winErr != null) ", $winErr" else ""}): ${e.message}"
             LogRepository.e(
                 formatProcessFailureReport(
                     title = "ProcessBuilder.start() failed",
@@ -174,14 +179,18 @@ actual class PlatformProcess actual constructor() {
         if (ctx != null && !destroyedByCaller.get()) {
             val elapsedMs = (System.currentTimeMillis() - ctx.startedAtMs).coerceAtLeast(0L)
             if (code != 0 || elapsedMs < 5000L) {
+                val stderrTail = snapshotBuffer(recentStderr)
+                val stdoutTail = snapshotBuffer(recentStdout)
+                val tailHint = stderrTail.lastOrNull()?.take(140) ?: stdoutTail.lastOrNull()?.take(140).orEmpty()
+                lastFailureSummary = "${ctx.exeFile.name} exited after ${elapsedMs}ms (code=$code)${if (tailHint.isNotBlank()) ": $tailHint" else ""}"
                 LogRepository.e(
                     formatProcessFailureReport(
                         title = if (elapsedMs < 5000L) "Process exited rapidly" else "Process terminated with non-zero exit code",
                         ctx = ctx,
                         reason = "Process terminated after ${elapsedMs}ms (exitCode=$code)",
                         exitCode = code,
-                        stdoutTail = snapshotBuffer(recentStdout),
-                        stderrTail = snapshotBuffer(recentStderr)
+                        stdoutTail = stdoutTail,
+                        stderrTail = stderrTail
                     ),
                     "AetherSystem"
                 )
@@ -189,6 +198,8 @@ actual class PlatformProcess actual constructor() {
         }
         return code
     }
+
+    fun isProcessAlive(): Boolean = process?.isAlive == true
 
     actual fun destroy() {
         destroyedByCaller.set(true)
@@ -261,6 +272,15 @@ actual class PlatformProcess actual constructor() {
         val isFile = ctx.exeFile.isFile
         val size = if (isFile) ctx.exeFile.length() else -1L
         val sha256 = if (isFile && size in 1..(150L * 1024L * 1024L)) computeSha256(ctx.exeFile) else "n/a"
+        val errClass = error?.let { it::class.java.name } ?: "n/a"
+        val winErrCode = extractWindowsErrorCode(error)
+        val extractionStatus = runCatching {
+            DesktopBinaryManager.getDiagnosticReport(ctx.absPath)
+        }.getOrElse { "unavailable:${it.message}" }
+        val singBoxProbe = if (ctx.absPath.contains("sing-box", ignoreCase = true) && exists && isFile) {
+            probeSingBoxVersion(ctx.absPath)
+        } else null
+        val sanitizedCommand = redactCommandArgs(ctx.command)
         val archInfo = buildString {
             append("os.name=").append(System.getProperty("os.name"))
             append(", os.version=").append(System.getProperty("os.version"))
@@ -272,14 +292,20 @@ actual class PlatformProcess actual constructor() {
         return buildString {
             appendLine("[ProcessFailure] $title")
             appendLine("  reason: $reason")
+            appendLine("  exceptionClass: $errClass")
+            appendLine("  windowsErrorCode: ${winErrCode ?: "n/a"}")
             appendLine("  osMessage: ${error?.message ?: "n/a"}")
-            appendLine("  command: ${ctx.command.joinToString(" ")}")
+            appendLine("  command: ${sanitizedCommand.joinToString(" ")}")
             appendLine("  executableRaw: ${ctx.exeFile.path}")
             appendLine("  executableAbsolutePath: ${ctx.absPath}")
             appendLine("  fileExists: $exists, isFile: $isFile, canExecute: ${runCatching { ctx.exeFile.canExecute() }.getOrDefault(false)}, fileSizeBytes: $size")
             appendLine("  sha256: $sha256")
-            appendLine("  workingDirectory: ${ctx.workingDir.absolutePath} (exists=${ctx.workingDir.exists()}, isDir=${ctx.workingDir.isDirectory})")
+            appendLine("  resourceExtractionStatus: $extractionStatus")
+            appendLine("  workingDirectory: ${ctx.workingDir.absolutePath} (exists=${ctx.workingDir.exists()}, isDir=${ctx.workingDir.isDirectory}, canWrite=${runCatching { ctx.workingDir.canWrite() }.getOrDefault(false)})")
             appendLine("  systemArchitecture: $archInfo")
+            if (singBoxProbe != null) {
+                appendLine("  singBoxVersionProbe: $singBoxProbe")
+            }
             if (exitCode != null) {
                 appendLine("  exitCode: $exitCode")
             }
@@ -293,6 +319,67 @@ actual class PlatformProcess actual constructor() {
                 appendLine("  exception: ${error.stackTraceToString().take(3500)}")
             }
         }.trimEnd()
+    }
+
+    private fun extractWindowsErrorCode(error: Throwable?): String? {
+        if (error == null) return null
+        val messages = sequenceOf(error.message, error.cause?.message).filterNotNull()
+        val codeRegex = Regex("""(?i)(?:CreateProcess\s+)?error\s*=\s*(\d+)""")
+        for (msg in messages) {
+            val m = codeRegex.find(msg)
+            if (m != null) {
+                val code = m.groupValues[1]
+                val hint = when (code) {
+                    "2" -> "ERROR_FILE_NOT_FOUND"
+                    "3" -> "ERROR_PATH_NOT_FOUND"
+                    "5" -> "ERROR_ACCESS_DENIED"
+                    "193" -> "ERROR_BAD_EXE_FORMAT"
+                    "225" -> "ERROR_VIRUS_INFECTED"
+                    "740" -> "ERROR_ELEVATION_REQUIRED"
+                    else -> "WIN32_$code"
+                }
+                return "$code ($hint)"
+            }
+        }
+        return null
+    }
+
+    private fun probeSingBoxVersion(absPath: String): String {
+        return runCatching {
+            val proc = ProcessBuilder(absPath, "version")
+                .redirectErrorStream(true)
+                .start()
+            val finished = proc.waitFor(2, TimeUnit.SECONDS)
+            if (!finished) {
+                proc.destroyForcibly()
+                return@runCatching "timeout(>2s)"
+            }
+            val output = proc.inputStream.bufferedReader().use { it.readLines() }
+                .take(4)
+                .joinToString(" | ")
+                .ifBlank { "<empty>" }
+            "exit=${proc.exitValue()}, output=[$output]"
+        }.getOrElse { e ->
+            "probe_failed(${e::class.java.simpleName}: ${e.message})"
+        }
+    }
+
+    private fun redactCommandArgs(command: List<String>): List<String> {
+        val sensitiveFlags = setOf("--access-token", "--access-secret", "--password")
+        val out = ArrayList<String>(command.size)
+        var maskNext = false
+        for (arg in command) {
+            if (maskNext) {
+                out.add("[REDACTED]")
+                maskNext = false
+                continue
+            }
+            out.add(arg)
+            if (arg.lowercase() in sensitiveFlags) {
+                maskNext = true
+            }
+        }
+        return out
     }
 
     private fun computeSha256(file: File): String {
@@ -310,8 +397,9 @@ actual class PlatformProcess actual constructor() {
         }.getOrElse { "hash_error:${it.message}" }
     }
 
-    private companion object {
+    companion object {
         private const val MAX_CAPTURE_LINES = 40
         private const val EOF_SENTINEL = "\u0000__AETHER_STREAM_EOF__"
+        @Volatile var lastFailureSummary: String? = null
     }
 }

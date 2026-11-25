@@ -7,8 +7,55 @@ import java.io.FileNotFoundException
 import java.io.RandomAccessFile
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.util.concurrent.ConcurrentHashMap
 
 class DesktopBinaryManager : BinaryManager {
+
+    data class ResolutionDiagnostic(
+        val requestedName: String,
+        val resolvedBinaryName: String,
+        val tier: String,
+        val resolvedPath: String,
+        val resourcesDirProp: String,
+        val companionLibsOk: Boolean,
+        val extractionDetail: String,
+        val timestampMs: Long = System.currentTimeMillis()
+    ) {
+        fun format(): String =
+            "tier=$tier, requested=$requestedName, bin=$resolvedBinaryName, path=$resolvedPath, companionsOk=$companionLibsOk, extraction=$extractionDetail, resourcesProp=$resourcesDirProp"
+    }
+
+    companion object {
+        private val diagnostics = ConcurrentHashMap<String, ResolutionDiagnostic>()
+        private val extractionStates = ConcurrentHashMap<String, String>()
+
+        fun getDiagnosticReport(executablePathOrName: String): String {
+            val trimmed = executablePathOrName.trim()
+            val fileName = runCatching { File(trimmed).name }.getOrDefault(trimmed)
+            val baseName = fileName.removeSuffix(".exe").lowercase()
+            val rec = diagnostics[trimmed]
+                ?: diagnostics[fileName.lowercase()]
+                ?: diagnostics[baseName]
+                ?: diagnostics.values.maxByOrNull { it.timestampMs }
+            val extractState = extractionStates[fileName.lowercase()]
+                ?: extractionStates[baseName]
+                ?: "not_triggered"
+            val resourcesProp = System.getProperty("compose.application.resources.dir") ?: "<unset>"
+            return if (rec != null) {
+                "${rec.format()}, extractState=$extractState"
+            } else {
+                "no_record(for=$fileName), extractState=$extractState, resourcesProp=$resourcesProp"
+            }
+        }
+    }
+
+    private fun recordDiagnostic(diag: ResolutionDiagnostic) {
+        diagnostics[diag.requestedName.lowercase()] = diag
+        diagnostics[diag.resolvedBinaryName.lowercase()] = diag
+        if (diag.resolvedPath.isNotBlank()) {
+            diagnostics[diag.resolvedPath] = diag
+        }
+    }
 
     fun prepareBinary(): String = prepareBinary("aether")
 
@@ -30,6 +77,7 @@ class DesktopBinaryManager : BinaryManager {
         val searchedPaths = mutableListOf<String>()
         val requiresTunnelDlls = binName.equals("hev-socks5-tunnel.exe", ignoreCase = true) ||
             binName.equals("hev-socks5-tunnel", ignoreCase = true)
+        val resourcesProp = System.getProperty("compose.application.resources.dir") ?: "<unset>"
 
         // 1. Resolve strictly from the installed/packaged Compose Desktop application resources directory.
         for (resourcesDir in packagedResourceDirectories()) {
@@ -44,7 +92,19 @@ class DesktopBinaryManager : BinaryManager {
                 searchedPaths.add(formatProbe(candidate))
                 if (isValidBinaryFile(candidate, isWin)) {
                     ensureExecutablePermission(candidate, isWin)
-                    if (!requiresTunnelDlls || verifyCompanionLibsInDir(candidate.parentFile, isWin, searchedPaths)) {
+                    val companionsOk = !requiresTunnelDlls || verifyCompanionLibsInDir(candidate.parentFile, isWin, searchedPaths)
+                    if (companionsOk) {
+                        recordDiagnostic(
+                            ResolutionDiagnostic(
+                                requestedName = requestedName,
+                                resolvedBinaryName = binName,
+                                tier = "packaged_dir",
+                                resolvedPath = candidate.absolutePath,
+                                resourcesDirProp = resourcesProp,
+                                companionLibsOk = true,
+                                extractionDetail = "not_needed_packaged"
+                            )
+                        )
                         return candidate.absolutePath
                     }
                 }
@@ -63,7 +123,19 @@ class DesktopBinaryManager : BinaryManager {
                 searchedPaths.add(formatProbe(candidate))
                 if (isValidBinaryFile(candidate, isWin)) {
                     ensureExecutablePermission(candidate, isWin)
-                    if (!requiresTunnelDlls || verifyCompanionLibsInDir(candidate.parentFile, isWin, searchedPaths)) {
+                    val companionsOk = !requiresTunnelDlls || verifyCompanionLibsInDir(candidate.parentFile, isWin, searchedPaths)
+                    if (companionsOk) {
+                        recordDiagnostic(
+                            ResolutionDiagnostic(
+                                requestedName = requestedName,
+                                resolvedBinaryName = binName,
+                                tier = "dev_workspace",
+                                resolvedPath = candidate.absolutePath,
+                                resourcesDirProp = resourcesProp,
+                                companionLibsOk = true,
+                                extractionDetail = "not_needed_workspace"
+                            )
+                        )
                         return candidate.absolutePath
                     }
                 }
@@ -78,28 +150,64 @@ class DesktopBinaryManager : BinaryManager {
 
         val targetFile = File(targetDir, binName)
         extractFromStreamVerified(binName, targetFile, isWin)
-        searchedPaths.add("${formatProbe(targetFile)} [extracted]")
+        val mainExtractState = extractionStates[binName.lowercase()] ?: "unknown"
+        searchedPaths.add("${formatProbe(targetFile)} [extracted:$mainExtractState]")
 
         if (isValidBinaryFile(targetFile, isWin)) {
             if (!requiresTunnelDlls) {
+                recordDiagnostic(
+                    ResolutionDiagnostic(
+                        requestedName = requestedName,
+                        resolvedBinaryName = binName,
+                        tier = "extracted_stream",
+                        resolvedPath = targetFile.absolutePath,
+                        resourcesDirProp = resourcesProp,
+                        companionLibsOk = true,
+                        extractionDetail = mainExtractState
+                    )
+                )
                 return targetFile.absolutePath
             }
             val companionsOk = listOf("wintun.dll", "msys-2.0.dll").all { lib ->
                 val libTarget = File(targetDir, lib)
                 extractFromStreamVerified(lib, libTarget, isWin)
-                searchedPaths.add("${formatProbe(libTarget)} [companion]")
+                searchedPaths.add("${formatProbe(libTarget)} [companion:${extractionStates[lib.lowercase()] ?: "unknown"}]")
                 isValidBinaryFile(libTarget, isWin)
             }
             if (companionsOk) {
+                recordDiagnostic(
+                    ResolutionDiagnostic(
+                        requestedName = requestedName,
+                        resolvedBinaryName = binName,
+                        tier = "extracted_stream",
+                        resolvedPath = targetFile.absolutePath,
+                        resourcesDirProp = resourcesProp,
+                        companionLibsOk = true,
+                        extractionDetail = mainExtractState
+                    )
+                )
                 return targetFile.absolutePath
             }
         }
+
+        recordDiagnostic(
+            ResolutionDiagnostic(
+                requestedName = requestedName,
+                resolvedBinaryName = binName,
+                tier = "missing",
+                resolvedPath = targetFile.absolutePath,
+                resourcesDirProp = resourcesProp,
+                companionLibsOk = !requiresTunnelDlls,
+                extractionDetail = mainExtractState
+            )
+        )
 
         val errMsg = buildString {
             append("Required desktop binary '$binName' (requested='$name') is missing or invalid. ")
             append("os=${System.getProperty("os.name")} arch=${System.getProperty("os.arch")}, ")
             append("compose.application.resources.dir=${System.getProperty("compose.application.resources.dir")}, ")
             append("user.dir=${System.getProperty("user.dir")}, ")
+            append("extraction=${mainExtractState}, ")
             append("searched=[${searchedPaths.joinToString("; ")}]")
         }
         LogRepository.e("[BinaryManager] $errMsg", "AetherSystem")
@@ -189,8 +297,14 @@ class DesktopBinaryManager : BinaryManager {
     }
 
     private fun extractFromStreamVerified(name: String, targetFile: File, isWin: Boolean) {
-        if (isValidBinaryFile(targetFile, isWin)) return
-        val stream = getResourceStream(name) ?: getResourceStream("bin/$name") ?: return
+        if (isValidBinaryFile(targetFile, isWin)) {
+            extractionStates[name.lowercase()] = "already_valid(size=${targetFile.length()})"
+            return
+        }
+        val stream = getResourceStream(name) ?: getResourceStream("bin/$name") ?: run {
+            extractionStates[name.lowercase()] = "stream_not_found"
+            return
+        }
         val tempFile = File(targetFile.parentFile, "$name.tmp")
         try {
             var written = 0L
@@ -208,17 +322,23 @@ class DesktopBinaryManager : BinaryManager {
                 }
             }
             if (written <= 0L || tempFile.length() != written || !isValidBinaryFile(tempFile, isWin)) {
+                val actualLen = tempFile.length()
                 tempFile.delete()
-                LogRepository.e("[BinaryManager] Incomplete or corrupt extraction for $name (written=$written actual=${tempFile.length()})", "AetherSystem")
+                extractionStates[name.lowercase()] = "corrupt_or_incomplete(written=$written,actual=$actualLen)"
+                LogRepository.e("[BinaryManager] Incomplete or corrupt extraction for $name (written=$written actual=$actualLen)", "AetherSystem")
                 return
             }
             ensureExecutablePermission(tempFile, isWin)
             Files.move(tempFile.toPath(), targetFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
             if (!isValidBinaryFile(targetFile, isWin)) {
+                extractionStates[name.lowercase()] = "post_move_validation_failed"
                 LogRepository.e("[BinaryManager] Post-move verification failed for ${targetFile.absolutePath}", "AetherSystem")
+            } else {
+                extractionStates[name.lowercase()] = "extracted_ok(bytes=$written)"
             }
         } catch (e: Exception) {
             tempFile.delete()
+            extractionStates[name.lowercase()] = "exception(${e.javaClass.simpleName}:${e.message})"
             LogRepository.e("[BinaryManager] Extraction failed for ${targetFile.absolutePath}: ${e.javaClass.name}: ${e.message}", "AetherSystem")
         }
     }
