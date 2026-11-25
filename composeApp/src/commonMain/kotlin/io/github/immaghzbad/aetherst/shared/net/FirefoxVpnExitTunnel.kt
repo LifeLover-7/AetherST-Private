@@ -99,7 +99,7 @@ class FirefoxVpnExitTunnel(
     @Volatile private var activeH2Session: H2ConnectSession? = null
     @Volatile private var currentProxyPass: String = ""
     @Volatile private var currentEdgeHost: String = "us.m1.fastly-masque.net"
-    @Volatile private var currentEdgePort: Int = 443
+    @Volatile private var currentEdgePort: Int = 2499
     @Volatile private var renewalThread: Thread? = null
     private val executor = Executors.newCachedThreadPool()
 
@@ -1586,7 +1586,7 @@ class FirefoxVpnExitTunnel(
             }
             if (!explicitHostPort.isNullOrBlank()) {
                 val h = explicitHostPort.substringBefore(":").trim()
-                val pt = explicitHostPort.substringAfter(":", "443").toIntOrNull() ?: 443
+                val pt = explicitHostPort.substringAfter(":", "2499").toIntOrNull() ?: 2499
                 if (h.isNotBlank()) {
                     results.add(EdgeEndpoint(h, pt, targetCc))
                 }
@@ -1652,17 +1652,36 @@ class FirefoxVpnExitTunnel(
                 results.addAll(fetched)
             }
 
-            val ccLower = targetCc.lowercase()
+            // Mozilla Fastly MASQUE/CONNECT edges serve *.m1.fastly-masque.net exclusively on port 2499;
+            // port 443 returns Fastly's generic default.ssl.fastly.net certificate and fails hostname checks.
+            val fallbackHostsByCountry = mapOf(
+                "US" to "us.m1.fastly-masque.net",
+                "DE" to "muc139.m1.fastly-masque.net",
+                "NL" to "ehrd229.m1.fastly-masque.net",
+                "GB" to "eglc860.m1.fastly-masque.net",
+                "FR" to "lfpb115.m1.fastly-masque.net",
+                "CA" to "ca.m1.fastly-masque.net",
+                "SE" to "essb127.m1.fastly-masque.net",
+                "FI" to "hel141.m1.fastly-masque.net",
+                "AT" to "vie63.m1.fastly-masque.net",
+                "ES" to "leto235.m1.fastly-masque.net",
+                "IT" to "lime121.m1.fastly-masque.net",
+                "JP" to "rjtf770.m1.fastly-masque.net",
+                "SG" to "wsat188.m1.fastly-masque.net",
+                "AU" to "ysbk106.m1.fastly-masque.net"
+            )
+            fallbackHostsByCountry[targetCc]?.let { host ->
+                results.add(EdgeEndpoint(host, 2499, targetCc))
+            }
             results.addAll(
                 listOf(
-                    EdgeEndpoint("$ccLower.m1.fastly-masque.net", 443, targetCc),
-                    EdgeEndpoint("us.m1.fastly-masque.net", 443, "US"),
-                    EdgeEndpoint("de.m1.fastly-masque.net", 443, "DE"),
-                    EdgeEndpoint("nl.m1.fastly-masque.net", 443, "NL"),
-                    EdgeEndpoint("gb.m1.fastly-masque.net", 443, "GB"),
-                    EdgeEndpoint("ca.m1.fastly-masque.net", 443, "CA"),
-                    EdgeEndpoint("fr.m1.fastly-masque.net", 443, "FR"),
-                    EdgeEndpoint("m1.fastly-masque.net", 443, "US")
+                    EdgeEndpoint("p.m1.fastly-masque.net", 2499, "REC"),
+                    EdgeEndpoint("us.m1.fastly-masque.net", 2499, "US"),
+                    EdgeEndpoint("muc139.m1.fastly-masque.net", 2499, "DE"),
+                    EdgeEndpoint("ehrd229.m1.fastly-masque.net", 2499, "NL"),
+                    EdgeEndpoint("eglc860.m1.fastly-masque.net", 2499, "GB"),
+                    EdgeEndpoint("ca.m1.fastly-masque.net", 2499, "CA"),
+                    EdgeEndpoint("lfpb115.m1.fastly-masque.net", 2499, "FR")
                 )
             )
             return results.distinctBy { "${it.host.lowercase()}:${it.port}" }
