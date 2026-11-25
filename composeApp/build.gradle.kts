@@ -112,11 +112,12 @@ val buildCloakWindows by tasks.registering(Exec::class) {
     }
 }
 val desktopBinSourceDir = project.layout.projectDirectory.dir("src/desktopMain/resources/bin")
+val desktopRoutingSourceDir = project.layout.projectDirectory.dir("src/desktopMain/resources/routing")
 val preparedDesktopAppResourcesDir = project.layout.buildDirectory.dir("desktopAppResources")
 
 val prepareDesktopAppResources = tasks.register<Sync>("prepareDesktopAppResources") {
     dependsOn(buildCloakWindows)
-    description = "Stage required Windows runtime binaries and DLLs for Compose Desktop distribution"
+    description = "Stage required Windows runtime binaries, DLLs, and routing SRS files for Compose Desktop distribution"
     into(preparedDesktopAppResourcesDir)
     from(desktopBinSourceDir) {
         include(
@@ -130,6 +131,10 @@ val prepareDesktopAppResources = tasks.register<Sync>("prepareDesktopAppResource
             "sing-box.version"
         )
         into("windows/bin")
+    }
+    from(desktopRoutingSourceDir) {
+        include("*.srs")
+        into("windows/routing")
     }
 }
 

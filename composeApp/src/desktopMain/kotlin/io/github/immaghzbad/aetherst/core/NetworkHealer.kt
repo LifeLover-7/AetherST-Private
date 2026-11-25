@@ -66,6 +66,10 @@ object NetworkHealer {
     }
 
     private fun resetAdapterDns(alias: String) {
+        runCatching {
+            val fwCmd = "Get-NetFirewallRule -DisplayName 'AetherST_*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue"
+            ProcessBuilder("powershell", "-NoProfile", "-Command", fwCmd).redirectErrorStream(true).start().waitFor()
+        }
         val script = "if (Get-NetAdapter -Name '$alias' -ErrorAction SilentlyContinue) { " +
             "Set-DnsClientServerAddress -InterfaceAlias '$alias' -ResetServerAddresses }"
         ProcessBuilder("powershell", "-NoProfile", "-Command", script)

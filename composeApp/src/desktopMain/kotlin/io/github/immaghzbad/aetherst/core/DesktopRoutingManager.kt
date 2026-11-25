@@ -1,0 +1,772 @@
+package io.github.immaghzbad.aetherst.shared.core
+
+import io.github.immaghzbad.aetherst.shared.data.LogRepository
+import io.github.immaghzbad.aetherst.shared.model.AetherConfig
+import io.github.immaghzbad.aetherst.shared.model.ConnectionMode
+import io.github.immaghzbad.aetherst.shared.model.RoutingMode
+import io.github.immaghzbad.aetherst.shared.model.RoutingRule
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import java.io.File
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.URI
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.util.Locale
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Unified Desktop Routing Manager (Sing-box v1.14.4 `.srs` rule_set router).
+ *
+ * Ensures identical routing policy across BOTH `SYSTEM_PROXY` and `TUNNEL` modes regardless
+ * of which upstream exit node is selected (Direct Aether, Psiphon, Proton WireGuard,
+ * Custom SOCKS5, or Firefox VPN):
+ *  - Sniffs TLS SNI / HTTP Host / QUIC / DNS on incoming connections
+ *  - Evaluates User custom BLOCK -> TUNNEL -> DIRECT rules first
+ *  - Keeps LAN / loopback / CGNAT / link-local IPv4 + IPv6 directly reachable
+ *  - Uses modern compiled `.srs` binary rule-sets (`geoip-ir.srs`, `geosite-ir.srs`,
+ *    and bundled `iran-direct-custom.srs`) for Iran direct traffic when Bypass Iran is enabled
+ *  - Binds `direct-wan` outbound to the physical default NIC in TUN mode to prevent routing loops
+ *  - Safely verifies background `.srs` updates with `sing-box check` before swapping, retaining
+ *    bundled offline `.srs` files whenever offline or validation fails
+ */
+object DesktopRoutingManager {
+
+    private const val TAG = "Routing"
+    private const val META_FILE = "srs-update.meta"
+    private const val SRS_UPDATE_INTERVAL_MS = 7L * 24L * 60L * 60L * 1000L
+
+    private const val GEOIP_IR_URL = "https://raw.githubusercontent.com/Chocolate4U/Iran-sing-box-rules/rule-set/geoip-ir.srs"
+    private const val GEOSITE_IR_URL = "https://raw.githubusercontent.com/Chocolate4U/Iran-sing-box-rules/rule-set/geosite-ir.srs"
+
+    private val MIN_SRS_BYTES = mapOf(
+        "geoip-ir.srs" to 2_048L,
+        "geosite-ir.srs" to 50_000L,
+        "iran-direct-custom.srs" to 256L
+    )
+
+    data class PhysicalInterfaceInfo(
+        val interfaceAlias: String = "",
+        val gateway: String = ""
+    )
+
+    data class SrsBundlePaths(
+        val geoipIr: File,
+        val geositeIr: File,
+        val iranCustom: File
+    )
+
+    @Volatile private var routerProcess: PlatformProcess? = null
+    @Volatile private var routerLogThread: Thread? = null
+    @Volatile private var activeRouterSocksPort: Int = -1
+    @Volatile private var activeRouterHttpPort: Int = -1
+    @Volatile var lastErrorMessage: String? = null
+        private set
+    private val updateInFlight = AtomicBoolean(false)
+
+    fun isActive(): Boolean = routerProcess?.isProcessAlive() == true
+
+    fun findFreeLoopbackPort(vararg exclude: Int): Int {
+        val excluded = exclude.toSet()
+        for (attempt in 0 until 20) {
+            val port = ServerSocket(0).use { it.localPort }
+            if (port !in excluded) return port
+        }
+        return ServerSocket(0).use { it.localPort }
+    }
+
+    fun detectPhysicalInterface(): PhysicalInterfaceInfo {
+        if (!System.getProperty("os.name").orEmpty().lowercase().contains("win")) {
+            return PhysicalInterfaceInfo()
+        }
+        return runCatching {
+            val ps = """
+                ${'$'}r = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue |
+                  Where-Object { ${'$'}_.InterfaceAlias -ne 'AetherST' -and ${'$'}_.InterfaceAlias -notlike '*Loopback*' -and ${'$'}_.NextHop -and ${'$'}_.NextHop -ne '0.0.0.0' } |
+                  Sort-Object RouteMetric, InterfaceMetric |
+                  Select-Object -First 1
+                if (${'$'}r) { Write-Output "${'$'}(${'$'}r.InterfaceAlias)|${'$'}(${'$'}r.NextHop)" }
+            """.trimIndent()
+            val proc = ProcessBuilder("powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps)
+                .redirectErrorStream(true)
+                .start()
+            if (!proc.waitFor(4, TimeUnit.SECONDS)) {
+                proc.destroyForcibly()
+                return@runCatching PhysicalInterfaceInfo()
+            }
+            val line = proc.inputStream.bufferedReader().use { it.readLines() }
+                .firstOrNull { it.contains("|") }
+                ?.trim()
+                .orEmpty()
+            val parts = line.split("|", limit = 2)
+            PhysicalInterfaceInfo(
+                interfaceAlias = parts.getOrElse(0) { "" }.trim(),
+                gateway = parts.getOrElse(1) { "" }.trim()
+            )
+        }.getOrDefault(PhysicalInterfaceInfo())
+    }
+
+    fun resolveSrsBundle(dataDir: File): SrsBundlePaths {
+        val cacheDir = File(dataDir, "routing").apply { mkdirs() }
+        return SrsBundlePaths(
+            geoipIr = resolveSingleSrs("geoip-ir.srs", cacheDir),
+            geositeIr = resolveSingleSrs("geosite-ir.srs", cacheDir),
+            iranCustom = resolveSingleSrs("iran-direct-custom.srs", cacheDir)
+        )
+    }
+
+    private fun resolveSingleSrs(fileName: String, cacheDir: File): File {
+        val minSize = MIN_SRS_BYTES[fileName] ?: 128L
+
+        // 1. Prefer verified runtime-updated file in cacheDir if marked verified (or already extracted there and newer than bundled)
+        val cachedFile = File(cacheDir, fileName)
+        val verifiedMarker = File(cacheDir, "$fileName.verified")
+        if (verifiedMarker.isFile && cachedFile.isFile && cachedFile.length() >= minSize) {
+            return cachedFile
+        }
+
+        // 2. Packaged app resources / dev workspace routing dir
+        val bundledCandidate = findBundledSrsFile(fileName, minSize)
+        if (bundledCandidate != null) {
+            return bundledCandidate
+        }
+
+        // 3. Extract bundled resource stream into cacheDir cleanly
+        val stream = DesktopRoutingManager::class.java.getResourceAsStream("/routing/$fileName")
+            ?: DesktopRoutingManager::class.java.classLoader.getResourceAsStream("routing/$fileName")
+        if (stream != null) {
+            val tmp = File(cacheDir, "$fileName.tmp")
+            runCatching {
+                stream.use { input ->
+                    tmp.outputStream().use { output -> input.copyTo(output) }
+                }
+                if (tmp.length() >= minSize) {
+                    Files.move(tmp.toPath(), cachedFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                    return cachedFile
+                }
+            }.onFailure {
+                tmp.delete()
+            }
+        }
+
+        if (cachedFile.isFile && cachedFile.length() >= minSize) {
+            return cachedFile
+        }
+        throw IllegalStateException("Required Sing-box rule-set '$fileName' is missing or corrupt")
+    }
+
+    private fun findBundledSrsFile(fileName: String, minSize: Long): File? {
+        val candidates = mutableListOf<File>()
+        System.getProperty("compose.application.resources.dir")?.takeIf { it.isNotBlank() }?.let { dir ->
+            candidates.add(File(dir, "routing/$fileName"))
+            candidates.add(File(dir, "windows/routing/$fileName"))
+            candidates.add(File(dir, "app/resources/routing/$fileName"))
+        }
+        System.getProperty("jpackage.app-path")?.takeIf { it.isNotBlank() }?.let { exe ->
+            val parent = File(exe).parentFile
+            if (parent != null) {
+                candidates.add(File(parent, "app/resources/routing/$fileName"))
+                candidates.add(File(parent, "resources/routing/$fileName"))
+            }
+        }
+        System.getProperty("user.dir")?.takeIf { it.isNotBlank() }?.let { cwd ->
+            candidates.add(File(cwd, "composeApp/src/desktopMain/resources/routing/$fileName"))
+            candidates.add(File(cwd, "src/desktopMain/resources/routing/$fileName"))
+        }
+        return candidates.firstOrNull { it.isFile && it.length() >= minSize }
+    }
+
+    suspend fun start(
+        singBoxPath: String,
+        dataDir: File,
+        config: AetherConfig,
+        routerSocksPort: Int,
+        routerHttpPort: Int,
+        upstreamSocksPort: Int,
+        physicalInfo: PhysicalInterfaceInfo
+    ): Boolean {
+        stop()
+        lastErrorMessage = null
+        return try {
+            val srsBundle = resolveSrsBundle(dataDir)
+            val routerDir = File(dataDir, "routing").apply { mkdirs() }
+            val cfgFile = File(routerDir, "desktop-router.json")
+
+            val bindIface = if (config.connectionMode == ConnectionMode.TUNNEL) {
+                physicalInfo.interfaceAlias.ifBlank { null }
+            } else {
+                null
+            }
+
+            val configJson = buildRouterConfig(
+                routerSocksPort = routerSocksPort,
+                routerHttpPort = routerHttpPort,
+                upstreamSocksPort = upstreamSocksPort,
+                srsBundle = srsBundle,
+                bypassIran = config.bypassIran,
+                userRules = config.routingRules,
+                bindInterface = bindIface,
+                logLevel = if (config.coreLogLevel.name == "DEBUG" || config.coreLogLevel.name == "TRACE") "debug" else "warn"
+            )
+            cfgFile.writeText(configJson, Charsets.UTF_8)
+
+            val checkErr = runSingBoxCheck(singBoxPath, cfgFile, routerDir)
+            if (checkErr != null) {
+                lastErrorMessage = "Unified router config validation failed: $checkErr"
+                LogRepository.e("[$TAG] $lastErrorMessage", TAG)
+                return false
+            }
+
+            val proc = PlatformProcess()
+            val started = proc.start(
+                command = listOf(singBoxPath, "run", "-c", cfgFile.absolutePath),
+                directory = routerDir.absolutePath,
+                env = emptyMap()
+            )
+            if (!started) {
+                lastErrorMessage = PlatformProcess.lastFailureSummary ?: "Failed to launch Unified Sing-box Router"
+                LogRepository.e("[$TAG] $lastErrorMessage", TAG)
+                return false
+            }
+
+            routerProcess = proc
+            activeRouterSocksPort = routerSocksPort
+            activeRouterHttpPort = routerHttpPort
+
+            routerLogThread = Thread({
+                try {
+                    while (proc.isProcessAlive()) {
+                        val line = kotlinx.coroutines.runBlocking { proc.readLine() } ?: break
+                        if (line.contains("ERROR", ignoreCase = true) || line.contains("FATAL", ignoreCase = true)) {
+                            LogRepository.e("[$TAG-Core] $line", TAG)
+                        } else if (config.coreLogLevel.name == "DEBUG" || config.coreLogLevel.name == "TRACE") {
+                            LogRepository.d("[$TAG-Core] $line", TAG)
+                        }
+                    }
+                } catch (_: Exception) {}
+            }, "DesktopRouter-Log").apply {
+                isDaemon = true
+                start()
+            }
+
+            val deadline = System.currentTimeMillis() + 9_500L
+            var ready = false
+            while (System.currentTimeMillis() < deadline) {
+                if (!proc.isProcessAlive()) {
+                    val code = runCatching { proc.waitFor() }.getOrNull()
+                    lastErrorMessage = PlatformProcess.lastFailureSummary
+                        ?: "Unified Sing-box Router exited early (exitCode=$code)"
+                    LogRepository.e("[$TAG] $lastErrorMessage", TAG)
+                    stop()
+                    return false
+                }
+                if (isPortListening("127.0.0.1", routerSocksPort) &&
+                    (routerHttpPort <= 0 || isPortListening("127.0.0.1", routerHttpPort))
+                ) {
+                    ready = true
+                    break
+                }
+                Thread.sleep(100)
+            }
+
+            if (!ready) {
+                lastErrorMessage = "Unified Sing-box Router timed out waiting for ports $routerSocksPort/$routerHttpPort"
+                LogRepository.e("[$TAG] $lastErrorMessage", TAG)
+                stop()
+                return false
+            }
+
+            LogRepository.i(
+                "[$TAG] Unified Sing-box Router active (SOCKS=127.0.0.1:$routerSocksPort HTTP=127.0.0.1:$routerHttpPort -> upstream 127.0.0.1:$upstreamSocksPort, bypassIran=${config.bypassIran}, customRules=${config.routingRules.size}, bindIface=${bindIface ?: "auto"})",
+                TAG
+            )
+            true
+        } catch (e: Exception) {
+            lastErrorMessage = "Unified router startup error: ${e.javaClass.simpleName}: ${e.message}"
+            LogRepository.e("[$TAG] $lastErrorMessage", TAG)
+            stop()
+            false
+        }
+    }
+
+    fun stop() {
+        val proc = routerProcess
+        routerProcess = null
+        activeRouterSocksPort = -1
+        activeRouterHttpPort = -1
+        runCatching { proc?.destroy() }
+        runCatching { routerLogThread?.interrupt() }
+        routerLogThread = null
+    }
+
+    fun buildRouterConfig(
+        routerSocksPort: Int,
+        routerHttpPort: Int,
+        upstreamSocksPort: Int,
+        srsBundle: SrsBundlePaths,
+        bypassIran: Boolean,
+        userRules: List<RoutingRule>,
+        bindInterface: String? = null,
+        logLevel: String = "warn",
+        clashApiPort: Int? = null
+    ): String {
+        val blockRules = userRules.filter { it.mode == RoutingMode.BLOCK }
+        val tunnelRules = userRules.filter { it.mode == RoutingMode.TUNNEL }
+        val directRules = userRules.filter { it.mode == RoutingMode.DIRECT }
+
+        val inbounds = buildJsonArray {
+            add(buildJsonObject {
+                put("type", "socks")
+                put("tag", "socks-in")
+                put("listen", "127.0.0.1")
+                put("listen_port", routerSocksPort)
+            })
+            if (routerHttpPort > 0 && routerHttpPort != routerSocksPort) {
+                add(buildJsonObject {
+                    put("type", "http")
+                    put("tag", "http-in")
+                    put("listen", "127.0.0.1")
+                    put("listen_port", routerHttpPort)
+                })
+            }
+        }
+
+        val dnsServers = buildJsonArray {
+            add(buildJsonObject {
+                put("type", "tcp")
+                put("tag", "dns-tunnel")
+                put("server", "1.1.1.1")
+                put("server_port", 53)
+                put("detour", "tunnel-out")
+            })
+            add(buildJsonObject {
+                put("type", "local")
+                put("tag", "dns-direct")
+            })
+        }
+
+        val dnsRules = buildJsonArray {
+            toDnsRuleObject(blockRules, rcode = "NXDOMAIN", server = null)?.let { add(it) }
+            toDnsRuleObject(tunnelRules, rcode = null, server = "dns-tunnel")?.let { add(it) }
+            toDnsRuleObject(directRules, rcode = null, server = "dns-direct")?.let { add(it) }
+            if (bypassIran) {
+                add(buildJsonObject {
+                    put("rule_set", buildJsonArray {
+                        add(JsonPrimitive("geosite-ir"))
+                        add(JsonPrimitive("iran-custom"))
+                    })
+                    put("server", "dns-direct")
+                })
+            }
+        }
+
+        val outbounds = buildJsonArray {
+            add(buildJsonObject {
+                put("type", "socks")
+                put("tag", "tunnel-out")
+                put("server", "127.0.0.1")
+                put("server_port", upstreamSocksPort)
+            })
+            add(buildJsonObject {
+                put("type", "direct")
+                put("tag", "direct-wan")
+                if (!bindInterface.isNullOrBlank()) {
+                    put("bind_interface", bindInterface)
+                }
+            })
+            add(buildJsonObject {
+                put("type", "direct")
+                put("tag", "direct-lan")
+            })
+        }
+
+        val ruleSets = buildJsonArray {
+            if (bypassIran) {
+                add(localBinaryRuleSet("geosite-ir", srsBundle.geositeIr))
+                add(localBinaryRuleSet("geoip-ir", srsBundle.geoipIr))
+                add(localBinaryRuleSet("iran-custom", srsBundle.iranCustom))
+            }
+        }
+
+        val routeRules = buildJsonArray {
+            add(buildJsonObject { put("action", "sniff") })
+            add(buildJsonObject {
+                put("protocol", "dns")
+                put("action", "hijack-dns")
+            })
+            toRouteRuleObjects(blockRules).forEach { spec ->
+                add(buildJsonObject {
+                    spec.forEach { (k, v) -> put(k, v) }
+                    put("action", "reject")
+                })
+            }
+            toRouteRuleObjects(tunnelRules).forEach { spec ->
+                add(buildJsonObject {
+                    spec.forEach { (k, v) -> put(k, v) }
+                    put("outbound", "tunnel-out")
+                })
+            }
+            toRouteRuleObjects(directRules).forEach { spec ->
+                add(buildJsonObject {
+                    spec.forEach { (k, v) -> put(k, v) }
+                    put("outbound", "direct-wan")
+                })
+            }
+            // Built-in private, loopback, CGNAT, and IPv6 link-local / ULA space always direct
+            add(buildJsonObject {
+                put("ip_is_private", true)
+                put("outbound", "direct-lan")
+            })
+            add(buildJsonObject {
+                put("ip_cidr", buildJsonArray {
+                    listOf(
+                        "127.0.0.0/8",
+                        "10.0.0.0/8",
+                        "172.16.0.0/12",
+                        "192.168.0.0/16",
+                        "169.254.0.0/16",
+                        "100.64.0.0/10",
+                        "::1/128",
+                        "fc00::/7",
+                        "fe80::/10"
+                    ).forEach { add(JsonPrimitive(it)) }
+                })
+                put("outbound", "direct-lan")
+            })
+            if (bypassIran) {
+                add(buildJsonObject {
+                    put("rule_set", buildJsonArray {
+                        add(JsonPrimitive("geosite-ir"))
+                        add(JsonPrimitive("geoip-ir"))
+                        add(JsonPrimitive("iran-custom"))
+                    })
+                    put("outbound", "direct-wan")
+                })
+            }
+        }
+
+        val root = buildJsonObject {
+            put("log", buildJsonObject {
+                put("level", logLevel)
+                put("timestamp", true)
+            })
+            if (clashApiPort != null && clashApiPort > 0) {
+                put("experimental", buildJsonObject {
+                    put("clash_api", buildJsonObject {
+                        put("external_controller", "127.0.0.1:$clashApiPort")
+                    })
+                })
+            }
+            put("dns", buildJsonObject {
+                put("servers", dnsServers)
+                put("rules", dnsRules)
+                put("final", "dns-tunnel")
+            })
+            put("inbounds", inbounds)
+            put("outbounds", outbounds)
+            put("route", buildJsonObject {
+                if (ruleSets.isNotEmpty()) {
+                    put("rule_set", ruleSets)
+                }
+                put("rules", routeRules)
+                put("default_domain_resolver", "dns-direct")
+                put("final", "tunnel-out")
+            })
+        }
+        return root.toString()
+    }
+
+    private fun localBinaryRuleSet(tag: String, file: File): JsonObject = buildJsonObject {
+        put("type", "local")
+        put("tag", tag)
+        put("format", "binary")
+        put("path", file.absolutePath)
+    }
+
+    private fun toDnsRuleObject(
+        rules: List<RoutingRule>,
+        rcode: String?,
+        server: String?
+    ): JsonObject? {
+        if (rules.isEmpty()) return null
+        val exactDomains = mutableListOf<String>()
+        val suffixes = mutableListOf<String>()
+        val keywords = mutableListOf<String>()
+        val regexes = mutableListOf<String>()
+        for (rule in rules) {
+            val raw = rule.pattern.trim()
+            if (raw.isEmpty() || raw.equals("private", ignoreCase = true) || raw.startsWith("port:", ignoreCase = true)) continue
+            when {
+                raw.startsWith("full:", ignoreCase = true) -> {
+                    val v = raw.substring(5).trim().lowercase(Locale.ROOT)
+                    if (v.isNotEmpty()) exactDomains.add(v)
+                }
+                raw.startsWith("keyword:", ignoreCase = true) -> {
+                    val v = raw.substring(8).trim().lowercase(Locale.ROOT)
+                    if (v.isNotEmpty()) keywords.add(v)
+                }
+                raw.startsWith("regexp:", ignoreCase = true) -> {
+                    val v = raw.substring(7).trim()
+                    if (v.isNotEmpty()) regexes.add(v)
+                }
+                raw.startsWith("ip:", ignoreCase = true) || isIpOrCidr(raw) -> Unit
+                else -> {
+                    val v = raw.removePrefix("domain:").removePrefix("*.").trim().lowercase(Locale.ROOT)
+                    if (v.isNotEmpty()) suffixes.add(v)
+                }
+            }
+        }
+        if (exactDomains.isEmpty() && suffixes.isEmpty() && keywords.isEmpty() && regexes.isEmpty()) return null
+        return buildJsonObject {
+            if (exactDomains.isNotEmpty()) put("domain", JsonArray(exactDomains.distinct().map { JsonPrimitive(it) }))
+            if (suffixes.isNotEmpty()) put("domain_suffix", JsonArray(suffixes.distinct().map { JsonPrimitive(it) }))
+            if (keywords.isNotEmpty()) put("domain_keyword", JsonArray(keywords.distinct().map { JsonPrimitive(it) }))
+            if (regexes.isNotEmpty()) put("domain_regex", JsonArray(regexes.distinct().map { JsonPrimitive(it) }))
+            if (rcode != null) {
+                put("action", "predefined")
+                put("rcode", rcode)
+            } else if (server != null) {
+                put("server", server)
+            }
+        }
+    }
+
+    private fun toRouteRuleObjects(rules: List<RoutingRule>): List<Map<String, JsonArray>> {
+        if (rules.isEmpty()) return emptyList()
+        val exactDomains = mutableListOf<String>()
+        val suffixes = mutableListOf<String>()
+        val keywords = mutableListOf<String>()
+        val regexes = mutableListOf<String>()
+        val cidrs = mutableListOf<String>()
+        val ports = mutableListOf<Int>()
+        val portRanges = mutableListOf<String>()
+        var hasPrivate = false
+
+        for (rule in rules) {
+            val raw = rule.pattern.trim()
+            if (raw.isEmpty()) continue
+            when {
+                raw.equals("private", ignoreCase = true) -> hasPrivate = true
+                raw.startsWith("port:", ignoreCase = true) -> {
+                    val spec = raw.substring(5).trim()
+                    if (spec.contains("-")) {
+                        val parts = spec.split("-", limit = 2)
+                        val a = parts[0].toIntOrNull()
+                        val b = parts.getOrNull(1)?.toIntOrNull()
+                        if (a != null && b != null && a in 1..65535 && b in a..65535) {
+                            portRanges.add("$a:$b")
+                        }
+                    } else {
+                        spec.toIntOrNull()?.takeIf { it in 1..65535 }?.let { ports.add(it) }
+                    }
+                }
+                raw.startsWith("full:", ignoreCase = true) -> {
+                    val v = raw.substring(5).trim().lowercase(Locale.ROOT)
+                    if (v.isNotEmpty()) exactDomains.add(v)
+                }
+                raw.startsWith("keyword:", ignoreCase = true) -> {
+                    val v = raw.substring(8).trim().lowercase(Locale.ROOT)
+                    if (v.isNotEmpty()) keywords.add(v)
+                }
+                raw.startsWith("regexp:", ignoreCase = true) -> {
+                    val v = raw.substring(7).trim()
+                    if (v.isNotEmpty()) regexes.add(v)
+                }
+                raw.startsWith("ip:", ignoreCase = true) || isIpOrCidr(raw) -> {
+                    normalizeCidr(raw.removePrefix("ip:").trim())?.let { cidrs.add(it) }
+                }
+                else -> {
+                    val v = raw.removePrefix("domain:").removePrefix("*.").trim().lowercase(Locale.ROOT)
+                    if (v.isNotEmpty()) suffixes.add(v)
+                }
+            }
+        }
+
+        val out = mutableListOf<Map<String, JsonArray>>()
+        if (exactDomains.isNotEmpty() || suffixes.isNotEmpty() || keywords.isNotEmpty() || regexes.isNotEmpty()) {
+            val map = linkedMapOf<String, JsonArray>()
+            if (exactDomains.isNotEmpty()) map["domain"] = JsonArray(exactDomains.distinct().map { JsonPrimitive(it) })
+            if (suffixes.isNotEmpty()) map["domain_suffix"] = JsonArray(suffixes.distinct().map { JsonPrimitive(it) })
+            if (keywords.isNotEmpty()) map["domain_keyword"] = JsonArray(keywords.distinct().map { JsonPrimitive(it) })
+            if (regexes.isNotEmpty()) map["domain_regex"] = JsonArray(regexes.distinct().map { JsonPrimitive(it) })
+            out.add(map)
+        }
+        if (cidrs.isNotEmpty()) {
+            out.add(mapOf("ip_cidr" to JsonArray(cidrs.distinct().map { JsonPrimitive(it) })))
+        }
+        if (ports.isNotEmpty()) {
+            out.add(mapOf("port" to JsonArray(ports.distinct().map { JsonPrimitive(it) })))
+        }
+        if (portRanges.isNotEmpty()) {
+            out.add(mapOf("port_range" to JsonArray(portRanges.distinct().map { JsonPrimitive(it) })))
+        }
+        if (hasPrivate) {
+            out.add(
+                mapOf(
+                    "ip_cidr" to JsonArray(
+                        listOf("127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10", "::1/128", "fc00::/7", "fe80::/10")
+                            .map { JsonPrimitive(it) }
+                    )
+                )
+            )
+        }
+        return out
+    }
+
+    private fun isIpOrCidr(value: String): Boolean {
+        val clean = value.substringBefore('/').trim()
+        if (clean.contains(':')) return clean.all { it.isDigit() || it.lowercaseChar() in 'a'..'f' || it == ':' }
+        val parts = clean.split('.')
+        return parts.size == 4 && parts.all { it.toIntOrNull() in 0..255 }
+    }
+
+    private fun normalizeCidr(raw: String): String? {
+        if (raw.isEmpty()) return null
+        if (raw.contains('/')) return raw
+        return if (raw.contains(':')) "$raw/128" else "$raw/32"
+    }
+
+    fun runSingBoxCheck(singBoxBin: String, configFile: File, workDir: File): String? {
+        return runCatching {
+            val checkProc = ProcessBuilder(singBoxBin, "check", "-c", configFile.absolutePath)
+                .directory(workDir)
+                .redirectErrorStream(true)
+                .start()
+            val finished = checkProc.waitFor(5, TimeUnit.SECONDS)
+            if (!finished) {
+                checkProc.destroyForcibly()
+                return "sing-box check timed out after 5s"
+            }
+            val output = checkProc.inputStream.bufferedReader().use { it.readText().trim() }
+            if (checkProc.exitValue() == 0) null else "exit=${checkProc.exitValue()}${if (output.isNotEmpty()) ": $output" else ""}"
+        }.getOrElse { e -> "${e.javaClass.simpleName}: ${e.message}" }
+    }
+
+    /**
+     * Safely validates a downloaded `.srs` candidate against `sing-box check` and swaps it into `targetFile`.
+     * Always fails gracefully and leaves any existing/bundled `.srs` untouched if validation fails.
+     */
+    fun verifyAndPromoteSrsFile(
+        singBoxBin: String,
+        candidateBytes: ByteArray,
+        fileName: String,
+        routingDir: File
+    ): Boolean {
+        val minSize = MIN_SRS_BYTES[fileName] ?: 128L
+        if (candidateBytes.size < minSize || candidateBytes.size > 5 * 1024 * 1024) {
+            return false
+        }
+        routingDir.mkdirs()
+        val tmpSrs = File(routingDir, "$fileName.candidate.tmp")
+        val probeCfg = File(routingDir, "$fileName.probe.json")
+        return try {
+            tmpSrs.writeBytes(candidateBytes)
+            val probeJson = buildJsonObject {
+                put("outbounds", buildJsonArray {
+                    add(buildJsonObject { put("type", "direct"); put("tag", "direct") })
+                })
+                put("route", buildJsonObject {
+                    put("rule_set", buildJsonArray { add(localBinaryRuleSet("test-srs", tmpSrs)) })
+                    put("rules", buildJsonArray {
+                        add(buildJsonObject {
+                            put("rule_set", buildJsonArray { add(JsonPrimitive("test-srs")) })
+                            put("outbound", "direct")
+                        })
+                    })
+                    put("final", "direct")
+                })
+            }.toString()
+            probeCfg.writeText(probeJson, Charsets.UTF_8)
+            val err = runSingBoxCheck(singBoxBin, probeCfg, routingDir)
+            if (err != null) {
+                LogRepository.w("[$TAG] Rejected candidate SRS '$fileName' (sing-box check failed: $err)", TAG)
+                return false
+            }
+            val dest = File(routingDir, fileName)
+            Files.move(tmpSrs.toPath(), dest.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            File(routingDir, "$fileName.verified").writeText(System.currentTimeMillis().toString())
+            true
+        } catch (e: Exception) {
+            LogRepository.w("[$TAG] Failed SRS verification for '$fileName': ${e.message}", TAG)
+            false
+        } finally {
+            tmpSrs.delete()
+            probeCfg.delete()
+        }
+    }
+
+    fun scheduleSafeSrsUpdateIfNeeded(singBoxBin: String, dataDir: File, activeSocksPort: Int) {
+        if (!updateInFlight.compareAndSet(false, true)) return
+        Thread({
+            try {
+                val routingDir = File(dataDir, "routing").apply { mkdirs() }
+                val metaFile = File(routingDir, META_FILE)
+                val lastAt = runCatching { metaFile.readText().trim().toLong() }.getOrDefault(0L)
+                val now = System.currentTimeMillis()
+                if (now - lastAt < SRS_UPDATE_INTERVAL_MS &&
+                    File(routingDir, "geoip-ir.srs.verified").isFile &&
+                    File(routingDir, "geosite-ir.srs.verified").isFile
+                ) {
+                    return@Thread
+                }
+
+                val proxy = if (activeSocksPort > 0 && isPortListening("127.0.0.1", activeSocksPort)) {
+                    java.net.Proxy(java.net.Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", activeSocksPort))
+                } else {
+                    java.net.Proxy.NO_PROXY
+                }
+
+                val targets = listOf(
+                    "geoip-ir.srs" to GEOIP_IR_URL,
+                    "geosite-ir.srs" to GEOSITE_IR_URL
+                )
+                var allOk = true
+                for ((name, url) in targets) {
+                    val bytes = runCatching {
+                        val conn = (URI(url).toURL().openConnection(proxy) as java.net.HttpURLConnection).apply {
+                            connectTimeout = 8_000
+                            readTimeout = 20_000
+                            instanceFollowRedirects = true
+                        }
+                        try {
+                            if (conn.responseCode !in 200..299) null else conn.inputStream.readBytes()
+                        } finally {
+                            conn.disconnect()
+                        }
+                    }.getOrNull()
+
+                    if (bytes == null || !verifyAndPromoteSrsFile(singBoxBin, bytes, name, routingDir)) {
+                        allOk = false
+                    }
+                }
+                if (allOk) {
+                    metaFile.writeText(now.toString())
+                    LogRepository.i("[$TAG] Background Iran SRS rule-sets verified and updated.", TAG)
+                }
+            } catch (_: Throwable) {
+            } finally {
+                updateInFlight.set(false)
+            }
+        }, "DesktopSrsUpdater").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun isPortListening(host: String, port: Int): Boolean {
+        if (port <= 0) return false
+        return runCatching {
+            Socket().use {
+                it.connect(InetSocketAddress(host, port), 350)
+                true
+            }
+        }.getOrDefault(false)
+    }
+}

@@ -31,7 +31,8 @@ object TunHelper {
         blockedExes: Set<String> = emptySet(),
         tunnelAllApps: Boolean = true,
         directIps: List<String> = emptyList(),
-        udpMode: String = "udp"
+        udpMode: String = "udp",
+        coreExes: Set<String> = emptySet()
     ) {
         if (isRunning.getAndSet(true)) return
         targetSocksPort = socksTargetPort
@@ -45,7 +46,7 @@ object TunHelper {
             val dataDirFile = File(dataDir)
 
             File(dataDir, HEV_YAML).writeText(buildHevConfig(socksTargetPort, safeMtu, udpMode))
-            writeParams(socksTargetPort, dataDirFile, safeMtu, bypassExes, blockedExes, tunnelAllApps, directIps, hevExePath)
+            writeParams(socksTargetPort, dataDirFile, safeMtu, bypassExes, blockedExes, tunnelAllApps, directIps, hevExePath, coreExes)
             File(dataDir, STOP_FLAG).delete()
             writeHelperScript(dataDirFile)
 
@@ -63,7 +64,7 @@ object TunHelper {
                 )
             }
             ProcessBuilder(*command).redirectErrorStream(true).start()
-            LogRepository.i("[Tun] Direct helper started pointing to $socksTargetPort (mtu=$safeMtu), bypass=${bypassExes.size}, blocked=${blockedExes.size}, directCidrs=${directIps.size}, pid=$appPid")
+            LogRepository.i("[Tun] Direct helper started pointing to $socksTargetPort (mtu=$safeMtu), bypass=${bypassExes.size}, blocked=${blockedExes.size}, coreExes=${coreExes.size}, directCidrs=${directIps.size}, pid=$appPid")
 
             startTailing(dataDirFile)
         } catch (e: Exception) {
@@ -139,7 +140,7 @@ object TunHelper {
         |""".trimMargin()
     }
 
-    private fun writeParams(
+    fun writeParams(
         socksTargetPort: Int,
         dataDir: File,
         mtu: Int,
@@ -147,17 +148,20 @@ object TunHelper {
         blockedExes: Set<String> = emptySet(),
         tunnelAllApps: Boolean = true,
         directIps: List<String> = emptyList(),
-        hevExePath: String
+        hevExePath: String,
+        coreExes: Set<String> = emptySet()
     ) {
         val endpointIps = collectEndpointIps().joinToString(",") { "\"$it\"" }
         val validBypass = bypassExes.filter { it.isNotBlank() && it.endsWith(".exe", ignoreCase = true) }
         val validBlocked = blockedExes.filter { it.isNotBlank() && it.endsWith(".exe", ignoreCase = true) }
+        val validCore = coreExes.filter { it.isNotBlank() && it.endsWith(".exe", ignoreCase = true) }
         val bypassJson = validBypass.joinToString(",") { "\"${it.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
         val blockedJson = validBlocked.joinToString(",") { "\"${it.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
+        val coreJson = validCore.joinToString(",") { "\"${it.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
         val directIpsJson = directIps.filter { it.isNotBlank() }.joinToString(",") { "\"${it.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
         val hevExeEscaped = hevExePath.replace("\\", "\\\\").replace("\"", "\\\"")
         val json = """
-        {"tunName":"$TUN_NAME","tunIp":"$TUN_IPV4","dnsFake":"$DNS_FAKE","socksPort":$socksTargetPort,"targetSocksPort":$socksTargetPort,"mtu":$mtu,"hevExe":"$hevExeEscaped","endpointIps":[$endpointIps],"bypassExes":[$bypassJson],"blockedExes":[$blockedJson],"tunnelAllApps":$tunnelAllApps,"directIps":[$directIpsJson]}
+        {"tunName":"$TUN_NAME","tunIp":"$TUN_IPV4","dnsFake":"$DNS_FAKE","socksPort":$socksTargetPort,"targetSocksPort":$socksTargetPort,"mtu":$mtu,"hevExe":"$hevExeEscaped","endpointIps":[$endpointIps],"bypassExes":[$bypassJson],"blockedExes":[$blockedJson],"coreExes":[$coreJson],"tunnelAllApps":$tunnelAllApps,"directIps":[$directIpsJson]}
         """.trimIndent()
         File(dataDir, PARAMS_FILE).writeText(json)
     }
@@ -180,7 +184,7 @@ object TunHelper {
         return result.toList()
     }
 
-    private fun writeHelperScript(dataDir: File) {
+    fun writeHelperScript(dataDir: File) {
         val dataPath = dataDir.absolutePath
         val binPath = File(dataDir, "bin").absolutePath
         val escapedData = dataPath.replace("'", "''")
@@ -210,8 +214,8 @@ object TunHelper {
         |  L "route add: ${'$'}r1"
         |  L "route add: ${'$'}r2"
         |  try {
-        |    New-NetFirewallRule -DisplayName 'AetherST_Block_IPv6' -Direction Outbound -Action Block -RemoteAddress '::/0' -ErrorAction SilentlyContinue | Out-Null
-        |    L "IPv6 leak protection activated"
+        |    New-NetFirewallRule -DisplayName 'AetherST_Block_IPv6' -Direction Outbound -Action Block -RemoteAddress '2000::/3' -ErrorAction SilentlyContinue | Out-Null
+        |    L "Global IPv6 leak protection activated (LAN/link-local preserved)"
         |  } catch {}
         |  try {
         |    Clear-DnsClientCache -ErrorAction SilentlyContinue | Out-Null
@@ -260,6 +264,14 @@ object TunHelper {
         |L "routes present: $(Test-TunRoutes)"
         |function Apply-SplitTunnelingRules(${'$'}tunAlias) {
         |  Get-NetFirewallRule -DisplayName "AetherST_Split_*" -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+        |  Get-NetFirewallRule -DisplayName "AetherST_CoreBypass_*" -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+        |  foreach (${'$'}exe in ${'$'}params.coreExes) {
+        |    if (${'$'}exe -and (Test-Path ${'$'}exe)) {
+        |      ${'$'}hash = [Math]::Abs(${'$'}exe.GetHashCode())
+        |      New-NetFirewallRule -DisplayName "AetherST_CoreBypass_${'$'}hash" -Direction Outbound -Program ${'$'}exe -InterfaceAlias ${'$'}tunAlias -Action Block -ErrorAction SilentlyContinue | Out-Null
+        |      L "Firewall CORE BYPASS rule for: ${'$'}exe"
+        |    }
+        |  }
         |  foreach (${'$'}exe in ${'$'}params.blockedExes) {
         |    if (${'$'}exe -and (Test-Path ${'$'}exe)) {
         |      ${'$'}hash = [Math]::Abs(${'$'}exe.GetHashCode())
@@ -327,17 +339,18 @@ object TunHelper {
         File(dataDir, "tun-helper.ps1").writeText(script)
     }
 
-    private fun writeCleanupScript(dataDir: File) {
+    fun writeCleanupScript(dataDir: File) {
         val dataPath = dataDir.absolutePath
         val escapedData = dataPath.replace("'", "''")
         val script = """
         |${'$'}ErrorActionPreference = 'SilentlyContinue'
         |${'$'}data = '$escapedData'
-        |${'$'}logFile = Join-Path${'$'}data '$HELPER_LOG'
+        |${'$'}logFile = Join-Path ${'$'}data '$HELPER_LOG'
         |function L(${'$'}m) { "${'$'}(Get-Date -Format 'HH:mm:ss') ${'$'}m" | Out-File ${'$'}logFile -Append }
         |L "helper cleanup started"
         |try { Remove-NetFirewallRule -DisplayName 'AetherST_Block_IPv6' -ErrorAction SilentlyContinue | Out-Null } catch {}
         |try { Get-NetFirewallRule -DisplayName "AetherST_Split_*" -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue } catch {}
+        |try { Get-NetFirewallRule -DisplayName "AetherST_CoreBypass_*" -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue } catch {}
         |try { Clear-DnsClientCache -ErrorAction SilentlyContinue | Out-Null } catch {}
         |try { Get-NetAdapter | Where-Object { ${'$'}_.Status -eq 'Up' } | ForEach-Object { Set-DnsClientServerAddress -InterfaceIndex ${'$'}_.InterfaceIndex -ResetServerAddresses -ErrorAction SilentlyContinue } } catch {}
         |${'$'}stateFile = Join-Path ${'$'}data 'tun-state.json'
