@@ -1,6 +1,5 @@
 package io.github.immaghzbad.aetherst.shared.net
 
-import io.github.immaghzbad.aetherst.shared.data.LogRepository
 import java.net.Socket
 import java.security.KeyStore
 import java.security.cert.CertificateException
@@ -27,15 +26,13 @@ internal actual fun createFirefoxEdgeTrustManagers(expectedHost: String): Array<
             val session = sslSocket.handshakeSession ?: sslSocket.session
             val host = resolveVerifiedSessionHost(session, expectedHost)
                 ?: throw CertificateException("Missing or mismatched TLS handshake hostname on Socket (expected=$expectedHost)")
-            try {
-                delegate.checkServerTrusted(chain, authType, socket)
-            } catch (e: CertificateException) {
-                LogRepository.e(
-                    "[FirefoxVpn] System CA rejected server chain for host=$host (authType=$authType): " +
-                        "${formatCertChainSummary(chain)}; cause=${e.message}",
-                    "FirefoxVpn"
-                )
-                throw e
+            verifyServerChainWithE46Bridge(
+                chain = chain,
+                authType = authType,
+                host = host,
+                platformLabel = "System CA"
+            ) { candidateChain ->
+                delegate.checkServerTrusted(candidateChain, authType, socket)
             }
         }
 
@@ -48,15 +45,13 @@ internal actual fun createFirefoxEdgeTrustManagers(expectedHost: String): Array<
             val session = sslEngine.handshakeSession ?: sslEngine.session
             val host = resolveVerifiedSessionHost(session, expectedHost)
                 ?: throw CertificateException("Missing or mismatched TLS handshake hostname on SSLEngine (expected=$expectedHost)")
-            try {
-                delegate.checkServerTrusted(chain, authType, engine)
-            } catch (e: CertificateException) {
-                LogRepository.e(
-                    "[FirefoxVpn] System CA rejected server chain for host=$host (authType=$authType): " +
-                        "${formatCertChainSummary(chain)}; cause=${e.message}",
-                    "FirefoxVpn"
-                )
-                throw e
+            verifyServerChainWithE46Bridge(
+                chain = chain,
+                authType = authType,
+                host = host,
+                platformLabel = "System CA"
+            ) { candidateChain ->
+                delegate.checkServerTrusted(candidateChain, authType, engine)
             }
         }
 

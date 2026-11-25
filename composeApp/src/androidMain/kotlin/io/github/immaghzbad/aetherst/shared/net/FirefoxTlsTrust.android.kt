@@ -1,7 +1,6 @@
 package io.github.immaghzbad.aetherst.shared.net
 
 import android.net.http.X509TrustManagerExtensions
-import io.github.immaghzbad.aetherst.shared.data.LogRepository
 import java.net.Socket
 import java.security.KeyStore
 import java.security.cert.CertificateException
@@ -26,16 +25,13 @@ internal actual fun createFirefoxEdgeTrustManagers(expectedHost: String): Array<
             if (chain.isNullOrEmpty() || authType.isNullOrBlank()) {
                 throw CertificateException("Missing certificate chain or authType for TLS verification")
             }
-            val typedChain = Array(chain.size) { chain[it] }
-            try {
-                extensions.checkServerTrusted(typedChain, authType, host)
-            } catch (e: CertificateException) {
-                LogRepository.e(
-                    "[FirefoxVpn] Android system CA rejected server chain for host=$host (authType=$authType): " +
-                        "${formatCertChainSummary(chain)}; cause=${e.message}",
-                    "FirefoxVpn"
-                )
-                throw e
+            verifyServerChainWithE46Bridge(
+                chain = chain,
+                authType = authType,
+                host = host,
+                platformLabel = "Android system CA"
+            ) { candidateChain ->
+                extensions.checkServerTrusted(candidateChain, authType, host)
             }
         }
 
