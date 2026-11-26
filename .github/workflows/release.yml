@@ -65,25 +65,49 @@ jobs:
             echo "==> Permanent keystore already exists. Using existing key."
           fi
 
-      - name: Strip native binaries to minimize APK size
+      - name: Verify multi-ABI native binaries and test core engine
         run: |
-          find app/src/main/jniLibs -name "*.so" -exec strip --strip-unneeded {} + 2>/dev/null || true
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            if [ ! -f "app/src/main/jniLibs/${abi}/libaether.so" ]; then
+              echo "ERROR: Missing libaether.so for ${abi}"
+              exit 1
+            fi
+          done
+          ./gradlew :composeApp:desktopTest -PskipAndroid=true --no-daemon --console=plain
 
-      - name: Build Android Release APK
+      - name: Build Android Release APKs
         run: |
-          ./gradlew assembleRelease --no-daemon
+          ./gradlew assembleRelease --no-daemon --console=plain
+
+      - name: Verify APK native libraries and standardize filenames
+        run: |
+          mkdir -p dist-android
+          for apk in app/build/outputs/apk/release/*.apk; do
+            base=$(basename "$apk")
+            out="dist-android/${base}"
+            case "$base" in
+              *universal*) out="dist-android/AetherST-2.5.0-universal.apk" ;;
+              *arm64-v8a*) out="dist-android/AetherST-2.5.0-arm64-v8a.apk" ;;
+              *armeabi-v7a*) out="dist-android/AetherST-2.5.0-armeabi-v7a.apk" ;;
+              *x86_64*) out="dist-android/AetherST-2.5.0-x86_64.apk" ;;
+            esac
+            cp "$apk" "$out"
+            echo "=== Packaged $out ==="
+            unzip -l "$out" | grep -E "lib/.*\.so|assets/iran-" || true
+          done
+          ls -lh dist-android
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         continue-on-error: true
         with:
-          name: AetherST-Android
-          path: app/build/outputs/apk/**/*.apk
+          name: AetherST-Android-2.5.0
+          path: dist-android/*.apk
           retention-days: 3
 
       - name: Create GitHub Release (on tag)
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: app/build/outputs/apk/**/*.apk
+          files: dist-android/*.apk
           generate_release_notes: true

@@ -68,7 +68,7 @@ class AndroidVpnController(private val context: Context) : VpnController {
             setClassName(context.packageName, "io.github.immaghzbad.aetherst.service.AetherVpnService")
             action = "io.github.immaghzbad.aetherst.ACTION_START"
         }
-        context.startForegroundService(intent)
+        androidx.core.content.ContextCompat.startForegroundService(context, intent)
     }
 
     override fun stopVpn(caller: String, reason: String) {
@@ -86,7 +86,7 @@ class AndroidVpnController(private val context: Context) : VpnController {
             setClassName(context.packageName, "io.github.immaghzbad.aetherst.service.AetherProxyService")
             action = "io.github.immaghzbad.aetherst.PROXY_START"
         }
-        context.startForegroundService(intent)
+        androidx.core.content.ContextCompat.startForegroundService(context, intent)
     }
 
     override fun stopProxy(caller: String, reason: String) {
@@ -106,7 +106,7 @@ class AndroidVpnController(private val context: Context) : VpnController {
             putExtra("stop_caller", caller)
             putExtra("stop_reason", reason)
         }
-        context.startForegroundService(intent)
+        androidx.core.content.ContextCompat.startForegroundService(context, intent)
     }
 
     override fun restartProxy(caller: String, reason: String) {
@@ -116,7 +116,7 @@ class AndroidVpnController(private val context: Context) : VpnController {
             putExtra("stop_caller", caller)
             putExtra("stop_reason", reason)
         }
-        context.startForegroundService(intent)
+        androidx.core.content.ContextCompat.startForegroundService(context, intent)
     }
 
     override fun submitLoginCode(code: String) {
@@ -184,8 +184,8 @@ class AndroidSystemUtils(private val context: Context) : SystemUtils {
         } else {
             @Suppress("DEPRECATION") pm.getPackageInfo(context.packageName, 0)
         }
-        info.versionName ?: "1.7.1"
-    } catch (_: Exception) { "1.7.1" }
+        info.versionName ?: "2.5.0"
+    } catch (_: Exception) { "2.5.0" }
     override fun getAppVersionCode(): Int = try {
         val pm = context.packageManager
         val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -198,7 +198,7 @@ class AndroidSystemUtils(private val context: Context) : SystemUtils {
         } else {
             @Suppress("DEPRECATION") info.versionCode
         }
-    } catch (_: Exception) { 5 }
+    } catch (_: Exception) { 34 }
     override fun exitApp() { Process.killProcess(Process.myPid()) }
 
     override fun readLastCrashLog(): String? {

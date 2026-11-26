@@ -59,9 +59,13 @@ jobs:
           echo "=== Check bin folder after UPX compression ==="
           ls -la composeApp/src/desktopMain/resources/bin
 
+      - name: Run Desktop Test Suite
+        run: |
+          ./gradlew :composeApp:desktopTest -PskipAndroid=true --no-daemon --console=plain
+
       - name: Build EXE and MSI
         run: |
-          ./gradlew :composeApp:packageReleaseDistributionForCurrentOS
+          ./gradlew :composeApp:packageReleaseDistributionForCurrentOS -PskipAndroid=true --no-daemon --console=plain
 
       - name: Stop Gradle Daemon
         if: always()
@@ -72,7 +76,7 @@ jobs:
         uses: actions/upload-artifact@v4
         continue-on-error: true
         with:
-          name: AetherST-Tunnel-Windows-EXE
+          name: AetherST-Tunnel-2.5.0-Windows-EXE
           path: composeApp/build/compose/binaries/main-release/exe/*.exe
           retention-days: 3
 
@@ -80,7 +84,7 @@ jobs:
         uses: actions/upload-artifact@v4
         continue-on-error: true
         with:
-          name: AetherST-Tunnel-Windows-MSI
+          name: AetherST-Tunnel-2.5.0-Windows-MSI
           path: composeApp/build/compose/binaries/main-release/msi/*.msi
           retention-days: 3
 

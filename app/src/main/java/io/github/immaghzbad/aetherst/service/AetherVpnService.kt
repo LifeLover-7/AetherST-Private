@@ -118,7 +118,7 @@ class AetherVpnService : VpnService() {
 
         fun startVpn(context: Context): Boolean = runCatching {
             val intent = Intent(context, AetherVpnService::class.java).apply { action = ACTION_START }
-            context.startForegroundService(intent)
+            androidx.core.content.ContextCompat.startForegroundService(context, intent)
             true
         }.getOrElse {
             LogRepository.e("[VpnService] Start failed: ${it.localizedMessage}")
@@ -144,7 +144,7 @@ class AetherVpnService : VpnService() {
                 putExtra(EXTRA_STOP_CALLER, caller)
                 putExtra(EXTRA_STOP_REASON, reason)
             }
-            context.startForegroundService(intent)
+            androidx.core.content.ContextCompat.startForegroundService(context, intent)
             true
         }.getOrElse {
             LogRepository.e("[VpnService] Restart failed: ${it.localizedMessage}")

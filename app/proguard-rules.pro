@@ -23,6 +23,10 @@
 -dontwarn org.openjsse.**
 
 -keep class io.github.immaghzbad.aetherst.** { *; }
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}
+-dontwarn androidx.webkit.**
 
 -keep public class * extends android.app.Application {
     <init>();

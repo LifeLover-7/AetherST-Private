@@ -69,6 +69,7 @@ import io.github.immaghzbad.aetherst.shared.ui.OnboardingViewModel
 import io.github.immaghzbad.aetherst.shared.ui.components.IosToast
 import io.github.immaghzbad.aetherst.shared.ui.components.PlatformBackHandler
 import io.github.immaghzbad.aetherst.shared.model.AetherProtocol
+import io.github.immaghzbad.aetherst.shared.model.ConnectionMode
 import kotlin.math.roundToInt
 
 private val IosNavBackground get() = AppPalette.navBackground

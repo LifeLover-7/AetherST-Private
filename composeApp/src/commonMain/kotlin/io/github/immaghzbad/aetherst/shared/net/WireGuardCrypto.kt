@@ -23,20 +23,18 @@ object WireGuardCrypto {
 
     @OptIn(ExperimentalEncodingApi::class)
     fun decodeBase64(str: String): ByteArray {
-        return try {
-            Base64.decode(str.trim())
-        } catch (_: Exception) {
-            java.util.Base64.getDecoder().decode(str.trim())
+        val clean = str.trim()
+        val padded = when (val rem = clean.length % 4) {
+            2 -> "$clean=="
+            3 -> "$clean="
+            else -> clean
         }
+        return Base64.decode(padded)
     }
 
     @OptIn(ExperimentalEncodingApi::class)
     fun encodeBase64(bytes: ByteArray): String {
-        return try {
-            Base64.encode(bytes)
-        } catch (_: Exception) {
-            java.util.Base64.getEncoder().encodeToString(bytes)
-        }
+        return Base64.encode(bytes)
     }
 
     data class KeyPair(val privateKey: String, val publicKey: String)

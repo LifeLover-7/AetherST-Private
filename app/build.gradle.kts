@@ -14,88 +14,123 @@ plugins {
 }
 
 run {
-  // 1. Bundle and pin the Android sing-box executable to v1.14.4.
-  // A size-only check is unsafe: an older executable >1 MiB can silently survive an app update.
-  val jniDir = File(projectDir, "src/main/jniLibs/arm64-v8a")
-  jniDir.mkdirs()
-  val targetSo = File(jniDir, "libsing-box.so")
-  val androidVersionMarker = File(jniDir, "sing-box.version")
-  val androidBundleIsCurrent = targetSo.isFile && targetSo.length() > 1024 * 1024 &&
-      androidVersionMarker.isFile && androidVersionMarker.readText().trim() == "1.14.4"
-  if (!androidBundleIsCurrent) {
-    targetSo.delete()
-    androidVersionMarker.delete()
-    val tempSo = File(jniDir, "libsing-box.so.tmp")
-    tempSo.delete()
-    try {
-      val url = URI("https://github.com/SagerNet/sing-box/releases/download/v1.14.4/sing-box-1.14.4-android-arm64.tar.gz").toURL()
-      val conn = (url.openConnection() as HttpURLConnection).apply {
-        connectTimeout = 20000
-        readTimeout = 90000
-        instanceFollowRedirects = true
-      }
-      val gz = GZIPInputStream(conn.inputStream)
-      var extracted = false
-      try {
-        val hdr = ByteArray(512)
-        fun readExact(buf: ByteArray, len: Int): Int {
-          var total = 0
-          while (total < len) {
-            val n = gz.read(buf, total, len - total)
-            if (n <= 0) break
-            total += n
-          }
-          return total
+  fun hasValidElfMachine(file: File, expectedMachine: Int): Boolean {
+    if (!file.isFile || file.length() <= 1024 * 1024) return false
+    return try {
+      file.inputStream().use { input ->
+        val hdr = ByteArray(20)
+        var read = 0
+        while (read < hdr.size) {
+          val n = input.read(hdr, read, hdr.size - read)
+          if (n <= 0) break
+          read += n
         }
-        while (readExact(hdr, 512) == 512) {
-          if (hdr.all { it == 0.toByte() }) break
-          val nameEnd = hdr.indexOfFirst { it == 0.toByte() }.let { if (it in 0..100) it else 100 }
-          val entryName = String(hdr, 0, nameEnd, Charsets.UTF_8)
-          val sizeRaw = String(hdr, 124, 12, Charsets.UTF_8).substringBefore('\u0000').trim()
-          val entrySize = sizeRaw.toLongOrNull(8) ?: 0L
-          val typeFlag = hdr[156].toInt().toChar()
-          val isSingBoxExecutable = entryName == "sing-box" || entryName.endsWith("/sing-box")
-          if ((typeFlag == '0' || typeFlag == '\u0000') && isSingBoxExecutable && entrySize > 1024 * 1024) {
-            tempSo.outputStream().use { output ->
-              val buf = ByteArray(32768)
-              var remaining = entrySize
-              while (remaining > 0) {
-                val toRead = minOf(buf.size.toLong(), remaining).toInt()
-                val n = gz.read(buf, 0, toRead)
-                if (n <= 0) throw EOFException("Truncated sing-box tar entry")
-                output.write(buf, 0, n)
-                remaining -= n
-              }
-            }
-            if (tempSo.length() != entrySize) throw IOException("Extracted sing-box size mismatch")
-            tempSo.setReadable(true, false)
-            tempSo.setExecutable(true, false)
-            if (!tempSo.renameTo(targetSo)) throw IOException("Could not install Android sing-box binary")
-            androidVersionMarker.writeText("1.14.4")
-            extracted = true
-            break
-          } else {
-            var skipRem = ((entrySize + 511L) / 512L) * 512L
-            val skipBuf = ByteArray(8192)
-            while (skipRem > 0) {
-              val toRead = minOf(skipBuf.size.toLong(), skipRem).toInt()
-              val n = gz.read(skipBuf, 0, toRead)
-              if (n <= 0) throw EOFException("Truncated sing-box tar archive")
-              skipRem -= n
-            }
-          }
-        }
-      } finally {
-        gz.close()
-        conn.disconnect()
+        if (read < 20) return false
+        val isElf = hdr[0] == 0x7f.toByte() && hdr[1] == 'E'.code.toByte() &&
+            hdr[2] == 'L'.code.toByte() && hdr[3] == 'F'.code.toByte()
+        val machine = (hdr[18].toInt() and 0xFF) or ((hdr[19].toInt() and 0xFF) shl 8)
+        isElf && machine == expectedMachine
       }
-      if (!extracted) throw IOException("The v1.14.4 Android archive did not contain a usable sing-box executable")
-      println("Installed Android sing-box v1.14.4 (${targetSo.length()} bytes)")
-    } catch (e: Exception) {
-      tempSo.delete()
+    } catch (_: Exception) {
+      false
+    }
+  }
+
+  // 1. Bundle and pin Android sing-box executables to v1.14.4 across all supported ABIs.
+  // A size-only check is unsafe: an older or wrong-ABI binary must be rejected via version marker + ELF header.
+  val androidAbiSpecs = listOf(
+    Triple("arm64-v8a", "android-arm64", 183),
+    Triple("armeabi-v7a", "android-arm", 40),
+    Triple("x86_64", "android-amd64", 62),
+  )
+  for ((abi, archSuffix, expectedElfMachine) in androidAbiSpecs) {
+    val jniDir = File(projectDir, "src/main/jniLibs/$abi")
+    jniDir.mkdirs()
+    val targetSo = File(jniDir, "libsing-box.so")
+    val androidVersionMarker = File(jniDir, "sing-box.version")
+    val androidBundleIsCurrent = hasValidElfMachine(targetSo, expectedElfMachine) &&
+        androidVersionMarker.isFile && androidVersionMarker.readText().trim() == "1.14.4"
+    if (!androidBundleIsCurrent) {
       targetSo.delete()
       androidVersionMarker.delete()
-      println("Sing-box v1.14.4 Android bundle FAILED: ${e.message}")
+      val tempSo = File(jniDir, "libsing-box.so.tmp")
+      tempSo.delete()
+      try {
+        val url = URI("https://github.com/SagerNet/sing-box/releases/download/v1.14.4/sing-box-1.14.4-${archSuffix}.tar.gz").toURL()
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+          connectTimeout = 20000
+          readTimeout = 90000
+          instanceFollowRedirects = true
+        }
+        val gz = GZIPInputStream(conn.inputStream)
+        var extracted = false
+        try {
+          val hdr = ByteArray(512)
+          fun readExact(buf: ByteArray, len: Int): Int {
+            var total = 0
+            while (total < len) {
+              val n = gz.read(buf, total, len - total)
+              if (n <= 0) break
+              total += n
+            }
+            return total
+          }
+          while (readExact(hdr, 512) == 512) {
+            if (hdr.all { it == 0.toByte() }) break
+            val nameEnd = hdr.indexOfFirst { it == 0.toByte() }.let { if (it in 0..100) it else 100 }
+            val entryName = String(hdr, 0, nameEnd, Charsets.UTF_8)
+            val sizeRaw = String(hdr, 124, 12, Charsets.UTF_8).substringBefore('\u0000').trim()
+            val entrySize = sizeRaw.toLongOrNull(8) ?: 0L
+            val typeFlag = hdr[156].toInt().toChar()
+            val isSingBoxExecutable = entryName == "sing-box" || entryName.endsWith("/sing-box")
+            if ((typeFlag == '0' || typeFlag == '\u0000') && isSingBoxExecutable && entrySize > 1024 * 1024) {
+              tempSo.outputStream().use { output ->
+                val buf = ByteArray(32768)
+                var remaining = entrySize
+                while (remaining > 0) {
+                  val toRead = minOf(buf.size.toLong(), remaining).toInt()
+                  val n = gz.read(buf, 0, toRead)
+                  if (n <= 0) throw EOFException("Truncated sing-box tar entry for $abi")
+                  output.write(buf, 0, n)
+                  remaining -= n
+                }
+              }
+              if (tempSo.length() != entrySize) throw IOException("Extracted sing-box size mismatch for $abi")
+              if (!hasValidElfMachine(tempSo, expectedElfMachine)) {
+                throw IOException("Extracted sing-box ELF machine mismatch for $abi (expected e_machine=$expectedElfMachine)")
+              }
+              tempSo.setReadable(true, false)
+              tempSo.setExecutable(true, false)
+              if (!tempSo.renameTo(targetSo)) throw IOException("Could not install Android sing-box binary for $abi")
+              androidVersionMarker.writeText("1.14.4")
+              extracted = true
+              break
+            } else {
+              var skipRem = ((entrySize + 511L) / 512L) * 512L
+              val skipBuf = ByteArray(8192)
+              while (skipRem > 0) {
+                val toRead = minOf(skipBuf.size.toLong(), skipRem).toInt()
+                val n = gz.read(skipBuf, 0, toRead)
+                if (n <= 0) throw EOFException("Truncated sing-box tar archive for $abi")
+                skipRem -= n
+              }
+            }
+          }
+        } finally {
+          gz.close()
+          conn.disconnect()
+        }
+        if (!extracted) throw IOException("The v1.14.4 Android archive for $abi did not contain a usable sing-box executable")
+        println("Installed Android sing-box v1.14.4 for $abi (${targetSo.length()} bytes)")
+      } catch (e: Exception) {
+        tempSo.delete()
+        targetSo.delete()
+        androidVersionMarker.delete()
+        if (System.getenv("CI") == "true") {
+          throw GradleException("Sing-box v1.14.4 Android bundle FAILED for $abi: ${e.message}", e)
+        }
+        println("Sing-box v1.14.4 Android bundle FAILED for $abi: ${e.message}")
+      }
     }
   }
 
@@ -160,16 +195,16 @@ android {
 
   defaultConfig {
     applicationId = "io.github.immaghzbad.aetherst"
-    minSdk = 26
+    minSdk = 24
     targetSdk = 35
-    versionCode = 33
-    versionName = "2.4.4"
+    versionCode = 34
+    versionName = "2.5.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
     externalNativeBuild {
       ndkBuild {
-        abiFilters("arm64-v8a")
+        abiFilters("arm64-v8a", "armeabi-v7a", "x86_64")
       }
     }
   }
@@ -216,7 +251,7 @@ android {
     abi {
       isEnable = true
       reset()
-      include("arm64-v8a")
+      include("arm64-v8a", "armeabi-v7a", "x86_64")
       isUniversalApk = true
     }
   }

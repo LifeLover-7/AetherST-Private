@@ -21,7 +21,6 @@ import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 import java.security.SecureRandom
-import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
@@ -1450,7 +1449,7 @@ class WireGuardExitTunnel(
             val clientId = Regex(""""client_id"\s*:\s*"([^"]+)"""").find(resp)?.groupValues?.get(1) ?: "AAAA"
             val reserved = mutableListOf(0, 0, 0)
             runCatching {
-                val b = Base64.getDecoder().decode(clientId)
+                val b = WireGuardCrypto.decodeBase64(clientId)
                 if (b.size >= 3) {
                     reserved[0] = b[0].toInt() and 0xFF
                     reserved[1] = b[1].toInt() and 0xFF
@@ -1533,7 +1532,7 @@ class WireGuardExitTunnel(
                         if (v.isNotBlank()) {
                             clientId = v
                             runCatching {
-                                val bytes = Base64.getDecoder().decode(v)
+                                val bytes = WireGuardCrypto.decodeBase64(v)
                                 if (bytes.size >= 3) {
                                     reservedList[0] = bytes[0].toInt() and 0xFF
                                     reservedList[1] = bytes[1].toInt() and 0xFF
@@ -1686,7 +1685,7 @@ class WireGuardExitTunnel(
 
                     val requestText = "GET /cdn-cgi/trace HTTP/1.1\r\n" +
                         "Host: $host\r\n" +
-                        "User-Agent: AetherST/2.4.4 (exit-check)\r\n" +
+                        "User-Agent: AetherST/2.5.0 (exit-check)\r\n" +
                         "Accept: text/plain\r\n" +
                         "Connection: close\r\n\r\n"
                     ssl.outputStream.write(requestText.toByteArray(Charsets.US_ASCII))

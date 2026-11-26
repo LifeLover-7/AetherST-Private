@@ -77,7 +77,7 @@ if (!isAndroidDisabled) {
         namespace = "io.github.immaghzbad.aetherst.shared"
         compileSdk = 36
         defaultConfig {
-            minSdk = 26
+            minSdk = 24
         }
         compileOptions {
             sourceCompatibility = JavaVersion.VERSION_11
@@ -177,7 +177,7 @@ compose.desktop {
         nativeDistributions {
             targetFormats(org.jetbrains.compose.desktop.application.dsl.TargetFormat.Msi, org.jetbrains.compose.desktop.application.dsl.TargetFormat.Exe)
             packageName = "AetherST-Tunnel"
-            packageVersion = "2.2.0"
+            packageVersion = "2.5.0"
             vendor = "ImMaghzBad"
             description = "AetherST High-Performance Proxy Tunnel"
 

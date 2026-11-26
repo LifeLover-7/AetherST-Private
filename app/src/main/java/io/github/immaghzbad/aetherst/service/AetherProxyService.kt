@@ -40,7 +40,7 @@ class AetherProxyService : Service() {
 
         fun startProxy(context: Context): Boolean = runCatching {
             val intent = Intent(context, AetherProxyService::class.java).apply { action = ACTION_START }
-            context.startForegroundService(intent)
+            androidx.core.content.ContextCompat.startForegroundService(context, intent)
             true
         }.getOrElse {
             LogRepository.e("[ProxyService] Start failed: ${it.localizedMessage}")
@@ -66,7 +66,7 @@ class AetherProxyService : Service() {
                 putExtra(EXTRA_STOP_CALLER, caller)
                 putExtra(EXTRA_STOP_REASON, reason)
             }
-            context.startForegroundService(intent)
+            androidx.core.content.ContextCompat.startForegroundService(context, intent)
             true
         }.getOrElse {
             LogRepository.e("[ProxyService] Restart failed: ${it.localizedMessage}")
