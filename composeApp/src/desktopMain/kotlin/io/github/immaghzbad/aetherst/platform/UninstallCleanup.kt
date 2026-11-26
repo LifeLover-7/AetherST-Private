@@ -42,10 +42,31 @@ object UninstallCleanup {
         return installDir == null && appDataDir.exists() && appDataDir.listFiles()?.isNotEmpty() == true
     }
 
-    fun cleanAllData(): Boolean {
+    internal fun cleanAllData(targetDir: File = appDataDir): Boolean {
         return try {
-            if (appDataDir.exists()) {
-                appDataDir.walkBottomUp().forEach { it.delete() }
+            if (targetDir.exists()) {
+                val protectedRecoveryNames = setOf(
+                    "killswitch-state.json",
+                    "killswitch-state.json.tmp",
+                    "tun-state.json",
+                    "tun-state.json.tmp",
+                    "killswitch-disable.ps1",
+                    "tun-cleanup.ps1",
+                    "recover-elevated.ps1"
+                )
+                val hasUnhealedState =
+                    io.github.immaghzbad.aetherst.shared.core.DesktopKillSwitch.hasPersistedState(targetDir) ||
+                        File(targetDir, "tun-state.json").isFile ||
+                        File(targetDir, "tun-state.json.tmp").isFile
+                if (hasUnhealedState) {
+                    targetDir.walkBottomUp().forEach { f ->
+                        if (f != targetDir && f.name !in protectedRecoveryNames && f.isFile) {
+                            runCatching { f.delete() }
+                        }
+                    }
+                    return false
+                }
+                targetDir.walkBottomUp().forEach { it.delete() }
             }
             true
         } catch (_: Exception) {
@@ -67,11 +88,14 @@ object UninstallCleanup {
     fun performManualCleanup(): Boolean {
         val stopped = try {
             val ctrl = io.github.immaghzbad.aetherst.shared.core.ConnectionController.getImpl(PlatformContext())
-            ctrl.stop()
+            ctrl.stopBlocking(6000L)
             true
         } catch (_: Exception) { false }
 
-        Thread.sleep(500)
+        val healed = runCatching { io.github.immaghzbad.aetherst.shared.core.NetworkHealer.heal() }.getOrDefault(false)
+        if (!healed) {
+            return false
+        }
         val cleaned = cleanAllData()
 
         if (cleaned && stopped) {

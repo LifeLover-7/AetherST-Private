@@ -21,7 +21,8 @@ class AetherProcessRunner(private val context: PlatformContext) {
     private var runnerJob: Job? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val currentAttemptId = AtomicLong(0)
-    private var goolOuterValidated = false
+    @Volatile private var goolOuterValidated = false
+    @Volatile private var mimOuterValidated = false
     private var lastBindAddress: String = "127.0.0.1:2020"
 
     private val _connectionStatus = MutableStateFlow(ConnectionStatus.STOPPED)
@@ -33,6 +34,7 @@ class AetherProcessRunner(private val context: PlatformContext) {
         LogRepository.currentCoreLogLevel = config.coreLogLevel
         val attemptId = currentAttemptId.incrementAndGet()
         goolOuterValidated = false
+        mimOuterValidated = false
         updateState(ConnectionStatus.STARTING, attemptId)
         runnerJob = scope.launch {
             var retryCount = 0
@@ -75,6 +77,324 @@ class AetherProcessRunner(private val context: PlatformContext) {
         }
     }
 
+    internal fun buildCommandAndEnv(config: AetherConfig, bindAddress: String, binaryPath: String, workDir: java.io.File): Pair<List<String>, Map<String, String>> {
+        val command = mutableListOf(binaryPath, "--bind", bindAddress)
+        val mimActive = config.protocol == AetherProtocol.MIM || config.mimEnabled
+
+        when (config.protocol) {
+            AetherProtocol.MASQUE -> command.add("--masque")
+            AetherProtocol.WG -> command.add("--wg")
+            AetherProtocol.GOOL -> {}
+            AetherProtocol.MIM -> command.add("--mim")
+            AetherProtocol.ZERO_TRUST -> {}
+        }
+
+        val effectiveNoise = if ((config.protocol == AetherProtocol.GOOL || config.exitNodeMode == ExitNodeMode.CUSTOM_WG) && config.noise == AetherNoise.OFF) {
+            AetherNoise.BALANCED.rawValue
+        } else {
+            config.noise.rawValue
+        }
+
+        val effectiveScanCli = config.scanMode.cliValue()
+        command.add("--scan")
+        command.add(effectiveScanCli)
+        command.add("--noize")
+        command.add(effectiveNoise)
+
+        val httpBindHost = bindAddress.substringBefore(':')
+        val actualHttpPort = config.httpPort.ifBlank { "2021" }
+        val forceHttpProxy = config.httpProxyEnabled || config.exitNodeMode != ExitNodeMode.DIRECT
+        if (forceHttpProxy) {
+            command.add("--http-proxy")
+            command.add("$httpBindHost:$actualHttpPort")
+        }
+
+        val routingFile = writeRoutingFile(config)
+        if (routingFile != null) {
+            command.add("--routes")
+            command.add(routingFile.absolutePath)
+        }
+
+        if (config.protocol == AetherProtocol.ZERO_TRUST) {
+            if (config.teamName.isNotEmpty()) {
+                command.add("--team")
+                command.add(config.teamName)
+            }
+            when {
+                config.accessToken.isNotEmpty() -> {
+                    command.add("--access-token")
+                    command.add(config.accessToken)
+                }
+                config.accessId.isNotEmpty() || config.accessSecret.isNotEmpty() -> {
+                    command.add("--access-id")
+                    command.add(config.accessId)
+                    command.add("--access-secret")
+                    command.add(config.accessSecret)
+                }
+                config.accessEmail.isNotEmpty() -> {
+                    command.add("--access-email")
+                    command.add(config.accessEmail)
+                }
+            }
+            if (config.useGateway) command.add("--gateway")
+        }
+
+        val effectiveIp = if ((config.protocol == AetherProtocol.GOOL || mimActive || config.exitNodeMode == ExitNodeMode.CUSTOM_WG) && config.ipMode == AetherIpMode.AUTO) {
+            AetherIpMode.IPV4
+        } else {
+            config.effectiveIpMode()
+        }
+        command.add(when (effectiveIp) {
+            AetherIpMode.IPV4 -> "-4"
+            AetherIpMode.IPV6 -> "-6"
+            else -> "--dual"
+        })
+
+        val isMasqueBased = config.protocol == AetherProtocol.MASQUE || mimActive || config.protocol == AetherProtocol.ZERO_TRUST || (config.protocol == AetherProtocol.GOOL && !config.goolClassic)
+        if (isMasqueBased) {
+            when (config.effectiveHttpVersion()) {
+                MasqueHttpVersion.H2 -> command.add("--h2")
+                MasqueHttpVersion.H1 -> {
+                    command.add("--no-h2")
+                    command.add("--no-quic-v2")
+                }
+                MasqueHttpVersion.H3 -> command.add("--h3")
+                MasqueHttpVersion.AUTO -> {
+                    if (config.h2Mode) command.add("--h2")
+                }
+            }
+            if (config.echEnabled) {
+                command.add("--ech")
+                command.add("auto")
+            }
+            if (config.h2Fragment) {
+                command.add("--fragment")
+                command.add("--fragment-size")
+                command.add(config.fragmentSize.ifBlank { "30-60" })
+                command.add("--fragment-delay")
+                command.add(config.fragmentDelay.ifBlank { "5-15" })
+            }
+            val effectiveSni = if (config.masqueSni.isNotBlank()) {
+                config.masqueSni.trim()
+            } else if (config.protocol != AetherProtocol.ZERO_TRUST) {
+                "consumer-masque.cloudflareclient.com"
+            } else {
+                ""
+            }
+            if (effectiveSni.isNotBlank()) {
+                command.add("--masque-sni")
+                command.add(effectiveSni)
+            }
+        }
+
+        val hasMimManual = config.mimOuter.isNotBlank() || config.mimInner.isNotBlank()
+        if (mimActive) {
+            if (config.protocol != AetherProtocol.MIM) {
+                command.add("--mim")
+            }
+            if (config.mimOuter.isNotBlank()) {
+                command.add("--mim-outer")
+                command.add(config.mimOuter.trim())
+            }
+            if (config.mimInner.isNotBlank()) {
+                command.add("--mim-inner")
+                command.add(config.mimInner.trim())
+            }
+            if (config.mimScan && !hasMimManual) {
+                command.add("--mim-scan")
+            }
+        }
+
+        if (config.noDataCheck) {
+            command.add("--no-data-check")
+        } else if (config.exitNodeMode == ExitNodeMode.DIRECT && config.goolNeighborEgress && !config.isTorActive() && !config.isPsiphonActive()) {
+            command.add("--exit-loc")
+            command.add("!IR")
+        }
+        if (config.quickReconnect) command.add("--quick-reconnect") else command.add("--no-quick-reconnect")
+
+        val wiwOuter = if (config.protocol == AetherProtocol.GOOL) config.wiwOuter.trim().ifEmpty { config.peer.trim() } else ""
+        val wiwInner = if (config.protocol == AetherProtocol.GOOL) config.wiwInner.trim().ifEmpty { config.wgPeer.trim() } else ""
+        val hasWiwManual = wiwOuter.isNotEmpty() || wiwInner.isNotEmpty()
+
+        when (config.protocol) {
+            AetherProtocol.GOOL -> {
+                if (config.goolClassic) {
+                    command.add("--gool-classic")
+                    if (wiwOuter.isNotEmpty()) {
+                        command.add("--wiw-outer")
+                        command.add(wiwOuter)
+                    }
+                    if (wiwInner.isNotEmpty()) {
+                        command.add("--wiw-inner")
+                        command.add(wiwInner)
+                    }
+                    if (config.wiwScan && !hasWiwManual) {
+                        command.add("--wiw-scan")
+                    }
+                } else {
+                    command.add("--gool")
+                    if (wiwOuter.isNotEmpty()) {
+                        command.add("--peer")
+                        command.add(wiwOuter)
+                    }
+                    if (wiwInner.isNotEmpty()) {
+                        command.add("--gool-peer")
+                        command.add(wiwInner)
+                    }
+                }
+            }
+            AetherProtocol.WG -> {
+                val wgPeer = config.wgPeer.trim().ifEmpty { config.peer.trim() }
+                if (wgPeer.isNotEmpty()) {
+                    command.add("--peer")
+                    command.add(wgPeer)
+                }
+            }
+            else -> {
+                val peer = config.peer.trim()
+                if (peer.isNotEmpty()) {
+                    command.add("--peer")
+                    command.add(peer)
+                }
+            }
+        }
+
+        if (config.protocol == AetherProtocol.WG || config.protocol == AetherProtocol.GOOL) {
+            command.add("--keepalive")
+            command.add(if (config.keepaliveEnabled) config.keepalive.toString() else "0")
+        }
+        if (config.tlsGroups.isNotEmpty()) {
+            command.add("--tls-groups")
+            command.add(config.tlsGroups)
+        }
+        command.add("--validate-secs")
+        command.add(config.validateSecs.toString())
+        command.add("--reconnect-secs")
+        command.add(config.reconnectSecs.toString())
+        if (config.noProfileRetry) command.add("--no-profile-retry")
+        if (config.dnsEnabled && config.dnsList.isNotEmpty()) {
+            command.add("--dns")
+            command.add(config.dnsList)
+        }
+
+        val logLevelArg = if (config.coreLogLevel == AetherLogLevel.DEBUG) "debug" else "info"
+        command.add("--log-level")
+        command.add(logLevelArg)
+
+        val env = mutableMapOf<String, String>()
+        env["AETHER_PROTOCOL"] = if (mimActive) "mim" else config.protocol.rawValue
+        env["AETHER_NOIZE"] = effectiveNoise
+        env["AETHER_SCAN"] = effectiveScanCli
+        env["AETHER_IP"] = effectiveIp.cliEnvValue()
+        env["AETHER_SOCKS"] = bindAddress
+        env["AETHER_LOG_LEVEL"] = logLevelArg
+        env["AETHER_PERF_PROFILE"] = config.perfProfile.rawValue
+        if (routingFile != null) {
+            env["AETHER_ROUTES_FILE"] = routingFile.absolutePath
+        }
+        if (isMasqueBased) {
+            when (config.effectiveHttpVersion()) {
+                MasqueHttpVersion.H2 -> env["AETHER_MASQUE_HTTP2"] = "1"
+                MasqueHttpVersion.H1 -> {
+                    env["AETHER_MASQUE_HTTP2"] = "0"
+                    env["AETHER_QUIC_V2"] = "0"
+                }
+                MasqueHttpVersion.H3 -> {
+                    env["AETHER_MASQUE_HTTP2"] = "0"
+                    env["AETHER_QUIC_V2"] = "1"
+                }
+                MasqueHttpVersion.AUTO -> {
+                    if (config.h2Mode) env["AETHER_MASQUE_HTTP2"] = "1"
+                }
+            }
+            if (config.echEnabled) env["AETHER_ECH"] = "auto"
+            if (config.h2Fragment) {
+                env["AETHER_MASQUE_H2_FRAGMENT"] = "1"
+                env["AETHER_MASQUE_H2_FRAGMENT_SIZE"] = config.fragmentSize.ifBlank { "30-60" }
+                env["AETHER_MASQUE_H2_FRAGMENT_DELAY"] = config.fragmentDelay.ifBlank { "5-15" }
+            }
+            val effectiveSni = if (config.masqueSni.isNotBlank()) {
+                config.masqueSni.trim()
+            } else if (config.protocol != AetherProtocol.ZERO_TRUST) {
+                "consumer-masque.cloudflareclient.com"
+            } else {
+                ""
+            }
+            if (effectiveSni.isNotBlank()) {
+                env["AETHER_MASQUE_SNI"] = effectiveSni
+            }
+        }
+        if (mimActive) {
+            if (config.mimOuter.isNotBlank()) env["AETHER_MIM_OUTER_PEER"] = config.mimOuter.trim()
+            if (config.mimInner.isNotBlank()) env["AETHER_MIM_INNER_PEER"] = config.mimInner.trim()
+            if (config.mimScan && !hasMimManual) env["AETHER_MIM_PEERS"] = "auto"
+        }
+        if (forceHttpProxy) env["AETHER_HTTP_PROXY"] = "$httpBindHost:$actualHttpPort"
+        if (config.noDataCheck) {
+            env["AETHER_MASQUE_NO_DATA_CHECK"] = "1"
+        } else if (config.exitNodeMode == ExitNodeMode.DIRECT && config.goolNeighborEgress && !config.isTorActive() && !config.isPsiphonActive()) {
+            env["AETHER_EXIT_LOC"] = "!IR"
+        }
+        env["AETHER_QUICK_RECONNECT"] = if (config.quickReconnect) "1" else "0"
+
+        when (config.protocol) {
+            AetherProtocol.GOOL -> {
+                if (config.goolClassic) {
+                    env["AETHER_GOOL_MODE"] = "classic"
+                    if (wiwOuter.isNotEmpty()) env["AETHER_WIW_OUTER_PEER"] = wiwOuter
+                    if (wiwInner.isNotEmpty()) env["AETHER_WIW_INNER_PEER"] = wiwInner
+                    if (config.wiwScan && !hasWiwManual) env["AETHER_WIW_PEERS"] = "auto"
+                } else {
+                    if (wiwOuter.isNotEmpty()) env["AETHER_PEER"] = wiwOuter
+                    if (wiwInner.isNotEmpty()) env["AETHER_GOOL_INNER"] = wiwInner
+                }
+            }
+            AetherProtocol.WG -> {
+                val wgPeer = config.wgPeer.trim().ifEmpty { config.peer.trim() }
+                if (wgPeer.isNotEmpty()) {
+                    env["AETHER_WG_PEER"] = wgPeer
+                    env["AETHER_PEER"] = wgPeer
+                }
+            }
+            else -> {
+                if (config.peer.isNotEmpty()) env["AETHER_PEER"] = config.peer
+            }
+        }
+
+        env["AETHER_WG_KEEPALIVE"] = if (config.keepaliveEnabled) config.keepalive.toString() else "0"
+        env["AETHER_WG_ENDPOINT_COOLDOWN_SECS"] = config.wgEndpointCooldownSecs.toString()
+        env["AETHER_MASQUE_VALIDATE_SECS"] = config.validateSecs.toString()
+        env["AETHER_WG_VALIDATE_SECS"] = config.validateSecs.toString()
+        env["AETHER_MASQUE_RECONNECT_SECS"] = config.reconnectSecs.toString()
+        env["AETHER_WG_RECONNECT_SECS"] = config.reconnectSecs.toString()
+        if (config.noProfileRetry) env["AETHER_WG_NO_PROFILE_RETRY"] = "1"
+        if (config.tlsGroups.isNotEmpty()) env["AETHER_TLS_GROUPS"] = config.tlsGroups
+        if (config.masqueMtu > 0) env["AETHER_MASQUE_MTU"] = config.masqueMtu.toString()
+        if (config.netstackTcpRx > 0) env["AETHER_NETSTACK_TCP_RX"] = config.netstackTcpRx.toString()
+        if (config.netstackTcpTx > 0) env["AETHER_NETSTACK_TCP_TX"] = config.netstackTcpTx.toString()
+        if (config.protocol == AetherProtocol.ZERO_TRUST) {
+            if (config.teamName.isNotEmpty()) env["AETHER_TEAM"] = config.teamName
+            when {
+                config.accessToken.isNotEmpty() -> env["AETHER_ACCESS_TOKEN"] = config.accessToken
+                config.accessId.isNotEmpty() || config.accessSecret.isNotEmpty() -> {
+                    env["AETHER_ACCESS_ID"] = config.accessId
+                    env["AETHER_ACCESS_SECRET"] = config.accessSecret
+                    env["AETHER_ACCESS_CLIENT_ID"] = config.accessId
+                    env["AETHER_ACCESS_CLIENT_SECRET"] = config.accessSecret
+                }
+                config.accessEmail.isNotEmpty() -> env["AETHER_ACCESS_EMAIL"] = config.accessEmail
+            }
+            if (config.useGateway) env["AETHER_GATEWAY"] = "1"
+        }
+        if (config.dnsEnabled && config.dnsList.isNotEmpty()) env["AETHER_DNS"] = config.dnsList
+        if (config.upstreamProxyEnabled && config.upstreamProxy.isNotEmpty()) env["AETHER_UPSTREAM"] = config.upstreamProxy
+        env["AETHER_ROUTE_SNIFF"] = if (config.routeSniffing) "1" else "0"
+        env["AETHER_ROUTE_SNIFF_MS"] = config.sniffingTimeoutMs.toString()
+        env["AETHER_REPROVISION"] = if (config.reprovision) "1" else "0"
+        return command to env
+    }
+
     private suspend fun runBinary(config: AetherConfig, attemptId: Long, bindAddress: String, onCodeRequired: () -> Unit, inputProvider: suspend () -> String): Boolean = coroutineScope {
         val proc = PlatformProcess()
         try {
@@ -82,310 +402,8 @@ class AetherProcessRunner(private val context: PlatformContext) {
             val workDir = java.io.File(systemUtils.getFilesDir())
             cleanupCustomWireGuardArtifacts(config, workDir)
 
-            val command = mutableListOf(binaryPath, "--bind", bindAddress)
-
-            when (config.protocol) {
-                AetherProtocol.MASQUE -> command.add("--masque")
-                AetherProtocol.WG -> command.add("--wg")
-                AetherProtocol.GOOL -> {}
-                AetherProtocol.MIM -> command.add("--mim")
-                AetherProtocol.ZERO_TRUST -> {}
-            }
-
-            val effectiveNoise = if ((config.protocol == AetherProtocol.GOOL || config.exitNodeMode == ExitNodeMode.CUSTOM_WG) && config.noise == AetherNoise.OFF) {
-                AetherNoise.BALANCED.rawValue
-            } else {
-                config.noise.rawValue
-            }
-
-            command.add("--scan")
-            command.add(config.scanMode.rawValue)
-            command.add("--noize")
-            command.add(effectiveNoise)
-
-            val httpBindHost = bindAddress.substringBefore(':')
-            val actualHttpPort = config.httpPort.ifBlank { "2021" }
-            val forceHttpProxy = config.httpProxyEnabled || config.exitNodeMode != ExitNodeMode.DIRECT
-            if (forceHttpProxy) {
-                command.add("--http-proxy")
-                command.add("$httpBindHost:$actualHttpPort")
-            }
-
-            val routingFile = writeRoutingFile(config)
-            if (routingFile != null) {
-                command.add("--routes")
-                command.add(routingFile.absolutePath)
-            }
-
-            if (config.protocol == AetherProtocol.ZERO_TRUST) {
-                if (config.teamName.isNotEmpty()) {
-                    command.add("--team")
-                    command.add(config.teamName)
-                }
-                when {
-                    config.accessToken.isNotEmpty() -> {
-                        command.add("--access-token")
-                        command.add(config.accessToken)
-                    }
-                    config.accessId.isNotEmpty() || config.accessSecret.isNotEmpty() -> {
-                        command.add("--access-id")
-                        command.add(config.accessId)
-                        command.add("--access-secret")
-                        command.add(config.accessSecret)
-                    }
-                    config.accessEmail.isNotEmpty() -> {
-                        command.add("--access-email")
-                        command.add(config.accessEmail)
-                    }
-                }
-                if (config.useGateway) command.add("--gateway")
-            }
-
-            val effectiveIp = config.effectiveIpMode()
-            command.add(when (effectiveIp) {
-                AetherIpMode.IPV4 -> "-4"
-                AetherIpMode.IPV6 -> "-6"
-                else -> "--dual"
-            })
-
-            val isMasqueBased = config.protocol == AetherProtocol.MASQUE || config.protocol == AetherProtocol.MIM || config.protocol == AetherProtocol.ZERO_TRUST || (config.protocol == AetherProtocol.GOOL && !config.goolClassic) || config.mimEnabled
-            if (isMasqueBased) {
-                when (config.effectiveHttpVersion()) {
-                    MasqueHttpVersion.H2 -> {
-                        command.add("--h2")
-                    }
-                    MasqueHttpVersion.H1 -> {
-                        command.add("--no-h2")
-                        command.add("--no-quic-v2")
-                    }
-                    MasqueHttpVersion.H3 -> {}
-                    MasqueHttpVersion.AUTO -> {
-                        if (config.h2Mode) command.add("--h2")
-                    }
-                }
-                if (config.echEnabled) {
-                    command.add("--ech")
-                    command.add("auto")
-                }
-                if (config.h2Fragment) {
-                    command.add("--fragment")
-                    command.add("--fragment-size")
-                    command.add(config.fragmentSize.ifBlank { "30-60" })
-                    command.add("--fragment-delay")
-                    command.add(config.fragmentDelay.ifBlank { "5-15" })
-                }
-                val effectiveSni = if (config.masqueSni.isNotBlank()) {
-                    config.masqueSni.trim()
-                } else if (config.protocol != AetherProtocol.ZERO_TRUST) {
-                    "consumer-masque.cloudflareclient.com"
-                } else {
-                    ""
-                }
-                if (effectiveSni.isNotBlank()) {
-                    command.add("--masque-sni")
-                    command.add(effectiveSni)
-                }
-            }
-
-            val mimActive = config.protocol == AetherProtocol.MIM || config.mimEnabled
-            if (mimActive) {
-                if (config.protocol != AetherProtocol.MIM) {
-                    command.add("--mim")
-                }
-                if (config.mimOuter.isNotBlank()) {
-                    command.add("--mim-outer")
-                    command.add(config.mimOuter.trim())
-                }
-                if (config.mimInner.isNotBlank()) {
-                    command.add("--mim-inner")
-                    command.add(config.mimInner.trim())
-                }
-                if (config.mimScan) {
-                    command.add("--mim-scan")
-                }
-            }
-
-            if (config.noDataCheck) command.add("--no-data-check")
-            if (config.quickReconnect) command.add("--quick-reconnect") else command.add("--no-quick-reconnect")
-
-            val wiwOuter = if (config.protocol == AetherProtocol.GOOL) config.wiwOuter.trim().ifEmpty { config.peer.trim() } else ""
-            val wiwInner = if (config.protocol == AetherProtocol.GOOL) config.wiwInner.trim().ifEmpty { config.wgPeer.trim() } else ""
-
-            when (config.protocol) {
-                AetherProtocol.GOOL -> {
-                    if (config.goolClassic) {
-                        command.add("--gool-classic")
-                        if (wiwOuter.isNotEmpty()) {
-                            command.add("--wiw-outer")
-                            command.add(wiwOuter)
-                        }
-                        if (wiwInner.isNotEmpty()) {
-                            command.add("--wiw-inner")
-                            command.add(wiwInner)
-                        }
-                        if (config.wiwScan) {
-                            command.add("--wiw-scan")
-                        }
-                    } else {
-                        command.add("--gool")
-                        if (wiwOuter.isNotEmpty()) {
-                            command.add("--peer")
-                            command.add(wiwOuter)
-                        }
-                        if (wiwInner.isNotEmpty()) {
-                            command.add("--gool-peer")
-                            command.add(wiwInner)
-                        }
-                    }
-                }
-                AetherProtocol.WG -> {
-                    val wgPeer = config.wgPeer.trim().ifEmpty { config.peer.trim() }
-                    if (wgPeer.isNotEmpty()) {
-                        command.add("--peer")
-                        command.add(wgPeer)
-                    }
-                }
-                else -> {
-                    val peer = config.peer.trim()
-                    if (peer.isNotEmpty()) {
-                        command.add("--peer")
-                        command.add(peer)
-                    }
-                }
-            }
-
-            if (config.protocol == AetherProtocol.WG || config.protocol == AetherProtocol.GOOL) {
-                command.add("--keepalive")
-                command.add(if (config.keepaliveEnabled) config.keepalive.toString() else "0")
-            }
-            if (config.tlsGroups.isNotEmpty()) {
-                command.add("--tls-groups")
-                command.add(config.tlsGroups)
-            }
-            command.add("--validate-secs")
-            command.add(config.validateSecs.toString())
-            command.add("--reconnect-secs")
-            command.add(config.reconnectSecs.toString())
-            if (config.noProfileRetry) command.add("--no-profile-retry")
-            if (config.dnsEnabled && config.dnsList.isNotEmpty()) {
-                command.add("--dns")
-                command.add(config.dnsList)
-            }
-
-            val logLevelArg = if (config.coreLogLevel == AetherLogLevel.DEBUG) "debug" else "info"
-            command.add("--log-level")
-            command.add(logLevelArg)
-
-            val env = mutableMapOf<String, String>()
-            env["AETHER_PROTOCOL"] = config.protocol.rawValue
-            env["AETHER_NOIZE"] = effectiveNoise
-            env["AETHER_SCAN"] = config.scanMode.rawValue
-            env["AETHER_IP"] = config.effectiveIpMode().rawValue
-            env["AETHER_SOCKS"] = bindAddress
-            env["AETHER_LOG_LEVEL"] = logLevelArg
-            env["AETHER_PERF_PROFILE"] = config.perfProfile.rawValue
-            if (routingFile != null) {
-                env["AETHER_ROUTES_FILE"] = routingFile.absolutePath
-            }
-            if (isMasqueBased) {
-                when (config.effectiveHttpVersion()) {
-                    MasqueHttpVersion.H2 -> {
-                        env["AETHER_MASQUE_HTTP2"] = "1"
-                    }
-                    MasqueHttpVersion.H1 -> {
-                        env["AETHER_MASQUE_HTTP2"] = "0"
-                        env["AETHER_QUIC_V2"] = "0"
-                    }
-                    MasqueHttpVersion.H3 -> {
-                        env["AETHER_MASQUE_HTTP2"] = "0"
-                        env["AETHER_QUIC_V2"] = "1"
-                    }
-                    MasqueHttpVersion.AUTO -> {
-                        if (config.h2Mode) env["AETHER_MASQUE_HTTP2"] = "1"
-                    }
-                }
-                if (config.echEnabled) env["AETHER_ECH"] = "auto"
-                if (config.h2Fragment) {
-                    env["AETHER_MASQUE_H2_FRAGMENT"] = "1"
-                    env["AETHER_MASQUE_H2_FRAGMENT_SIZE"] = config.fragmentSize.ifBlank { "30-60" }
-                    env["AETHER_MASQUE_H2_FRAGMENT_DELAY"] = config.fragmentDelay.ifBlank { "5-15" }
-                }
-                val effectiveSni = if (config.masqueSni.isNotBlank()) {
-                    config.masqueSni.trim()
-                } else if (config.protocol != AetherProtocol.ZERO_TRUST) {
-                    "consumer-masque.cloudflareclient.com"
-                } else {
-                    ""
-                }
-                if (effectiveSni.isNotBlank()) {
-                    env["AETHER_MASQUE_SNI"] = effectiveSni
-                }
-            }
-            if (config.mimEnabled) {
-                env["AETHER_MIM"] = "1"
-                if (config.mimOuter.isNotBlank()) env["AETHER_MIM_OUTER_PEER"] = config.mimOuter.trim()
-                if (config.mimInner.isNotBlank()) env["AETHER_MIM_INNER_PEER"] = config.mimInner.trim()
-            }
-            if (forceHttpProxy) env["AETHER_HTTP_PROXY"] = "$httpBindHost:$actualHttpPort"
-            if (config.noDataCheck) {
-                env["AETHER_MASQUE_NO_DATA_CHECK"] = "1"
-            }
-            env["AETHER_QUICK_RECONNECT"] = if (config.quickReconnect) "1" else "0"
-
-            when (config.protocol) {
-                AetherProtocol.GOOL -> {
-                    if (config.goolClassic) {
-                        env["AETHER_GOOL_MODE"] = "classic"
-                        if (wiwOuter.isNotEmpty()) env["AETHER_WIW_OUTER_PEER"] = wiwOuter
-                        if (wiwInner.isNotEmpty()) env["AETHER_WIW_INNER_PEER"] = wiwInner
-                        if (config.wiwScan) env["AETHER_WIW_PEERS"] = "auto"
-                    } else {
-                        if (wiwOuter.isNotEmpty()) env["AETHER_PEER"] = wiwOuter
-                        if (wiwInner.isNotEmpty()) env["AETHER_GOOL_PEER"] = wiwInner
-                    }
-                }
-                AetherProtocol.WG -> {
-                    val wgPeer = config.wgPeer.trim().ifEmpty { config.peer.trim() }
-                    if (wgPeer.isNotEmpty()) {
-                        env["AETHER_WG_PEER"] = wgPeer
-                        env["AETHER_PEER"] = wgPeer
-                    }
-                }
-                else -> {
-                    if (config.peer.isNotEmpty()) env["AETHER_PEER"] = config.peer
-                }
-            }
-
-            env["AETHER_WG_KEEPALIVE"] = if (config.keepaliveEnabled) config.keepalive.toString() else "0"
-            env["AETHER_WG_ENDPOINT_COOLDOWN_SECS"] = config.wgEndpointCooldownSecs.toString()
-            env["AETHER_MASQUE_VALIDATE_SECS"] = config.validateSecs.toString()
-            env["AETHER_WG_VALIDATE_SECS"] = config.validateSecs.toString()
-            env["AETHER_MASQUE_RECONNECT_SECS"] = config.reconnectSecs.toString()
-            env["AETHER_WG_RECONNECT_SECS"] = config.reconnectSecs.toString()
-            if (config.noProfileRetry) env["AETHER_WG_NO_PROFILE_RETRY"] = "1"
-            if (config.tlsGroups.isNotEmpty()) env["AETHER_TLS_GROUPS"] = config.tlsGroups
-            if (config.masqueMtu > 0) env["AETHER_MASQUE_MTU"] = config.masqueMtu.toString()
-            if (config.netstackTcpRx > 0) env["AETHER_NETSTACK_TCP_RX"] = config.netstackTcpRx.toString()
-            if (config.netstackTcpTx > 0) env["AETHER_NETSTACK_TCP_TX"] = config.netstackTcpTx.toString()
-            if (config.protocol == AetherProtocol.ZERO_TRUST) {
-                if (config.teamName.isNotEmpty()) env["AETHER_TEAM"] = config.teamName
-                when {
-                    config.accessToken.isNotEmpty() -> env["AETHER_ACCESS_TOKEN"] = config.accessToken
-                    config.accessId.isNotEmpty() || config.accessSecret.isNotEmpty() -> {
-                        env["AETHER_ACCESS_ID"] = config.accessId
-                        env["AETHER_ACCESS_SECRET"] = config.accessSecret
-                        env["AETHER_ACCESS_CLIENT_ID"] = config.accessId
-                        env["AETHER_ACCESS_CLIENT_SECRET"] = config.accessSecret
-                    }
-                    config.accessEmail.isNotEmpty() -> env["AETHER_ACCESS_EMAIL"] = config.accessEmail
-                }
-                if (config.useGateway) env["AETHER_GATEWAY"] = "1"
-            }
-            if (config.dnsEnabled && config.dnsList.isNotEmpty()) env["AETHER_DNS"] = config.dnsList
-            if (config.upstreamProxyEnabled && config.upstreamProxy.isNotEmpty()) env["AETHER_UPSTREAM"] = config.upstreamProxy
-            env["AETHER_ROUTE_SNIFF"] = if (config.routeSniffing) "1" else "0"
-            env["AETHER_ROUTE_SNIFF_MS"] = config.sniffingTimeoutMs.toString()
-            env["AETHER_REPROVISION"] = if (config.reprovision) "1" else "0"
+            val (command, env) = buildCommandAndEnv(config, bindAddress, binaryPath, workDir)
+            val effectiveProtocol = if (config.protocol == AetherProtocol.MIM || config.mimEnabled) AetherProtocol.MIM else config.protocol
 
             LogRepository.d("Executing: ${command.joinToString(" ")}")
             if (!proc.start(command, systemUtils.getFilesDir(), env)) {
@@ -404,7 +422,7 @@ class AetherProcessRunner(private val context: PlatformContext) {
             }
             while (isActive && currentAttemptId.get() == attemptId) {
                 val line = proc.readLine() ?: break
-                parseOutputLine(line, attemptId, config.protocol, config.exitNodeMode, onCodeRequired)
+                parseOutputLine(line, attemptId, effectiveProtocol, config.exitNodeMode, onCodeRequired)
             }
             inputJob.cancel()
             val exitCode = proc.waitFor()
@@ -436,7 +454,11 @@ class AetherProcessRunner(private val context: PlatformContext) {
             val country = match.groupValues.getOrNull(2)?.trim()?.uppercase() ?: ""
             val colo = match.groupValues.getOrNull(3)?.trim() ?: ""
             if (ip.isNotEmpty() && country.length == 2 && exitNodeMode == ExitNodeMode.DIRECT) {
-                IpInfoRepository.updateFromExitLine(ip, country, colo)
+                if (country == "IR") {
+                    LogRepository.w("[ExitGuard] Core reported IR egress ($ip); waiting for verified non-IR egress probe.", "ExitGuard")
+                } else {
+                    IpInfoRepository.updateFromExitLine(ip, country, colo)
+                }
             }
         }
 
@@ -455,19 +477,44 @@ class AetherProcessRunner(private val context: PlatformContext) {
         when {
             lower.contains("scanning") || lower.contains("hunting for") -> {
                 goolOuterValidated = false
+                mimOuterValidated = false
                 updateState(ConnectionStatus.STARTING, attemptId)
             }
             lower.contains("validating") || lower.contains("establishing outer") || lower.contains("establishing inner") -> {
                 if (lower.contains("establishing inner") || (lower.contains("inner endpoint") && lower.contains("tunneled through outer"))) {
                     goolOuterValidated = true
+                    mimOuterValidated = true
                 }
                 updateState(ConnectionStatus.VALIDATING, attemptId)
             }
             (protocol == AetherProtocol.MASQUE && (lower.contains("tunnel validated") || lower.contains("connect-ip status: 200") || (lower.contains("exit location") && lower.contains("accepted")) || (lower.contains("socks") && lower.contains("listening")))) ||
-            (protocol == AetherProtocol.MIM && (lower.contains("masque-in-masque ready") || lower.contains("inner masque tunnel established") || lower.contains("masque-in-masque exit:") || lower.contains("mim ready") || lower.contains("mim exit:") || (lower.contains("socks") && lower.contains("listening")) || (lower.contains("exit location") && lower.contains("accepted")))) ||
             (protocol == AetherProtocol.ZERO_TRUST && (lower.contains("tunnel validated") || lower.contains("connect-ip status: 200") || lower.contains("handshake complete") || (lower.contains("socks") && lower.contains("listening")))) ||
             (protocol == AetherProtocol.WG && (lower.contains("wireguard tunnel validated") || lower.contains("handshake complete") || lower.contains("tunnel validated") || (lower.contains("socks") && lower.contains("listening")))) -> {
                 updateState(ConnectionStatus.RUNNING, attemptId)
+            }
+            protocol == AetherProtocol.MIM -> {
+                if (lower.contains("selected masque gateway") ||
+                    lower.contains("trying inner masque edge") ||
+                    lower.contains("establishing outer masque") ||
+                    lower.contains("connect-ip status: 200") ||
+                    lower.contains("connect-ip established") ||
+                    (lower.contains("tunnel validated") && !lower.contains("inner"))
+                ) {
+                    mimOuterValidated = true
+                    updateState(ConnectionStatus.VALIDATING, attemptId)
+                }
+                if (lower.contains("masque-in-masque ready") ||
+                    lower.contains("inner masque tunnel established") ||
+                    lower.contains("masque-in-masque exit:") ||
+                    lower.contains("mim ready") ||
+                    lower.contains("mim exit:") ||
+                    (lower.contains("inner") && lower.contains("tunnel validated")) ||
+                    (mimOuterValidated && !lower.contains("[outer]") && lower.contains("could not read the exit of")) ||
+                    (lower.contains("socks") && lower.contains("listening") && (lower.contains("1819") || lower.contains("2020") || (lastBindAddress.isNotEmpty() && lower.contains(lastBindAddress.lowercase())))) ||
+                    (lower.contains("exit location") && lower.contains("accepted"))
+                ) {
+                    updateState(ConnectionStatus.RUNNING, attemptId)
+                }
             }
             protocol == AetherProtocol.GOOL -> {
                 if (lower.contains("registering the gool") ||
@@ -500,6 +547,7 @@ class AetherProcessRunner(private val context: PlatformContext) {
                 lower.contains("wireguard tunnel exited") || lower.contains("masque tunnel ended") || lower.contains("tunnel exited")
             )) || lower.contains("all gateways failed") -> {
                 goolOuterValidated = false
+                mimOuterValidated = false
                 updateState(ConnectionStatus.RECONNECTING, attemptId)
             }
         }
@@ -565,6 +613,7 @@ class AetherProcessRunner(private val context: PlatformContext) {
     fun stop() {
         currentAttemptId.incrementAndGet()
         goolOuterValidated = false
+        mimOuterValidated = false
         _connectionStatus.value = ConnectionStatus.STOPPED
         runnerJob?.cancel()
         process?.destroy()

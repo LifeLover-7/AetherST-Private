@@ -54,7 +54,9 @@ object DesktopRoutingManager {
 
     data class PhysicalInterfaceInfo(
         val interfaceAlias: String = "",
-        val gateway: String = ""
+        val gateway: String = "",
+        val primaryDns: String = "",
+        val hasIpv6DefaultRoute: Boolean = false
     )
 
     data class SrsBundlePaths(
@@ -67,11 +69,14 @@ object DesktopRoutingManager {
     @Volatile private var routerLogThread: Thread? = null
     @Volatile private var activeRouterSocksPort: Int = -1
     @Volatile private var activeRouterHttpPort: Int = -1
+    @Volatile private var activeClashApiPort: Int = -1
     @Volatile var lastErrorMessage: String? = null
         private set
     private val updateInFlight = AtomicBoolean(false)
 
     fun isActive(): Boolean = routerProcess?.isProcessAlive() == true
+
+    fun getActiveClashApiPort(): Int = activeClashApiPort
 
     fun findFreeLoopbackPort(vararg exclude: Int): Int {
         val excluded = exclude.toSet()
@@ -92,12 +97,21 @@ object DesktopRoutingManager {
                   Where-Object { ${'$'}_.InterfaceAlias -ne 'AetherST' -and ${'$'}_.InterfaceAlias -notlike '*Loopback*' -and ${'$'}_.NextHop -and ${'$'}_.NextHop -ne '0.0.0.0' } |
                   Sort-Object RouteMetric, InterfaceMetric |
                   Select-Object -First 1
-                if (${'$'}r) { Write-Output "${'$'}(${'$'}r.InterfaceAlias)|${'$'}(${'$'}r.NextHop)" }
+                ${'$'}r6 = Get-NetRoute -DestinationPrefix '::/0' -ErrorAction SilentlyContinue |
+                  Where-Object { ${'$'}_.InterfaceAlias -ne 'AetherST' -and ${'$'}_.InterfaceAlias -notlike '*Loopback*' -and ${'$'}_.NextHop -and ${'$'}_.NextHop -ne '::' } |
+                  Select-Object -First 1
+                if (${'$'}r) {
+                  ${'$'}dns = (Get-DnsClientServerAddress -InterfaceIndex ${'$'}r.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses |
+                    Where-Object { ${'$'}_ -and ${'$'}_ -ne '198.18.0.2' -and ${'$'}_ -notlike '127.*' } |
+                    Select-Object -First 1
+                  ${'$'}has6 = if (${'$'}r6) { '1' } else { '0' }
+                  Write-Output "${'$'}(${'$'}r.InterfaceAlias)|${'$'}(${'$'}r.NextHop)|${'$'}(${'$'}dns)|${'$'}has6"
+                }
             """.trimIndent()
             val proc = ProcessBuilder("powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps)
                 .redirectErrorStream(true)
                 .start()
-            if (!proc.waitFor(4, TimeUnit.SECONDS)) {
+            if (!proc.waitFor(6, TimeUnit.SECONDS)) {
                 proc.destroyForcibly()
                 return@runCatching PhysicalInterfaceInfo()
             }
@@ -105,10 +119,12 @@ object DesktopRoutingManager {
                 .firstOrNull { it.contains("|") }
                 ?.trim()
                 .orEmpty()
-            val parts = line.split("|", limit = 2)
+            val parts = line.split("|", limit = 4)
             PhysicalInterfaceInfo(
                 interfaceAlias = parts.getOrElse(0) { "" }.trim(),
-                gateway = parts.getOrElse(1) { "" }.trim()
+                gateway = parts.getOrElse(1) { "" }.trim(),
+                primaryDns = parts.getOrElse(2) { "" }.trim(),
+                hasIpv6DefaultRoute = parts.getOrElse(3) { "0" }.trim() == "1"
             )
         }.getOrDefault(PhysicalInterfaceInfo())
     }
@@ -187,6 +203,21 @@ object DesktopRoutingManager {
         return candidates.firstOrNull { it.isFile && it.length() >= minSize }
     }
 
+    internal fun shouldRejectQuicUdp443(config: AetherConfig): Boolean {
+        val tcpOnlyUpstream = config.exitNodeMode == io.github.immaghzbad.aetherst.shared.model.ExitNodeMode.PSIPHON_POOL ||
+            config.exitNodeMode == io.github.immaghzbad.aetherst.shared.model.ExitNodeMode.FIREFOX_VPN
+        val lowMtuInnerTunnel = config.exitNodeMode == io.github.immaghzbad.aetherst.shared.model.ExitNodeMode.CUSTOM_WG ||
+            config.mtu < 1200
+        val tcpOnlyPrimary = config.protocol == io.github.immaghzbad.aetherst.shared.model.AetherProtocol.MIM ||
+            config.mimEnabled ||
+            ((config.protocol == io.github.immaghzbad.aetherst.shared.model.AetherProtocol.MASQUE ||
+                (config.protocol == io.github.immaghzbad.aetherst.shared.model.AetherProtocol.GOOL && !config.goolClassic)) &&
+                (config.httpVersion == io.github.immaghzbad.aetherst.shared.model.MasqueHttpVersion.H2 ||
+                    config.httpVersion == io.github.immaghzbad.aetherst.shared.model.MasqueHttpVersion.H1)) ||
+            config.cloakEnabled
+        return tcpOnlyUpstream || tcpOnlyPrimary || lowMtuInnerTunnel
+    }
+
     suspend fun start(
         singBoxPath: String,
         dataDir: File,
@@ -209,6 +240,14 @@ object DesktopRoutingManager {
                 null
             }
 
+            val clashPort = runCatching { findFreeLoopbackPort(routerSocksPort, routerHttpPort, upstreamSocksPort) }.getOrNull()
+            val tcpOnlyUpstream = config.exitNodeMode == io.github.immaghzbad.aetherst.shared.model.ExitNodeMode.PSIPHON_POOL ||
+                config.exitNodeMode == io.github.immaghzbad.aetherst.shared.model.ExitNodeMode.FIREFOX_VPN
+            val ipv4OnlyStack = config.connectionMode == ConnectionMode.TUNNEL ||
+                config.ipv6Leak ||
+                config.effectiveIpMode() == io.github.immaghzbad.aetherst.shared.model.AetherIpMode.IPV4 ||
+                !physicalInfo.hasIpv6DefaultRoute
+
             val configJson = buildRouterConfig(
                 routerSocksPort = routerSocksPort,
                 routerHttpPort = routerHttpPort,
@@ -218,7 +257,12 @@ object DesktopRoutingManager {
                 userRules = config.routingRules,
                 bindInterface = bindIface,
                 logLevel = if (config.coreLogLevel.name == "DEBUG" || config.coreLogLevel.name == "TRACE") "debug" else "warn",
-                preferIpv4OnlyDirect = (config.connectionMode == ConnectionMode.TUNNEL)
+                clashApiPort = clashPort,
+                preferIpv4OnlyDirect = ipv4OnlyStack,
+                forceIpv4TunnelDns = ipv4OnlyStack,
+                directDnsServer = physicalInfo.primaryDns.takeIf { it.isNotBlank() && config.connectionMode == ConnectionMode.TUNNEL },
+                rejectQuicUdp443 = shouldRejectQuicUdp443(config),
+                rejectAllNonDnsUdp = tcpOnlyUpstream
             )
             cfgFile.writeText(configJson, Charsets.UTF_8)
 
@@ -244,6 +288,7 @@ object DesktopRoutingManager {
             routerProcess = proc
             activeRouterSocksPort = routerSocksPort
             activeRouterHttpPort = routerHttpPort
+            activeClashApiPort = clashPort ?: -1
 
             routerLogThread = Thread({
                 try {
@@ -306,6 +351,7 @@ object DesktopRoutingManager {
         routerProcess = null
         activeRouterSocksPort = -1
         activeRouterHttpPort = -1
+        activeClashApiPort = -1
         runCatching { proc?.destroy() }
         runCatching { routerLogThread?.interrupt() }
         routerLogThread = null
@@ -321,7 +367,11 @@ object DesktopRoutingManager {
         bindInterface: String? = null,
         logLevel: String = "warn",
         clashApiPort: Int? = null,
-        preferIpv4OnlyDirect: Boolean = false
+        preferIpv4OnlyDirect: Boolean = false,
+        forceIpv4TunnelDns: Boolean = false,
+        directDnsServer: String? = null,
+        rejectQuicUdp443: Boolean = false,
+        rejectAllNonDnsUdp: Boolean = false
     ): String {
         val blockRules = userRules.filter { it.mode == RoutingMode.BLOCK }
         val tunnelRules = userRules.filter { it.mode == RoutingMode.TUNNEL }
@@ -344,6 +394,7 @@ object DesktopRoutingManager {
             }
         }
 
+        val cleanDirectDns = directDnsServer?.trim()?.takeIf { it.isNotEmpty() && !it.startsWith("198.18.") && !it.startsWith("127.") }
         val dnsServers = buildJsonArray {
             add(buildJsonObject {
                 put("type", "tcp")
@@ -352,10 +403,30 @@ object DesktopRoutingManager {
                 put("server_port", 53)
                 put("detour", "tunnel-out")
             })
-            add(buildJsonObject {
-                put("type", "local")
-                put("tag", "dns-direct")
-            })
+            if (cleanDirectDns != null) {
+                // Direct physical-NIC UDP DNS avoids looping back through 198.18.0.2 on Windows TUN
+                add(buildJsonObject {
+                    put("type", "udp")
+                    put("tag", "dns-direct")
+                    put("server", cleanDirectDns)
+                    put("server_port", 53)
+                    put("detour", "direct-wan")
+                })
+            } else if (!bindInterface.isNullOrBlank()) {
+                // In TUN mode with no physical IPv4 DNS discovered, never use local resolver (would loop into 198.18.0.2 mapdns)
+                add(buildJsonObject {
+                    put("type", "tcp")
+                    put("tag", "dns-direct")
+                    put("server", "1.1.1.1")
+                    put("server_port", 53)
+                    put("detour", "tunnel-out")
+                })
+            } else {
+                add(buildJsonObject {
+                    put("type", "local")
+                    put("tag", "dns-direct")
+                })
+            }
         }
 
         val dnsRules = buildJsonArray {
@@ -414,6 +485,25 @@ object DesktopRoutingManager {
             toRouteRuleObjects(blockRules).forEach { spec ->
                 add(buildJsonObject {
                     spec.forEach { (k, v) -> put(k, v) }
+                    put("action", "reject")
+                })
+            }
+            if (rejectQuicUdp443) {
+                // Reject QUIC/HTTP3 UDP:443 so browsers fail over cleanly to TCP HTTP/2 without blackholing behind low-MTU/TCP exits
+                add(buildJsonObject {
+                    put("protocol", "quic")
+                    put("action", "reject")
+                })
+                add(buildJsonObject {
+                    put("network", "udp")
+                    put("port", buildJsonArray { add(JsonPrimitive(443)) })
+                    put("action", "reject")
+                })
+            }
+            if (rejectAllNonDnsUdp) {
+                // Tcp-only upstream exits (e.g. Psiphon / Firefox H2 CONNECT) cannot relay generic UDP
+                add(buildJsonObject {
+                    put("network", "udp")
                     put("action", "reject")
                 })
             }
@@ -477,6 +567,9 @@ object DesktopRoutingManager {
             put("dns", buildJsonObject {
                 put("servers", dnsServers)
                 put("rules", dnsRules)
+                if (forceIpv4TunnelDns || preferIpv4OnlyDirect) {
+                    put("strategy", "ipv4_only")
+                }
                 put("final", "dns-tunnel")
             })
             put("inbounds", inbounds)
@@ -486,7 +579,7 @@ object DesktopRoutingManager {
                     put("rule_set", ruleSets)
                 }
                 put("rules", routeRules)
-                put("default_domain_resolver", "dns-direct")
+                put("default_domain_resolver", "dns-tunnel")
                 put("final", "tunnel-out")
             })
         }
@@ -649,10 +742,10 @@ object DesktopRoutingManager {
                 .directory(workDir)
                 .redirectErrorStream(true)
                 .start()
-            val finished = checkProc.waitFor(5, TimeUnit.SECONDS)
+            val finished = checkProc.waitFor(12, TimeUnit.SECONDS)
             if (!finished) {
                 checkProc.destroyForcibly()
-                return "sing-box check timed out after 5s"
+                return "sing-box check timed out after 12s"
             }
             val output = checkProc.inputStream.bufferedReader().use { it.readText().trim() }
             if (checkProc.exitValue() == 0) null else "exit=${checkProc.exitValue()}${if (output.isNotEmpty()) ": $output" else ""}"

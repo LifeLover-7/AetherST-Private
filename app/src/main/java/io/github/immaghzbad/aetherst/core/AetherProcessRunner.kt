@@ -49,7 +49,8 @@ class AetherProcessRunner(private val context: Context) {
     private var runnerJob: Job? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val currentAttemptId = AtomicLong(0)
-    private var goolOuterValidated = false
+    @Volatile private var goolOuterValidated = false
+    @Volatile private var mimOuterValidated = false
     private var dataPlaneOk = false
     private var lastBindAddress: String = "127.0.0.1:2020"
     private val isReconnecting = AtomicBoolean(false)
@@ -64,6 +65,7 @@ class AetherProcessRunner(private val context: Context) {
             if (runnerJob?.isActive == true) return
             val attemptId = currentAttemptId.incrementAndGet()
             goolOuterValidated = false
+            mimOuterValidated = false
             dataPlaneOk = false
             quickRetryPending.set(false)
             LastMimHops.clear()
@@ -157,7 +159,7 @@ class AetherProcessRunner(private val context: Context) {
             }
 
             commandList.add("--scan")
-            commandList.add(config.scanMode.rawValue)
+            commandList.add(config.scanMode.cliValue())
             commandList.add("--noize")
             commandList.add(effectiveNoise)
 
@@ -167,7 +169,8 @@ class AetherProcessRunner(private val context: Context) {
                 commandList.add(routingFile.absolutePath)
             }
 
-            val effectiveIp = if ((config.protocol == AetherProtocol.GOOL || config.exitNodeMode == ExitNodeMode.CUSTOM_WG) && config.ipMode == AetherIpMode.AUTO) {
+            val mimActive = config.protocol == AetherProtocol.MIM || config.mimEnabled
+            val effectiveIp = if ((config.protocol == AetherProtocol.GOOL || mimActive || config.exitNodeMode == ExitNodeMode.CUSTOM_WG) && config.ipMode == AetherIpMode.AUTO) {
                 AetherIpMode.IPV4
             } else {
                 config.effectiveIpMode()
@@ -180,7 +183,7 @@ class AetherProcessRunner(private val context: Context) {
                 }
             )
 
-            val isMasqueBased = config.protocol == AetherProtocol.MASQUE || config.protocol == AetherProtocol.MIM || config.protocol == AetherProtocol.ZERO_TRUST || (config.protocol == AetherProtocol.GOOL && !config.goolClassic) || config.mimEnabled
+            val isMasqueBased = config.protocol == AetherProtocol.MASQUE || mimActive || config.protocol == AetherProtocol.ZERO_TRUST || (config.protocol == AetherProtocol.GOOL && !config.goolClassic)
             if (isMasqueBased) {
                 when (config.effectiveHttpVersion()) {
                     MasqueHttpVersion.H2 -> {
@@ -191,7 +194,7 @@ class AetherProcessRunner(private val context: Context) {
                         commandList.add("--no-quic-v2")
                     }
                     MasqueHttpVersion.H3 -> {
-                        // H3 uses native QUIC without --h2 flag
+                        commandList.add("--h3")
                     }
                     MasqueHttpVersion.AUTO -> {
                         if (config.h2Mode) commandList.add("--h2")
@@ -229,11 +232,17 @@ class AetherProcessRunner(private val context: Context) {
                 commandList.add("$httpBindHost:$safeHttpPort")
             }
 
-            if (config.noDataCheck) commandList.add("--no-data-check")
+            if (config.noDataCheck) {
+                commandList.add("--no-data-check")
+            } else if (config.exitNodeMode == ExitNodeMode.DIRECT && config.goolNeighborEgress && !config.torEnabled && !config.isPsiphonActive()) {
+                commandList.add("--exit-loc")
+                commandList.add("!IR")
+            }
             if (config.quickReconnect) commandList.add("--quick-reconnect") else commandList.add("--no-quick-reconnect")
 
             val wiwOuter = if (config.protocol == AetherProtocol.GOOL) config.wiwOuter.trim().ifEmpty { config.peer.trim() } else ""
             val wiwInner = if (config.protocol == AetherProtocol.GOOL) config.wiwInner.trim().ifEmpty { config.wgPeer.trim() } else ""
+            val hasWiwManual = wiwOuter.isNotEmpty() || wiwInner.isNotEmpty()
 
             when (config.protocol) {
                 AetherProtocol.GOOL -> {
@@ -247,7 +256,7 @@ class AetherProcessRunner(private val context: Context) {
                             commandList.add("--wiw-inner")
                             commandList.add(wiwInner)
                         }
-                        if (config.wiwScan) {
+                        if (config.wiwScan && !hasWiwManual) {
                             commandList.add("--wiw-scan")
                         }
                     } else {
@@ -363,7 +372,6 @@ class AetherProcessRunner(private val context: Context) {
                 }
             }
 
-            val mimActive = config.protocol == AetherProtocol.MIM || config.mimEnabled
             val hasMimManual = config.mimOuter.isNotBlank() || config.mimInner.isNotBlank()
             if (mimActive) {
                 if (config.protocol != AetherProtocol.MIM) {
@@ -392,10 +400,10 @@ class AetherProcessRunner(private val context: Context) {
             pb.directory(context.filesDir)
 
             val env = pb.environment()
-            env["AETHER_PROTOCOL"] = config.protocol.rawValue
+            env["AETHER_PROTOCOL"] = if (mimActive) "mim" else config.protocol.rawValue
             env["AETHER_NOIZE"] = effectiveNoise
-            env["AETHER_SCAN"] = config.scanMode.rawValue
-            env["AETHER_IP"] = effectiveIp.rawValue
+            env["AETHER_SCAN"] = config.scanMode.cliValue()
+            env["AETHER_IP"] = effectiveIp.cliEnvValue()
             env["AETHER_SOCKS"] = bindAddress
             routingFile?.let { env["AETHER_ROUTES_FILE"] = it.absolutePath }
 
@@ -442,6 +450,8 @@ class AetherProcessRunner(private val context: Context) {
 
             if (config.noDataCheck) {
                 env["AETHER_MASQUE_NO_DATA_CHECK"] = "1"
+            } else if (config.exitNodeMode == ExitNodeMode.DIRECT && config.goolNeighborEgress && !config.torEnabled && !config.isPsiphonActive()) {
+                env["AETHER_EXIT_LOC"] = "!IR"
             }
 
             env["AETHER_QUICK_RECONNECT"] = if (config.quickReconnect) "1" else "0"
@@ -452,10 +462,10 @@ class AetherProcessRunner(private val context: Context) {
                         env["AETHER_GOOL_MODE"] = "classic"
                         if (wiwOuter.isNotEmpty()) env["AETHER_WIW_OUTER_PEER"] = wiwOuter
                         if (wiwInner.isNotEmpty()) env["AETHER_WIW_INNER_PEER"] = wiwInner
-                        if (config.wiwScan) env["AETHER_WIW_PEERS"] = "auto"
+                        if (config.wiwScan && !hasWiwManual) env["AETHER_WIW_PEERS"] = "auto"
                     } else {
                         if (wiwOuter.isNotEmpty()) env["AETHER_PEER"] = wiwOuter
-                        if (wiwInner.isNotEmpty()) env["AETHER_GOOL_PEER"] = wiwInner
+                        if (wiwInner.isNotEmpty()) env["AETHER_GOOL_INNER"] = wiwInner
                     }
                 }
                 AetherProtocol.WG -> {
@@ -566,6 +576,7 @@ class AetherProcessRunner(private val context: Context) {
                 } catch (_: Exception) {}
             }
 
+            val effectiveProtocol = if (mimActive) AetherProtocol.MIM else config.protocol
             BufferedReader(InputStreamReader(proc!!.inputStream)).use { reader ->
                 var line: String?
                 while (currentCoroutineContext().isActive && (currentAttemptId.get() == attemptId)) {
@@ -575,7 +586,7 @@ class AetherProcessRunner(private val context: Context) {
                         if (currentAttemptId.get() != attemptId) null else throw e
                     } ?: break
 
-                    parseOutputLine(line, attemptId, config.protocol, config.exitNodeMode, onCodeRequired)
+                    parseOutputLine(line, attemptId, effectiveProtocol, config.exitNodeMode, onCodeRequired)
                 }
             }
 
@@ -646,7 +657,11 @@ class AetherProcessRunner(private val context: Context) {
             val country = match.groupValues.getOrNull(2)?.trim()?.uppercase() ?: ""
             val colo = match.groupValues.getOrNull(3)?.trim() ?: ""
             if (ip.isNotEmpty() && country.length == 2 && exitNodeMode == ExitNodeMode.DIRECT) {
-                IpInfoRepository.updateFromExitLine(ip, country, colo)
+                if (country == "IR") {
+                    LogRepository.w("[ExitGuard] Core reported IR egress ($ip); waiting for verified non-IR egress probe.", "ExitGuard")
+                } else {
+                    IpInfoRepository.updateFromExitLine(ip, country, colo)
+                }
             }
         }
 
@@ -690,6 +705,7 @@ class AetherProcessRunner(private val context: Context) {
         when {
             lower.contains("scanning") || lower.contains("hunting for") -> {
                 goolOuterValidated = false
+                mimOuterValidated = false
                 dataPlaneOk = false
                 quickRetryPending.set(false)
                 SocksGate.setReady(SocksReadiness.NOT_READY)
@@ -698,6 +714,7 @@ class AetherProcessRunner(private val context: Context) {
             lower.contains("validating") || lower.contains("establishing outer") || lower.contains("establishing inner") -> {
                 if (lower.contains("establishing inner") || (lower.contains("inner endpoint") && lower.contains("tunneled through outer"))) {
                     goolOuterValidated = true
+                    mimOuterValidated = true
                 }
                 if (_connectionStatus.value == ConnectionStatus.STARTING) updateState(ConnectionStatus.VALIDATING, attemptId)
             }
@@ -741,6 +758,8 @@ class AetherProcessRunner(private val context: Context) {
                     lower.contains("masque-in-masque exit:") ||
                     lower.contains("mim ready") ||
                     lower.contains("mim exit:") ||
+                    (lower.contains("inner") && lower.contains("tunnel validated")) ||
+                    (mimOuterValidated && !lower.contains("[outer]") && lower.contains("could not read the exit of")) ||
                     (lower.contains("socks") && lower.contains("listening") && (lower.contains("1819") || lower.contains("2020") || (lastBindAddress.isNotEmpty() && lower.contains(lastBindAddress.lowercase())))) ||
                     (lower.contains("exit location") && lower.contains("accepted")) -> {
                         quickRetryPending.set(false)
@@ -751,7 +770,11 @@ class AetherProcessRunner(private val context: Context) {
                     }
                     lower.contains("selected masque gateway") ||
                     lower.contains("trying inner masque edge") ||
-                    lower.contains("establishing outer masque") -> {
+                    lower.contains("establishing outer masque") ||
+                    lower.contains("connect-ip status: 200") ||
+                    lower.contains("connect-ip established") ||
+                    (lower.contains("tunnel validated") && !lower.contains("inner")) -> {
+                        mimOuterValidated = true
                         updateState(ConnectionStatus.VALIDATING, attemptId)
                     }
                 }
@@ -790,6 +813,7 @@ class AetherProcessRunner(private val context: Context) {
             (((lower.contains("reconnecting to") || lower.contains("connection lost, reconnecting")) && _connectionStatus.value == ConnectionStatus.RUNNING) || isLost) -> {
                 if (isReconnecting.compareAndSet(false, true)) {
                     goolOuterValidated = false
+                    mimOuterValidated = false
                     dataPlaneOk = false
                     SocksGate.setReady(SocksReadiness.NOT_READY)
                     if ((PsiphonController.isConnected() || TorController.isConnected()) && quickRetryPending.compareAndSet(false, true)) {
@@ -877,6 +901,7 @@ class AetherProcessRunner(private val context: Context) {
 
         currentAttemptId.incrementAndGet()
         goolOuterValidated = false
+        mimOuterValidated = false
         LastMimHops.clear()
         _connectionStatus.value = ConnectionStatus.STOPPED
 

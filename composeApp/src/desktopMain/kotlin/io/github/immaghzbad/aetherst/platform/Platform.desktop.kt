@@ -33,10 +33,10 @@ class DesktopVpnController(private val context: PlatformContext) : VpnController
     private val connectionController get() = ConnectionController.getImpl(context)
     override fun startVpn() = connectionController.start()
     override fun stopVpn(caller: String, reason: String) = connectionController.stop()
-    override fun restartVpn(caller: String, reason: String) { connectionController.stop(); connectionController.start() }
+    override fun restartVpn(caller: String, reason: String) { connectionController.stopBlocking(5000L); connectionController.start() }
     override fun startProxy() = connectionController.start()
     override fun stopProxy(caller: String, reason: String) = connectionController.stop()
-    override fun restartProxy(caller: String, reason: String) { connectionController.stop(); connectionController.start() }
+    override fun restartProxy(caller: String, reason: String) { connectionController.stopBlocking(5000L); connectionController.start() }
     override fun submitLoginCode(code: String) = ConnectionController.submitLoginCode(code)
     override fun prepareVpn(onPermissionRequired: () -> Unit): Boolean = true
     override fun isVpnPrepared(): Boolean = true
@@ -45,14 +45,22 @@ class DesktopVpnController(private val context: PlatformContext) : VpnController
 class DesktopTrafficProvider : TrafficProvider {
     private var cachedTx = 0L
     private var cachedRx = 0L
-    override fun getTxBytes(): Long { updateStats(); return cachedTx }
-    override fun getRxBytes(): Long { updateStats(); return cachedRx }
+    @Volatile private var lastSampleMs = 0L
+    override fun getTxBytes(): Long { updateStatsIfStale(); return cachedTx }
+    override fun getRxBytes(): Long { updateStatsIfStale(); return cachedRx }
 
-    private fun updateStats() {
+    private fun updateStatsIfStale() {
+        val now = System.currentTimeMillis()
+        if (now - lastSampleMs < 2500L) return
+        lastSampleMs = now
         try {
             val isWindows = System.getProperty("os.name").lowercase().contains("win")
             if (isWindows) {
-                val process = ProcessBuilder("netstat", "-e").start()
+                val process = ProcessBuilder("netstat", "-e").redirectErrorStream(true).start()
+                if (!process.waitFor(2, java.util.concurrent.TimeUnit.SECONDS)) {
+                    process.destroyForcibly()
+                    return
+                }
                 process.inputStream.bufferedReader().useLines { lines ->
                     for (line in lines) {
                         val parts = line.trim().split(Regex("\\s+"))
@@ -77,6 +85,8 @@ class DesktopAppInfoProvider : AppInfoProvider {
     private val filesDir: String by lazy { DesktopSystemUtils().getFilesDir() }
     private val customAppsFile: File by lazy { File(filesDir, "custom_split_apps.txt") }
     private val removedAppsFile: File by lazy { File(filesDir, "removed_split_apps.txt") }
+    @Volatile private var cachedInstalledApps: List<AppInfo>? = null
+    @Volatile private var lastAppsScanMs = 0L
 
     init {
         loadSavedCustomAndRemovedApps()
@@ -183,6 +193,8 @@ class DesktopAppInfoProvider : AppInfoProvider {
     }
 
     override suspend fun getInstalledApps(): List<AppInfo> = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        cachedInstalledApps?.takeIf { now - lastAppsScanMs < 120_000L }?.let { return@withContext it }
         loadSavedCustomAndRemovedApps()
         val apps = mutableListOf<AppInfo>()
         try {
@@ -252,7 +264,10 @@ class DesktopAppInfoProvider : AppInfoProvider {
             apps.add(AppInfo("Web Browser (Default)", "browser", null, false))
             apps.add(AppInfo("System Proxy (Global)", "all", null, true))
         }
-        apps.distinctBy { it.name.lowercase() }.sortedBy { it.name.lowercase() }
+        apps.distinctBy { it.name.lowercase() }.sortedBy { it.name.lowercase() }.also {
+            cachedInstalledApps = it
+            lastAppsScanMs = System.currentTimeMillis()
+        }
     }
 }
 

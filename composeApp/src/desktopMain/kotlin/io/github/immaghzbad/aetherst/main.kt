@@ -95,9 +95,12 @@ fun main(args: Array<String> = emptyArray()) {
     }
     if (args.contains("--clean-appdata") || args.contains("--uninstall-cleanup")) {
         try {
-            io.github.immaghzbad.aetherst.platform.UninstallCleanup.cleanAllData()
-            val tmp = File(System.getProperty("java.io.tmpdir"), "AetherST")
-            if (tmp.exists()) tmp.walkBottomUp().forEach { it.delete() }
+            val healed = NetworkHealer.heal()
+            if (healed) {
+                io.github.immaghzbad.aetherst.platform.UninstallCleanup.cleanAllData()
+                val tmp = File(System.getProperty("java.io.tmpdir"), "AetherST")
+                if (tmp.exists()) tmp.walkBottomUp().forEach { it.delete() }
+            }
         } catch (_: Throwable) {}
         exitProcess(0)
     }
@@ -132,6 +135,59 @@ fun main(args: Array<String> = emptyArray()) {
             io.github.immaghzbad.aetherst.shared.desktop.DesktopLogger.log(level.name, tag, msg)
         }
     } catch (_: Throwable) {}
+    var bound = false
+    for (attempt in 0..7) {
+        try {
+            val s = ServerSocket(20215)
+            lockSocket = s
+            SingleInstanceLock.socket = s
+            bound = true
+            break
+        } catch (_: Exception) {
+            if (attempt >= 7) break
+            try { Thread.sleep(350) } catch (_: Exception) {}
+        }
+    }
+    if (!bound) {
+        try { io.github.immaghzbad.aetherst.shared.desktop.DesktopLogger.i("Main", "Another instance is running - signaling to show window and exiting") } catch (_: Throwable) {}
+        runCatching {
+            java.net.Socket("127.0.0.1", 20215).use { socket ->
+                socket.getOutputStream().write(1)
+                socket.getOutputStream().flush()
+            }
+        }
+        exitProcess(0)
+    }
+    try { io.github.immaghzbad.aetherst.shared.desktop.DesktopLogger.i("Main", "Single instance lock acquired on port 20215") } catch (_: Throwable) {}
+
+    try {
+        io.github.immaghzbad.aetherst.shared.desktop.DesktopLogger.i("Main", "Application starting | heal network")
+    } catch (_: Throwable) {}
+    try { System.err.println("[BOOT] AetherST starting heal network") } catch (_: Throwable) {}
+    val networkHealComplete = try {
+        NetworkHealer.heal()
+    } catch (e: Throwable) {
+        try {
+            io.github.immaghzbad.aetherst.shared.desktop.DesktopLogger.e("Main", "NetworkHealer failed: ${e.message}")
+            File(System.getProperty("java.io.tmpdir"), "AetherST/aetherst-boot.log").appendText("[BOOT] NetworkHealer failed: ${e.stackTraceToString().take(2000)}\n")
+        } catch (_: Throwable) {}
+        true
+    }
+    if (!networkHealComplete && isWin) {
+        try {
+            io.github.immaghzbad.aetherst.shared.desktop.DesktopLogger.w("Main", "Stale Firewall/DNS recovery incomplete because Administrator approval was not granted.")
+            SwingUtilities.invokeLater {
+                runCatching {
+                    javax.swing.JOptionPane.showMessageDialog(
+                        null,
+                        "AetherST detected leftover Firewall or DNS lock state from an unclean shutdown.\nPlease relaunch AetherST as Administrator (accept the UAC prompt) to restore normal network access.",
+                        "AetherST Network Recovery Required",
+                        javax.swing.JOptionPane.WARNING_MESSAGE
+                    )
+                }
+            }
+        } catch (_: Throwable) {}
+    }
     try {
         io.github.immaghzbad.aetherst.platform.UninstallCleanup.handleStartupCleanup()
     } catch (_: Throwable) {}
@@ -159,41 +215,6 @@ fun main(args: Array<String> = emptyArray()) {
             try { e.printStackTrace() } catch (_: Throwable) {}
         }
     }
-    try {
-        io.github.immaghzbad.aetherst.shared.desktop.DesktopLogger.i("Main", "Application starting | heal network")
-    } catch (_: Throwable) {}
-    try { System.err.println("[BOOT] AetherST starting heal network") } catch (_: Throwable) {}
-    try { NetworkHealer.heal() } catch (e: Throwable) {
-        try {
-            io.github.immaghzbad.aetherst.shared.desktop.DesktopLogger.e("Main", "NetworkHealer failed: ${e.message}")
-            File(System.getProperty("java.io.tmpdir"), "AetherST/aetherst-boot.log").appendText("[BOOT] NetworkHealer failed: ${e.stackTraceToString().take(2000)}\n")
-        } catch (_: Throwable) {}
-    }
-
-    var bound = false
-    for (attempt in 0..7) {
-        try {
-            val s = ServerSocket(20215)
-            lockSocket = s
-            SingleInstanceLock.socket = s
-            bound = true
-            break
-        } catch (_: Exception) {
-            if (attempt >= 7) break
-            try { Thread.sleep(350) } catch (_: Exception) {}
-        }
-    }
-    if (!bound) {
-        try { io.github.immaghzbad.aetherst.shared.desktop.DesktopLogger.i("Main", "Another instance is running - signaling to show window and exiting") } catch (_: Throwable) {}
-        runCatching {
-            java.net.Socket("127.0.0.1", 20215).use { socket ->
-                socket.getOutputStream().write(1)
-                socket.getOutputStream().flush()
-            }
-        }
-        exitProcess(0)
-    }
-    try { io.github.immaghzbad.aetherst.shared.desktop.DesktopLogger.i("Main", "Single instance lock acquired on port 20215") } catch (_: Throwable) {}
 
     Thread({
         while (true) {
@@ -210,6 +231,8 @@ fun main(args: Array<String> = emptyArray()) {
 
     Runtime.getRuntime().addShutdownHook(
         Thread {
+            runCatching { ConnectionController.getImpl(PlatformContext()).stopBlocking(8000L) }
+            runCatching { io.github.immaghzbad.aetherst.shared.desktop.DesktopLogger.flush() }
             SingleInstanceLock.release()
             runCatching { lockSocket?.close() }
             AetherTray.uninstall()
@@ -446,7 +469,8 @@ fun main(args: Array<String> = emptyArray()) {
                 onExit = {
                     try { io.github.immaghzbad.aetherst.shared.desktop.DesktopLogger.i("Main", "Tray onExit clicked - shutting down") } catch (_: Throwable) {}
                     val context = PlatformContext()
-                    ConnectionController.getImpl(context).stop()
+                    runCatching { ConnectionController.getImpl(context).stopBlocking(8000L) }
+                    runCatching { io.github.immaghzbad.aetherst.shared.desktop.DesktopLogger.flush() }
                     AetherTray.uninstall()
                     cleanTempFiles()
                     sweepChildProcesses()
@@ -684,7 +708,8 @@ fun main(args: Array<String> = emptyArray()) {
                                                 onClick = {
                                                     showCloseDialog = false
                                                     val context = PlatformContext()
-                                                    ConnectionController.getImpl(context).stop()
+                                                    runCatching { ConnectionController.getImpl(context).stopBlocking(8000L) }
+                                                    runCatching { io.github.immaghzbad.aetherst.shared.desktop.DesktopLogger.flush() }
                                                     AetherTray.uninstall()
                                                     cleanTempFiles()
                                                     sweepChildProcesses()

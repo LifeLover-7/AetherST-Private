@@ -187,6 +187,8 @@ object StringsEn : AppStrings {
     override val WIW_SCAN_SUB = "Scan both hops (manual endpoints below override the scan when set)"
     override val GOOL_CLASSIC_MODE = "Classic Mode (WireGuard-in-WireGuard)"
     override val GOOL_CLASSIC_MODE_SUB = "Pure double WireGuard tunnel; when disabled, uses modern WireGuard inside MASQUE"
+    override val AVOID_IRAN_EXIT = "Avoid Domestic (IR) Exit & Separate Hops"
+    override val AVOID_IRAN_EXIT_SUB = "Refuses IR exit IPs (--exit-loc !IR) and keeps 2-hop endpoints in separate ranges. Cloudflare WARP/Gool/MIM cannot guarantee TR or AZ exits; use Custom WireGuard or SOCKS5 for a specific country."
     override val MASQUE_INNER_MTU = "MASQUE Inner MTU (0 = Auto)"
     override val NETSTACK_TCP_RX = "Netstack TCP RX Buffer (0 = Auto)"
     override val NETSTACK_TCP_TX = "Netstack TCP TX Buffer (0 = Auto)"

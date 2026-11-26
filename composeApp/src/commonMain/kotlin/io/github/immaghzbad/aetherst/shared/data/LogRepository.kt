@@ -4,6 +4,7 @@ import io.github.immaghzbad.aetherst.shared.model.LogEntry
 import io.github.immaghzbad.aetherst.shared.model.LogLevel
 import io.github.immaghzbad.aetherst.platform.Settings
 import io.github.immaghzbad.aetherst.platform.getCurrentTimestamp
+import io.github.immaghzbad.aetherst.platform.isDesktop
 import io.github.immaghzbad.aetherst.shared.model.AetherLogLevel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -26,6 +27,7 @@ object LogRepository {
     private val scope = CoroutineScope(Dispatchers.Default)
     private var settings: Settings? = null
     private var logIdCounter = 1L
+    private var pendingSaveJob: kotlinx.coroutines.Job? = null
     var fileLogWriter: ((LogLevel, String, String) -> Unit)? = null
 
     private val sensitivePatterns = listOf(
@@ -99,9 +101,22 @@ object LogRepository {
     }
 
     private fun saveLogs(list: List<LogEntry>) {
-        scope.launch {
+        pendingSaveJob?.cancel()
+        if (!isDesktop) {
+            val snapshot = list.toList()
+            scope.launch {
+                try {
+                    val json = Json.encodeToString(snapshot)
+                    settings?.putString("saved_logs", json)
+                } catch (_: Exception) {}
+            }
+            return
+        }
+        val snapshot = if (list.size > 200) list.takeLast(200) else list.toList()
+        pendingSaveJob = scope.launch {
+            kotlinx.coroutines.delay(1200)
             try {
-                val json = Json.encodeToString(list)
+                val json = Json.encodeToString(snapshot)
                 settings?.putString("saved_logs", json)
             } catch (_: Exception) {}
         }
@@ -114,8 +129,10 @@ object LogRepository {
 
     fun clear() {
         synchronized(this) {
+            pendingSaveJob?.cancel()
+            pendingSaveJob = null
             _logs.value = emptyList()
-            saveLogs(emptyList())
+            runCatching { settings?.putString("saved_logs", "[]") }
         }
     }
 }

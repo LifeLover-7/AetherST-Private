@@ -137,6 +137,15 @@ class AetherViewModel(platformContext: PlatformContext) : ViewModel() {
 
         try {
             if ((currentState == ConnectionStatus.STOPPED) || (currentState == ConnectionStatus.ERROR)) {
+                if (isDesktop && cfg.exitNodeMode == ExitNodeMode.FIREFOX_VPN && cfg.firefoxVpnToken.isBlank()) {
+                    val isFa = cfg.resolvedLanguage() == "fa"
+                    showToast(
+                        if (isFa) "لطفاً ابتدا از طریق بخش Firefox VPN وارد حساب فایرفاکس شوید یا توکن را وارد کنید."
+                        else "Please sign in to Firefox Account or provide a Firefox VPN token first.",
+                        isError = true
+                    )
+                    return
+                }
                 if (!hasActiveNetworkInterface()) {
                     val isFa = cfg.resolvedLanguage() == "fa"
                     showToast(
@@ -232,7 +241,9 @@ private fun hasActiveNetworkInterface(): Boolean {
         if (!effectiveNewConfig.psiphonEnabled && oldConfig.psiphonEnabled) {
             effectiveNewConfig = effectiveNewConfig.copy(psiphonChainOuter = "", psiphonMasqueOrder = "auto", psiphonOnly = false)
         }
-        if (effectiveNewConfig.protocol != AetherProtocol.MASQUE && (effectiveNewConfig.mimEnabled || effectiveNewConfig.mimOuter.isNotEmpty() || effectiveNewConfig.mimInner.isNotEmpty())) {
+        if (effectiveNewConfig.protocol != AetherProtocol.MASQUE && effectiveNewConfig.protocol != AetherProtocol.MIM &&
+            (effectiveNewConfig.mimEnabled || effectiveNewConfig.mimOuter.isNotEmpty() || effectiveNewConfig.mimInner.isNotEmpty())
+        ) {
             effectiveNewConfig = effectiveNewConfig.copy(mimEnabled = false, mimOuter = "", mimInner = "")
         }
         val isUiOnly = oldConfig.copy(
@@ -889,16 +900,22 @@ private fun hasActiveNetworkInterface(): Boolean {
                                 }
                             }
                             PingRepository.runPing(host, port, useProxy = true, pingUrl = pingUrl)
-                            delay(500.milliseconds)
-                            fetchPublicIp()
+                            delay(if (isDesktop) 1200.milliseconds else 500.milliseconds)
+                            val snap = IpInfoRepository.ipInfo.value
+                            if (!isDesktop || snap.ip.isEmpty() || snap.countryCode.isEmpty()) {
+                                fetchPublicIp()
+                            }
                         }
                         ipRetryJob?.cancel()
                         ipRetryJob = viewModelScope.launch {
                             var attempts = 0
-                            while (attempts < 6) {
-                                delay(6000.milliseconds)
+                            val maxRetries = if (isDesktop) 3 else 6
+                            val retryDelayMs = if (isDesktop) 4500L else 6000L
+                            while (attempts < maxRetries) {
+                                delay(retryDelayMs.milliseconds)
                                 val current = IpInfoRepository.ipInfo.value
-                                if (current.ip.isEmpty() || current.isLoading || (cfg.exitNodeMode != ExitNodeMode.DIRECT && attempts == 0)) {
+                                val androidExitRefetch = !isDesktop && cfg.exitNodeMode != ExitNodeMode.DIRECT && attempts == 0
+                                if (current.ip.isEmpty() || current.isLoading || androidExitRefetch) {
                                     fetchPublicIp()
                                     attempts++
                                 } else {

@@ -37,24 +37,26 @@ class DesktopSettings private constructor() : Settings {
     private fun save() {
         scope.launch {
             try {
-                FileOutputStream(file).use { props.store(it, null) }
+                synchronized(props) {
+                    FileOutputStream(file).use { props.store(it, null) }
+                }
             } catch (_: Exception) {
                 
             }
         }
     }
 
-    override fun getString(key: String, defaultValue: String): String = props.getProperty(key, defaultValue) ?: defaultValue
-    override fun putString(key: String, value: String) { props.setProperty(key, value); save() }
-    override fun getBoolean(key: String, defaultValue: Boolean): Boolean = props.getProperty(key, defaultValue.toString()).toBoolean()
-    override fun putBoolean(key: String, value: Boolean) { props.setProperty(key, value.toString()); save() }
-    override fun getInt(key: String, defaultValue: Int): Int = props.getProperty(key, defaultValue.toString()).toIntOrNull() ?: defaultValue
-    override fun putInt(key: String, value: Int) { props.setProperty(key, value.toString()); save() }
+    override fun getString(key: String, defaultValue: String): String = synchronized(props) { props.getProperty(key, defaultValue) ?: defaultValue }
+    override fun putString(key: String, value: String) { synchronized(props) { props.setProperty(key, value) }; save() }
+    override fun getBoolean(key: String, defaultValue: Boolean): Boolean = synchronized(props) { props.getProperty(key, defaultValue.toString()).toBoolean() }
+    override fun putBoolean(key: String, value: Boolean) { synchronized(props) { props.setProperty(key, value.toString()) }; save() }
+    override fun getInt(key: String, defaultValue: Int): Int = synchronized(props) { props.getProperty(key, defaultValue.toString()).toIntOrNull() ?: defaultValue }
+    override fun putInt(key: String, value: Int) { synchronized(props) { props.setProperty(key, value.toString()) }; save() }
     override fun getStringSet(key: String, defaultValue: Set<String>): Set<String> {
-        val value = props.getProperty(key) ?: return defaultValue
+        val value = synchronized(props) { props.getProperty(key) } ?: return defaultValue
         return value.split(",").filter { it.isNotEmpty() }.toSet()
     }
-    override fun putStringSet(key: String, value: Set<String>) { props.setProperty(key, value.joinToString(",")); save() }
+    override fun putStringSet(key: String, value: Set<String>) { synchronized(props) { props.setProperty(key, value.joinToString(",")) }; save() }
 
     companion object {
         @Volatile

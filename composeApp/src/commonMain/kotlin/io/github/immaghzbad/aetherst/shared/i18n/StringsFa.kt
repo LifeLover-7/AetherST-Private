@@ -187,6 +187,8 @@ object StringsFa : AppStrings {
     override val WIW_SCAN_SUB = "هر دو هاپ رو اسکن می‌کنه (اگه دستی وارد کنی، دستی برنده‌ست)"
     override val GOOL_CLASSIC_MODE = "حالت Classic (WireGuard داخل WireGuard)"
     override val GOOL_CLASSIC_MODE_SUB = "تونل دوگانه WireGuard خالص؛ در صورت غیرفعال بودن از روش مدرن WireGuard داخل MASQUE (ضد فیلتر قوی‌تر) استفاده می‌شود"
+    override val AVOID_IRAN_EXIT = "مسدودسازی خروج ایران (IR) و جداسازی هاپ‌ها"
+    override val AVOID_IRAN_EXIT_SUB = "خروجی ایران را رد می‌کند (--exit-loc !IR) و دو هاپ را از رنج جدا برمی‌گزیند. توجه: کلادفلر WARP/Gool/MIM امکان قفل قطعی روی ترکیه (TR) یا آذربایجان (AZ) ندارد؛ برای کشور مشخص از WireGuard یا SOCKS5 اختصاصی استفاده کنید."
     override val MASQUE_INNER_MTU = "MTU داخلی MASQUE (صفر = خودکار)"
     override val NETSTACK_TCP_RX = "بافر RX نت‌استک (صفر = خودکار)"
     override val NETSTACK_TCP_TX = "بافر TX نت‌استک (صفر = خودکار)"

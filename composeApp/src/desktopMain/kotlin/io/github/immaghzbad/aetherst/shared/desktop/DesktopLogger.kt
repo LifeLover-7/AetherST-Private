@@ -15,6 +15,9 @@ object DesktopLogger {
     private val lock = ReentrantLock()
     private var logFile: File? = null
     private var fallbackFile: File? = null
+    private var primaryWriter: BufferedWriter? = null
+    private var fallbackWriter: BufferedWriter? = null
+    private var pendingFlushCount = 0
     @Volatile private var initialized = false
     private const val MAX_FILE_SIZE_BYTES = 5 * 1024 * 1024L
     private const val MAX_ROTATED_FILES = 3
@@ -88,9 +91,9 @@ object DesktopLogger {
         val file = logFile
         val fallback = fallbackFile
         lock.withLock {
-            if (file != null) rawWriteLocked(level, tag, message, file)
+            if (file != null) rawWriteLocked(level, tag, message, file, isPrimary = true)
             if (fallback != null && fallback != file) {
-                try { rawWriteLocked(level, tag, message, fallback) } catch (_: Exception) {}
+                try { rawWriteLocked(level, tag, message, fallback, isPrimary = false) } catch (_: Exception) {}
             }
             if (file == null && fallback == null) {
                 try { System.err.println("[$level] [$tag] $message") } catch (_: Exception) {}
@@ -98,24 +101,57 @@ object DesktopLogger {
         }
     }
 
-    private fun rawWriteLocked(level: String, tag: String, message: String, file: File) {
+    private fun rawWriteLocked(level: String, tag: String, message: String, file: File, isPrimary: Boolean = true) {
         try {
-            rotateIfNeededLocked(file)
+            val rotated = rotateIfNeededLocked(file)
+            if (rotated) {
+                if (isPrimary) {
+                    runCatching { primaryWriter?.close() }
+                    primaryWriter = null
+                } else {
+                    runCatching { fallbackWriter?.close() }
+                    fallbackWriter = null
+                }
+            }
+            val writer = if (isPrimary) {
+                primaryWriter ?: BufferedWriter(OutputStreamWriter(FileOutputStream(file, true), StandardCharsets.UTF_8)).also { primaryWriter = it }
+            } else {
+                fallbackWriter ?: BufferedWriter(OutputStreamWriter(FileOutputStream(file, true), StandardCharsets.UTF_8)).also { fallbackWriter = it }
+            }
             val ts = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(Date())
             val cleanMessage = message.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
-            val line = "[$ts] [$level] [$tag] $cleanMessage${System.lineSeparator()}"
-            BufferedWriter(OutputStreamWriter(FileOutputStream(file, true), StandardCharsets.UTF_8)).use { w ->
-                w.write(line)
-                w.flush()
+            writer.write("[$ts] [$level] [$tag] $cleanMessage")
+            writer.newLine()
+            pendingFlushCount++
+            if (pendingFlushCount >= 8 || level == "ERROR" || level == "WARN") {
+                writer.flush()
+                if (!isPrimary || fallbackFile == null) pendingFlushCount = 0
             }
         } catch (e: Throwable) {
+            if (isPrimary) {
+                runCatching { primaryWriter?.close() }
+                primaryWriter = null
+            } else {
+                runCatching { fallbackWriter?.close() }
+                fallbackWriter = null
+            }
             try { System.err.println("[$level] [$tag] $message | writeFailed=${e.message}") } catch (_: Exception) {}
         }
     }
 
-    private fun rotateIfNeededLocked(file: File) {
+    fun flush() {
+        lock.withLock {
+            runCatching { primaryWriter?.flush() }
+            runCatching { fallbackWriter?.flush() }
+            pendingFlushCount = 0
+        }
+    }
+
+    private fun rotateIfNeededLocked(file: File): Boolean {
         try {
-            if (!file.exists() || file.length() < MAX_FILE_SIZE_BYTES) return
+            if (!file.exists() || file.length() < MAX_FILE_SIZE_BYTES) return false
+            runCatching { primaryWriter?.close() }; primaryWriter = null
+            runCatching { fallbackWriter?.close() }; fallbackWriter = null
             for (i in MAX_ROTATED_FILES downTo 1) {
                 val src = if (i == 1) file else File(file.parentFile, "aetherst.log.${i - 1}")
                 val dst = File(file.parentFile, "aetherst.log.$i")
@@ -131,7 +167,9 @@ object DesktopLogger {
                 w.write(line)
                 w.flush()
             }
+            return true
         } catch (_: Exception) {
+            return false
         }
     }
 

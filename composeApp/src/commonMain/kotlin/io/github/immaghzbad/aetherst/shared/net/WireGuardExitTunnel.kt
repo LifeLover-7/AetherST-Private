@@ -56,7 +56,8 @@ class WireGuardExitTunnel(
     private val primarySocksHost: String = "127.0.0.1",
     private val primarySocksPort: Int = 2020,
     val localListenPort: Int = 10805,
-    private val protectDatagramSocket: ((DatagramSocket) -> Boolean)? = null
+    private val protectDatagramSocket: ((DatagramSocket) -> Boolean)? = null,
+    private val forceIpv4ExitDns: Boolean = false
 ) {
     private val isRunning = AtomicBoolean(false)
     @Volatile private var process: Process? = null
@@ -570,7 +571,8 @@ class WireGuardExitTunnel(
             // METHOD 1A: Sing-box v1.14.4 Endpoints + LocalSocks5UdpBridge (0.0.0.0:0 UDP ASSOCIATE)
             // =========================================================================
             if (isRunning.get() && layer1Ready && singBoxBin != null) {
-                for (tryPort in candidatePorts.take(2)) {
+                val m1Ports = if (forceIpv4ExitDns) listOf(configuredPort) else candidatePorts.take(2)
+                for (tryPort in m1Ports) {
                     if (!isRunning.get()) return false
                     runCatching { socksUdpBridge?.close() }
                     val bridge = LocalSocks5UdpBridge(
@@ -672,7 +674,7 @@ class WireGuardExitTunnel(
                 val protonDir = File(workDir, "proton_wg").apply { mkdirs() }
                 val primaryV4 = v4.split(',').firstOrNull()?.trim()?.substringBefore('/')?.ifBlank { "10.2.0.2" } ?: "10.2.0.2"
                 val primaryV6 = v6.split(',').firstOrNull()?.trim()?.substringBefore('/')?.ifBlank { "2606:4700:110::2" } ?: "2606:4700:110::2"
-                for (tryPort in candidatePorts.take(2)) {
+                for (tryPort in (if (forceIpv4ExitDns) listOf(configuredPort) else candidatePorts.take(2))) {
                     if (!isRunning.get()) return false
                     val protonToml = File(protonDir, "proton.toml")
                     protonDir.listFiles()?.forEach { f ->
@@ -747,7 +749,7 @@ class WireGuardExitTunnel(
                     port = relay.listenPort
                 )
 
-                for (tryPort in candidatePorts.take(2)) {
+                for (tryPort in (if (forceIpv4ExitDns) listOf(configuredPort) else candidatePorts.take(2))) {
                     if (!isRunning.get()) return false
                     LogRepository.i(
                         "[WgExit] Method 3: Chaining Sing-box 1.14.4 Dual Endpoints warp-out (${warpIdentity.endpoint}:${warpIdentity.port} via relay:${relay.listenPort}, MTU=1280) -> proton-out ($endpointHost:$tryPort, MTU=$INNER_WG_SAFE_MTU)...",
@@ -938,17 +940,19 @@ class WireGuardExitTunnel(
     ): String {
         val addresses = mutableListOf<String>()
         addresses.addAll(formatJsonStringList(v4, isV6 = false))
-        if (v6.isNotBlank()) {
+        val includeV6 = !forceIpv4ExitDns && v6.isNotBlank() && allowedIpsV6.isNotBlank()
+        if (v6.isNotBlank() && !forceIpv4ExitDns) {
             addresses.addAll(formatJsonStringList(v6, isV6 = true))
         }
         val addressJson = addresses.joinToString(", ") { "\"$it\"" }
 
         val allowed = mutableListOf<String>()
         allowed.addAll(formatJsonStringList(allowedIpsV4.ifBlank { "0.0.0.0/0" }, isV6 = false))
-        if (v6.isNotBlank() && allowedIpsV6.isNotBlank()) {
+        if (includeV6) {
             allowed.addAll(formatJsonStringList(allowedIpsV6, isV6 = true))
         }
         val allowedJson = allowed.distinct().joinToString(", ") { "\"$it\"" }
+        val dnsStrategyLine = if (forceIpv4ExitDns) ",\n            \"strategy\": \"ipv4_only\"" else ""
 
         val pskField = if (presharedKey.isNotBlank()) ",\n                  \"pre_shared_key\": \"${presharedKey.trim()}\"" else ""
         val keepaliveField = if (keepalive > 0) ",\n                  \"persistent_keepalive_interval\": $keepalive" else ""
@@ -975,7 +979,7 @@ class WireGuardExitTunnel(
                 "server_port": 53,
                 "detour": "proton-out"
               }
-            ],
+            ]$dnsStrategyLine,
             "final": "dns-cf-tcp"
           },
           "inbounds": [
@@ -1046,17 +1050,19 @@ class WireGuardExitTunnel(
     ): String {
         val addresses = mutableListOf<String>()
         addresses.addAll(formatJsonStringList(v4, isV6 = false))
-        if (v6.isNotBlank()) {
+        val includeV6 = !forceIpv4ExitDns && v6.isNotBlank() && allowedIpsV6.isNotBlank()
+        if (v6.isNotBlank() && !forceIpv4ExitDns) {
             addresses.addAll(formatJsonStringList(v6, isV6 = true))
         }
         val addressJson = addresses.joinToString(", ") { "\"$it\"" }
 
         val allowed = mutableListOf<String>()
         allowed.addAll(formatJsonStringList(allowedIpsV4.ifBlank { "0.0.0.0/0" }, isV6 = false))
-        if (v6.isNotBlank() && allowedIpsV6.isNotBlank()) {
+        if (includeV6) {
             allowed.addAll(formatJsonStringList(allowedIpsV6, isV6 = true))
         }
         val allowedJson = allowed.distinct().joinToString(", ") { "\"$it\"" }
+        val dnsStrategyLine = if (forceIpv4ExitDns) ",\n            \"strategy\": \"ipv4_only\"" else ""
 
         val pskField = if (presharedKey.isNotBlank()) ",\n                  \"pre_shared_key\": \"${presharedKey.trim()}\"" else ""
         val keepaliveField = if (keepalive > 0) ",\n                  \"persistent_keepalive_interval\": $keepalive" else ""
@@ -1083,7 +1089,7 @@ class WireGuardExitTunnel(
                 "server_port": 53,
                 "detour": "proton-out"
               }
-            ],
+            ]$dnsStrategyLine,
             "final": "dns-cf-tcp"
           },
           "inbounds": [
@@ -1162,17 +1168,19 @@ class WireGuardExitTunnel(
     ): String {
         val addresses = mutableListOf<String>()
         addresses.addAll(formatJsonStringList(v4, isV6 = false))
-        if (v6.isNotBlank()) {
+        val includeV6 = !forceIpv4ExitDns && v6.isNotBlank() && allowedIpsV6.isNotBlank()
+        if (v6.isNotBlank() && !forceIpv4ExitDns) {
             addresses.addAll(formatJsonStringList(v6, isV6 = true))
         }
         val addressJson = addresses.joinToString(", ") { "\"$it\"" }
 
         val allowed = mutableListOf<String>()
         allowed.addAll(formatJsonStringList(allowedIpsV4.ifBlank { "0.0.0.0/0" }, isV6 = false))
-        if (v6.isNotBlank() && allowedIpsV6.isNotBlank()) {
+        if (includeV6) {
             allowed.addAll(formatJsonStringList(allowedIpsV6, isV6 = true))
         }
         val allowedJson = allowed.distinct().joinToString(", ") { "\"$it\"" }
+        val dnsStrategyLine = if (forceIpv4ExitDns) ",\n            \"strategy\": \"ipv4_only\"" else ""
 
         val pskField = if (presharedKey.isNotBlank()) ",\n                  \"pre_shared_key\": \"${presharedKey.trim()}\"" else ""
         val keepaliveField = if (keepalive > 0) ",\n                  \"persistent_keepalive_interval\": $keepalive" else ""
@@ -1216,7 +1224,7 @@ class WireGuardExitTunnel(
                 "server_port": 53,
                 "detour": "proton-out"
               }
-            ],
+            ]$dnsStrategyLine,
             "final": "dns-cf-tcp"
           },
           "inbounds": [
@@ -1580,6 +1588,8 @@ class WireGuardExitTunnel(
             LogRepository.w("[WgExit] sing-box candidate is not an executable file: $path", "WgExit")
             return false
         }
+        val cacheKey = "${file.absolutePath}|${file.length()}|${file.lastModified()}"
+        singBoxVersionCache[cacheKey]?.let { return it }
         return try {
             val process = ProcessBuilder(file.absolutePath, "version").redirectErrorStream(true).start()
             val finished = process.waitFor(4, TimeUnit.SECONDS)
@@ -1592,7 +1602,9 @@ class WireGuardExitTunnel(
             val version = Regex("""(?i)sing-box\s+version\s+([0-9]+\.[0-9]+\.[0-9]+)""")
                 .find(output)?.groupValues?.getOrNull(1)
             LogRepository.i("[WgExit] Runtime sing-box version=${version ?: "unrecognized"}; required=1.14.4; path=$path", "WgExit")
-            process.exitValue() == 0 && version == "1.14.4"
+            val valid = process.exitValue() == 0 && version == "1.14.4"
+            if (valid) singBoxVersionCache[cacheKey] = true
+            valid
         } catch (e: Exception) {
             LogRepository.w("[WgExit] Could not verify sing-box runtime version at $path: ${e.javaClass.simpleName}: ${e.message}", "WgExit")
             false
@@ -1769,6 +1781,7 @@ class WireGuardExitTunnel(
 
     companion object {
         const val INNER_WG_SAFE_MTU = 1120
+        private val singBoxVersionCache = ConcurrentHashMap<String, Boolean>()
 
         /**
          * Probes WireGuard profiles using UDP (and Layer-1 SOCKS5 UDP ASSOCIATE when active)

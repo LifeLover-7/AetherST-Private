@@ -28,10 +28,15 @@ object WindowsMemoryTrimmer {
     private val trimmerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     @Volatile
     private var isStarted = false
+    @Volatile
+    private var lastTrimAtMs = 0L
 
-    fun trim() {
+    fun trim(triggerGc: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (now - lastTrimAtMs < 5000L) return
+        lastTrimAtMs = now
         try {
-            System.gc()
+            if (triggerGc) System.gc()
             val k32 = kernel32 ?: return
             val proc = k32.GetCurrentProcess()
             k32.SetProcessWorkingSetSize(proc, -1L, -1L)
@@ -42,15 +47,9 @@ object WindowsMemoryTrimmer {
         if (isStarted) return
         isStarted = true
         trimmerScope.launch {
-            // First trim 3 seconds after boot (after UI layout settles)
-            delay(3000)
-            trim()
-
-            // Continuous background trim every 15 seconds
-            while (isActive) {
-                delay(15000)
-                trim()
-            }
+            // Trim working set once after startup settles; avoid aggressive 15s System.gc() thrashing
+            delay(8000)
+            trim(triggerGc = false)
         }
     }
 }

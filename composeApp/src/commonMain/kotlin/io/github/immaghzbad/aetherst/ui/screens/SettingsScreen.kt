@@ -983,10 +983,12 @@ private fun NetworkPage(
         }
         if (config.protocol == AetherProtocol.GOOL) {
             IosSwitchRow(icon = Icons.AutoMirrored.Filled.AltRoute, iconBg = AppPalette.accent, title = strings.GOOL_CLASSIC_MODE, subtitle = strings.GOOL_CLASSIC_MODE_SUB, checked = config.goolClassic, onCheckedChange = { onUpdateConfig(config.copy(goolClassic = it)) }, testTag = "switch_gool_classic"); AppDivider()
-            IosSwitchRow(icon = Icons.Default.Public, iconBg = IosActiveGreen, title = "ترجیح کشورهای همسایه (Gool Neighbor Egress)", subtitle = "قفل کردن لایه دوم روی دیتاسنترهای نزدیک ایران (ترکیه، آذربایجان، امارات، ارمنستان)", checked = config.goolNeighborEgress, onCheckedChange = { onUpdateConfig(config.copy(goolNeighborEgress = it)) }, testTag = "switch_gool_neighbor"); AppDivider()
             IosInputFieldRow(icon = Icons.AutoMirrored.Filled.AltRoute, iconBg = AppPalette.accentVariant, label = strings.WIW_OUTER, value = config.wiwOuter, onValueChange = { onUpdateConfig(config.copy(wiwOuter = it)) }, placeholder = "e.g. 162.159.192.1:2408", testTag = "wiw_outer_input"); AppDivider()
             IosInputFieldRow(icon = Icons.AutoMirrored.Filled.AltRoute, iconBg = AppPalette.accentVariant, label = strings.WIW_INNER, value = config.wiwInner, onValueChange = { onUpdateConfig(config.copy(wiwInner = it)) }, placeholder = "e.g. 188.114.96.1:2408", testTag = "wiw_inner_input"); AppDivider()
             IosSwitchRow(icon = Icons.Default.Radar, iconBg = AppPalette.statusScanning, title = strings.WIW_SCAN, subtitle = strings.WIW_SCAN_SUB, checked = config.wiwScan, onCheckedChange = { onUpdateConfig(config.copy(wiwScan = it)) }, testTag = "switch_wiw_scan"); AppDivider()
+        }
+        if (config.exitNodeMode == ExitNodeMode.DIRECT) {
+            IosSwitchRow(icon = Icons.Default.Public, iconBg = IosActiveGreen, title = strings.AVOID_IRAN_EXIT, subtitle = strings.AVOID_IRAN_EXIT_SUB, checked = config.goolNeighborEgress, onCheckedChange = { onUpdateConfig(config.copy(goolNeighborEgress = it)) }, testTag = "switch_gool_neighbor"); AppDivider()
         }
         if (config.protocol == AetherProtocol.WG || config.protocol == AetherProtocol.GOOL) {
             IosSwitchRow(icon = Icons.Default.Bolt, iconBg = AppPalette.statusScanning, title = strings.KEEPALIVE_PACKETS, subtitle = if (config.keepaliveEnabled) strings.KEEPALIVE_ON_SUB else strings.KEEPALIVE_OFF_SUB, checked = config.keepaliveEnabled, onCheckedChange = { onUpdateConfig(config.copy(keepaliveEnabled = it)) }, testTag = "switch_keepalive_enabled"); AppDivider()

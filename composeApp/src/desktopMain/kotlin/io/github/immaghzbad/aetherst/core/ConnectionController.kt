@@ -82,6 +82,8 @@ actual object ConnectionController {
         @Volatile private var activeTargetPort = 2020
         @Volatile private var isPsiphonActive = false
         @Volatile private var isUserInitiatedStop = false
+        @Volatile private var lastTrafficFetchMs = 0L
+        @Volatile private var lastWintunPair = Pair(0L, 0L)
         @Volatile private var wgExitTunnel: io.github.immaghzbad.aetherst.shared.net.WireGuardExitTunnel? = null
         @Volatile private var customSocksRelay: io.github.immaghzbad.aetherst.shared.net.CustomSocks5Relay? = null
         @Volatile private var firefoxVpnTunnel: io.github.immaghzbad.aetherst.shared.net.FirefoxVpnExitTunnel? = null
@@ -134,7 +136,7 @@ actual object ConnectionController {
                             val msg = e.message ?: e.javaClass.simpleName
                             _lastError.value = msg
                             LogRepository.e("[Controller] Connection error: $msg")
-                            doStop()
+                            doStop(clearKillSwitch = true)
                             _status.value = ConnectionStatus.ERROR
                         }
                     }
@@ -144,11 +146,113 @@ actual object ConnectionController {
 
         private suspend fun doStart() {
             LogRepository.i("[Controller] Initializing Aether Layer-1 core connection process...", "AetherSystem")
+            activeTargetPort = -1
+            IpInfoRepository.reset()
+            val rawConfig = AetherConfigRepository.getInstance(getSettings(context)).config.value.effectiveZeroTrustConfig()
+            val workDir = File(getSystemUtils(context).getFilesDir()).apply { mkdirs() }
+            val isWindowsOs = System.getProperty("os.name").orEmpty().lowercase().contains("win")
+
+            // Pre-flight validation BEFORE touching Layer-1 core, firewall, or Wintun
+            if ((rawConfig.connectionMode == ConnectionMode.TUNNEL || rawConfig.killSwitch) &&
+                isWindowsOs && !Elevation.isElevated()
+            ) {
+                throw IllegalStateException("Administrator privileges are required for TUN mode and Kill Switch on Windows.")
+            }
+            if (rawConfig.exitNodeMode == ExitNodeMode.FIREFOX_VPN && rawConfig.firefoxVpnToken.isBlank()) {
+                throw IllegalStateException("Firefox VPN requires signing in first. Open the Firefox VPN login dialog to authenticate.")
+            }
+            if (rawConfig.exitNodeMode == ExitNodeMode.CUSTOM_SOCKS5 && rawConfig.customSocks5Host.isBlank()) {
+                throw IllegalStateException("Custom SOCKS5 host is blank.")
+            }
+            if (rawConfig.exitNodeMode == ExitNodeMode.CUSTOM_WG) {
+                val preWg = if (rawConfig.customWgAutoSelect && rawConfig.customWgProfiles.isNotEmpty()) {
+                    io.github.immaghzbad.aetherst.shared.net.WireGuardExitTunnel.selectFastestProfile(
+                        rawConfig.customWgProfiles,
+                        rawConfig.customWgConfig
+                    )
+                } else {
+                    rawConfig.customWgConfig
+                }
+                if (!preWg.isValid()) {
+                    throw IllegalStateException("Custom WireGuard config is incomplete or missing")
+                }
+            }
+
             if (!canReachGatewayOrInternet()) {
                 throw IllegalStateException("No internet connection detected")
             }
-            val config = AetherConfigRepository.getInstance(getSettings(context)).config.value.effectiveZeroTrustConfig()
-            var effectiveConfig = config
+
+            val physicalInfo = DesktopRoutingManager.detectPhysicalInterface()
+
+            // Prevent AUTO perfProfile from enabling aether.exe server-tier "High (scan concurrency cap=unlimited)"
+            var effectiveConfig = rawConfig.let { cfg ->
+                var patched = if (cfg.perfProfile == AetherPerfProfile.AUTO) {
+                    cfg.copy(perfProfile = AetherPerfProfile.MEDIUM)
+                } else {
+                    cfg
+                }
+                if (patched.protocol == AetherProtocol.GOOL || patched.protocol == AetherProtocol.MIM || patched.mimEnabled) {
+                    val nestedHttp = if (patched.httpVersion == MasqueHttpVersion.AUTO) MasqueHttpVersion.H2 else patched.httpVersion
+                    val nestedH2 = nestedHttp == MasqueHttpVersion.H2
+                    val nestedScan = when (patched.scanMode) {
+                        AetherScanMode.BALANCED -> if (patched.goolNeighborEgress) AetherScanMode.VERIFIED else AetherScanMode.TURBO
+                        else -> patched.scanMode
+                    }
+                    val nestedNoise = if (patched.noise == AetherNoise.OFF) {
+                        if (patched.protocol == AetherProtocol.MIM || patched.mimEnabled) AetherNoise.FIREWALL else AetherNoise.BALANCED
+                    } else {
+                        patched.noise
+                    }
+                    patched = patched.copy(
+                        ipMode = if (patched.ipMode == AetherIpMode.AUTO) AetherIpMode.IPV4 else patched.ipMode,
+                        noise = nestedNoise,
+                        scanMode = nestedScan,
+                        httpVersion = nestedHttp,
+                        h2Mode = nestedH2,
+                        h2Fragment = if (nestedH2) true else patched.h2Fragment,
+                        fragmentSize = patched.fragmentSize.ifBlank { "30-60" },
+                        fragmentDelay = patched.fragmentDelay.ifBlank { "5-15" },
+                        masqueSni = patched.masqueSni.ifBlank { "consumer-masque.cloudflareclient.com" },
+                        masqueMtu = if (patched.protocol == AetherProtocol.MIM || patched.mimEnabled) 1500 else patched.masqueMtu,
+                        mtu = patched.mtu.coerceIn(1120, 1280),
+                        validateSecs = patched.validateSecs.coerceAtLeast(15)
+                    )
+                } else if (patched.ipMode == AetherIpMode.AUTO &&
+                    (patched.connectionMode == ConnectionMode.TUNNEL || patched.ipv6Leak || !physicalInfo.hasIpv6DefaultRoute)
+                ) {
+                    patched = patched.copy(ipMode = AetherIpMode.IPV4)
+                }
+                patched
+            }
+
+            val coreExesForSecurity = if (effectiveConfig.killSwitch || effectiveConfig.connectionMode == ConnectionMode.TUNNEL) {
+                listOf("aether", "sing-box", "hev-socks5-tunnel", "psiphon-tunnel-core", "cloak")
+                    .mapNotNull { name ->
+                        runCatching { io.github.immaghzbad.aetherst.shared.core.getBinaryManager(context).prepareBinary(name) }.getOrNull()
+                    }
+                    .toSet()
+            } else {
+                emptySet()
+            }
+
+            if (effectiveConfig.killSwitch) {
+                val ksBypassExes = when {
+                    effectiveConfig.strictKillSwitch -> emptySet()
+                    effectiveConfig.tunnelAllApps -> effectiveConfig.excludedPackages
+                    else -> computeBypassExesLocked(effectiveConfig, coreExesForSecurity)
+                }
+                val ksOk = DesktopKillSwitch.enable(
+                    dataDir = workDir,
+                    mode = effectiveConfig.connectionMode,
+                    coreExes = coreExesForSecurity,
+                    bypassExes = ksBypassExes,
+                    strict = effectiveConfig.strictKillSwitch,
+                    tunName = TunHelper.TUN_NAME
+                )
+                if (!ksOk) {
+                    throw IllegalStateException("Failed to activate Windows Firewall Kill Switch (ensure Administrator rights)")
+                }
+            }
 
             if (CloakController.isSupported(effectiveConfig)) {
                 val started = runCatching { CloakController.start(context, effectiveConfig) }.getOrDefault(false)
@@ -158,8 +262,10 @@ actual object ConnectionController {
                 }
             }
 
-            baseTx = getWintunBytes().first
-            baseRx = getWintunBytes().second
+            baseTx = 0L
+            baseRx = 0L
+            lastTrafficFetchMs = 0L
+            lastWintunPair = Pair(0L, 0L)
 
             val configuredUserSocks = effectiveConfig.socksPort.toIntOrNull() ?: 2020
             val configuredUserHttp = (effectiveConfig.httpPort.toIntOrNull() ?: 2021).let {
@@ -183,7 +289,10 @@ actual object ConnectionController {
                         }
                         if (_status.value != ConnectionStatus.STOPPED && s != ConnectionStatus.STOPPED) {
                             if (s == ConnectionStatus.RUNNING || s == ConnectionStatus.SOCKS_READY || s == ConnectionStatus.DATAPLANE_VALIDATED) {
-                                if (DesktopRoutingManager.isActive() && (!needsExitNode || activeTargetPort != internalCoreSocks)) {
+                                if (DesktopRoutingManager.isActive() &&
+                                    (!needsExitNode || activeTargetPort != internalCoreSocks) &&
+                                    (effectiveConfig.connectionMode != ConnectionMode.TUNNEL || TunHelper.isActive())
+                                ) {
                                     _status.value = ConnectionStatus.RUNNING
                                 }
                             } else if (_status.value != ConnectionStatus.RECONNECTING) {
@@ -194,40 +303,47 @@ actual object ConnectionController {
                 }
             }
 
-            val workDir = File(getSystemUtils(context).getFilesDir()).apply { mkdirs() }
             runCatching { File(workDir, "config-runtime.json").delete() }
+            if (effectiveConfig.protocol == AetherProtocol.GOOL || effectiveConfig.protocol == AetherProtocol.MIM || effectiveConfig.mimEnabled) {
+                clearGoolMimLastconn(workDir)
+            }
 
-            val physicalInfo = DesktopRoutingManager.detectPhysicalInterface()
-
-            val runnerConfig = effectiveConfig.copy(
-                socksPort = internalCoreSocks.toString(),
-                httpProxyEnabled = true,
-                httpPort = internalCoreHttp.toString()
-            )
-            runner.start(
-                config = runnerConfig,
-                bindAddress = "127.0.0.1:$internalCoreSocks",
-                onCodeRequired = { _isWaitingForCode.value = true },
-                inputProvider = { loginCodeChannel.receive() }
-            )
-
-            var coreReady = false
-            for (i in 0..360) {
-                currentCoroutineContext().ensureActive()
-                val currentRunnerStatus = runner.connectionStatus.value
-                val portOpen = probePort("127.0.0.1", internalCoreSocks)
-                if (currentRunnerStatus == ConnectionStatus.RUNNING ||
-                    currentRunnerStatus == ConnectionStatus.DATAPLANE_VALIDATED ||
-                    currentRunnerStatus == ConnectionStatus.SOCKS_READY ||
-                    (i > 20 && portOpen && effectiveConfig.protocol != AetherProtocol.GOOL && effectiveConfig.protocol != AetherProtocol.MIM)
-                ) {
-                    coreReady = true
-                    break
+            var coreReady = runLayer1Attempt(effectiveConfig, internalCoreSocks, internalCoreHttp)
+            if (!coreReady && !isUserInitiatedStop) {
+                when {
+                    effectiveConfig.protocol == AetherProtocol.MIM || effectiveConfig.mimEnabled -> {
+                        LogRepository.w("[MIM] Dual-MASQUE Layer-1 failed/stalled; falling back to MASQUE-carried Gool...", "AetherSystem")
+                        runCatching { runner.stop() }
+                        clearGoolMimLastconn(workDir)
+                        delay(450.milliseconds)
+                        effectiveConfig = effectiveConfig.copy(
+                            protocol = AetherProtocol.GOOL,
+                            mimEnabled = false,
+                            goolClassic = false,
+                            noise = if (effectiveConfig.noise == AetherNoise.FIREWALL) AetherNoise.BALANCED else effectiveConfig.noise
+                        )
+                        _status.value = ConnectionStatus.STARTING
+                        coreReady = runLayer1Attempt(effectiveConfig, internalCoreSocks, internalCoreHttp)
+                        if (!coreReady && !isUserInitiatedStop) {
+                            LogRepository.w("[GOOL] MASQUE-carried Gool failed; falling back to Classic Gool (WireGuard-in-WireGuard)...", "AetherSystem")
+                            runCatching { runner.stop() }
+                            clearGoolMimLastconn(workDir)
+                            delay(450.milliseconds)
+                            effectiveConfig = effectiveConfig.copy(goolClassic = true)
+                            _status.value = ConnectionStatus.STARTING
+                            coreReady = runLayer1Attempt(effectiveConfig, internalCoreSocks, internalCoreHttp)
+                        }
+                    }
+                    effectiveConfig.protocol == AetherProtocol.GOOL && !effectiveConfig.goolClassic -> {
+                        LogRepository.w("[GOOL] MASQUE-carried Gool failed/stalled; falling back to Classic Gool (WireGuard-in-WireGuard)...", "AetherSystem")
+                        runCatching { runner.stop() }
+                        clearGoolMimLastconn(workDir)
+                        delay(450.milliseconds)
+                        effectiveConfig = effectiveConfig.copy(goolClassic = true)
+                        _status.value = ConnectionStatus.STARTING
+                        coreReady = runLayer1Attempt(effectiveConfig, internalCoreSocks, internalCoreHttp)
+                    }
                 }
-                if (i > 10 && currentRunnerStatus == ConnectionStatus.ERROR) {
-                    break
-                }
-                delay(250.milliseconds)
             }
 
             if (!coreReady) {
@@ -239,7 +355,7 @@ actual object ConnectionController {
                 }
                 _lastError.value = errMsg
                 LogRepository.e("[Controller] $errMsg")
-                doStop()
+                doStop(clearKillSwitch = true)
                 _status.value = ConnectionStatus.ERROR
                 return
             }
@@ -249,6 +365,20 @@ actual object ConnectionController {
 
             if (effectiveConfig.exitNodeMode == ExitNodeMode.PSIPHON_POOL && PsiphonController.isSupported(effectiveConfig)) {
                 _status.value = ConnectionStatus.VALIDATING
+                // Ensure Layer-1 HTTP CONNECT proxy is listening before starting Psiphon over it
+                var httpReady = false
+                for (h in 0..20) {
+                    currentCoroutineContext().ensureActive()
+                    if (probePort("127.0.0.1", internalCoreHttp)) {
+                        httpReady = true
+                        break
+                    }
+                    delay(250.milliseconds)
+                }
+                if (!httpReady) {
+                    throw IllegalStateException("Layer-1 HTTP proxy (127.0.0.1:$internalCoreHttp) did not become ready for Psiphon chaining")
+                }
+
                 val upstreamUrl = "http://127.0.0.1:$internalCoreHttp"
                 LogRepository.i("[Controller] Chaining Psiphon over Aether Layer-1 HTTP proxy $upstreamUrl", "Psiphon")
 
@@ -260,40 +390,27 @@ actual object ConnectionController {
 
                 if (psiphonStarted) {
                     var psiphonReady = false
-                    for (i in 0..30) {
+                    for (i in 0..45) {
                         currentCoroutineContext().ensureActive()
-                        if (PsiphonController.isConnected()) {
+                        if (!PsiphonController.isRunning()) {
+                            break
+                        }
+                        if (PsiphonController.isConnected() && probePort("127.0.0.1", PsiphonController.getPort())) {
                             psiphonReady = true
                             break
                         }
                         delay(1000.milliseconds)
                     }
 
-                    if (!psiphonReady) {
-                        LogRepository.w("[Controller] Psiphon over HTTP proxy timed out; retrying direct Psiphon fallback...", "Psiphon")
-                        runCatching { PsiphonController.stop() }
-                        delay(400.milliseconds)
-                        if (PsiphonController.start(context = context, config = effectiveConfig, upstream = null)) {
-                            for (i in 0..20) {
-                                currentCoroutineContext().ensureActive()
-                                if (PsiphonController.isConnected()) {
-                                    psiphonReady = true
-                                    break
-                                }
-                                delay(1000.milliseconds)
-                            }
-                        }
-                    }
                     if (psiphonReady) {
                         effectiveUpstreamPort = PsiphonController.getPort()
                         isPsiphonActive = true
                         ActiveProxyProvider.psiphonProxyUrl = PsiphonController.getUpstreamProxy()
                         LogRepository.i("[Controller] Psiphon Chain ready! Port: $effectiveUpstreamPort", "Psiphon")
-                    } else if (effectiveConfig.protocol == AetherProtocol.GOOL || effectiveConfig.protocol == AetherProtocol.MIM) {
-                        LogRepository.w("[Controller] Psiphon unavailable; keeping validated 2-hop ${effectiveConfig.protocol} tunnel active", "Psiphon")
-                        runCatching { PsiphonController.stop() }
                     } else {
-                        throw IllegalStateException("Psiphon exit node connection timed out")
+                        val reason = PsiphonController.getLastError() ?: "Psiphon over ${effectiveConfig.protocol.displayName} handshake timed out"
+                        runCatching { PsiphonController.stop() }
+                        throw IllegalStateException(reason)
                     }
                 } else {
                     throw IllegalStateException("Psiphon exit node failed to launch")
@@ -315,13 +432,18 @@ actual object ConnectionController {
                         LogRepository.e("[Controller] Failed to prepare sing-box.exe for Custom WireGuard exit: ${e.message}", "WireGuard")
                         throw IllegalStateException("sing-box.exe missing or unusable: ${e.message}", e)
                     }
+                    val wgListenPort = resolveExitListenPort(10805, configuredUserSocks, configuredUserHttp, internalCoreSocks, internalCoreHttp)
+                    val forceV4Dns = effectiveConfig.connectionMode == ConnectionMode.TUNNEL ||
+                        effectiveConfig.ipv6Leak ||
+                        !physicalInfo.hasIpv6DefaultRoute
                     val tunnel = io.github.immaghzbad.aetherst.shared.net.WireGuardExitTunnel(
                         config = targetWgCfg,
                         binaryPath = binaryPath,
                         workingDir = workDir.absolutePath,
                         primarySocksHost = "127.0.0.1",
                         primarySocksPort = internalCoreSocks,
-                        localListenPort = 10805
+                        localListenPort = wgListenPort,
+                        forceIpv4ExitDns = forceV4Dns
                     )
                     val started = runCatching { tunnel.start() }.getOrDefault(false)
                     if (started) {
@@ -338,8 +460,9 @@ actual object ConnectionController {
                 }
             } else if (effectiveConfig.exitNodeMode == ExitNodeMode.CUSTOM_SOCKS5 && effectiveConfig.customSocks5Host.isNotBlank()) {
                 _status.value = ConnectionStatus.VALIDATING
+                val socks5ListenPort = resolveExitListenPort(10806, configuredUserSocks, configuredUserHttp, internalCoreSocks, internalCoreHttp)
                 val relay = io.github.immaghzbad.aetherst.shared.net.CustomSocks5Relay(
-                    listenPort = 10806,
+                    listenPort = socks5ListenPort,
                     primarySocksHost = "127.0.0.1",
                     primarySocksPort = internalCoreSocks,
                     remoteHost = effectiveConfig.customSocks5Host.trim(),
@@ -350,13 +473,14 @@ actual object ConnectionController {
                 val started = runCatching { relay.start() }.getOrDefault(false)
                 if (started) {
                     customSocksRelay = relay
-                    effectiveUpstreamPort = 10806
-                    LogRepository.i("[Controller] Custom SOCKS5 Exit ready on port 10806", "SOCKS5")
+                    effectiveUpstreamPort = socks5ListenPort
+                    LogRepository.i("[Controller] Custom SOCKS5 Exit ready on port $socks5ListenPort", "SOCKS5")
                 } else {
                     throw IllegalStateException("Custom SOCKS5 relay failed to connect")
                 }
             } else if (effectiveConfig.exitNodeMode == ExitNodeMode.FIREFOX_VPN) {
                 _status.value = ConnectionStatus.VALIDATING
+                val ffListenPort = resolveExitListenPort(effectiveConfig.firefoxVpnPort, configuredUserSocks, configuredUserHttp, internalCoreSocks, internalCoreHttp)
                 val binaryPath = runCatching {
                     io.github.immaghzbad.aetherst.shared.core.getBinaryManager(context).prepareBinary("sing-box")
                 }.getOrNull()
@@ -367,14 +491,14 @@ actual object ConnectionController {
                     workingDir = workDir.absolutePath,
                     primarySocksHost = "127.0.0.1",
                     primarySocksPort = internalCoreSocks,
-                    localListenPort = effectiveConfig.firefoxVpnPort
+                    localListenPort = ffListenPort
                 )
                 val started = runCatching { tunnel.start() }.getOrDefault(false)
                 if (started) {
                     firefoxVpnTunnel = tunnel
-                    effectiveUpstreamPort = effectiveConfig.firefoxVpnPort
-                    ActiveProxyProvider.firefoxVpnPort = effectiveConfig.firefoxVpnPort
-                    LogRepository.i("[Controller] Firefox VPN Exit ready on port ${effectiveConfig.firefoxVpnPort} (Exit IP: ${tunnel.verifiedExitIp ?: "Active"})", "FirefoxVpn")
+                    effectiveUpstreamPort = ffListenPort
+                    ActiveProxyProvider.firefoxVpnPort = ffListenPort
+                    LogRepository.i("[Controller] Firefox VPN Exit ready on port $ffListenPort (Exit IP: ${tunnel.verifiedExitIp ?: "Active"})", "FirefoxVpn")
                 } else {
                     val err = tunnel.lastErrorMessage ?: "Firefox VPN authentication or HTTP/2 CONNECT failed"
                     throw IllegalStateException(err)
@@ -400,7 +524,8 @@ actual object ConnectionController {
             activeTargetPort = configuredUserSocks
 
             if (effectiveConfig.connectionMode == ConnectionMode.TUNNEL) {
-                startTunnelMode(effectiveConfig, configuredUserSocks)
+                _status.value = ConnectionStatus.VALIDATING
+                startTunnelMode(effectiveConfig, configuredUserSocks, coreExesForSecurity)
             } else if (effectiveConfig.connectionMode == ConnectionMode.SYSTEM_PROXY) {
                 getSystemUtils(context).setSystemProxy("127.0.0.1", httpPort = configuredUserHttp, socksPort = configuredUserSocks)
                 if (!effectiveConfig.tunnelAllApps || effectiveConfig.excludedPackages.isNotEmpty() || effectiveConfig.blockedPackages.isNotEmpty()) {
@@ -415,6 +540,64 @@ actual object ConnectionController {
             scope.launch {
                 delay(400.milliseconds)
                 IpInfoRepository.fetchIpInfo("127.0.0.1", effectiveUpstreamPort, useProxy = true, provider = effectiveConfig.ipInfoProvider)
+                val resolved = IpInfoRepository.ipInfo.value
+                if (effectiveConfig.exitNodeMode == ExitNodeMode.DIRECT && resolved.countryCode.equals("IR", ignoreCase = true)) {
+                    LogRepository.w(
+                        "[ExitGuard] Tunnel egress IP (${resolved.ip}) resolved to IR — Cloudflare WARP routed through a domestic/nearby PoP; try Gool/MIM with Verified scan or Layer-2 (Custom WireGuard/Psiphon) to change exit country.",
+                        "ExitGuard"
+                    )
+                }
+            }
+        }
+
+        private suspend fun runLayer1Attempt(
+            attemptConfig: AetherConfig,
+            internalCoreSocks: Int,
+            internalCoreHttp: Int
+        ): Boolean {
+            val runnerConfig = attemptConfig.copy(
+                socksPort = internalCoreSocks.toString(),
+                httpProxyEnabled = true,
+                httpPort = internalCoreHttp.toString()
+            )
+            runner.start(
+                config = runnerConfig,
+                bindAddress = "127.0.0.1:$internalCoreSocks",
+                onCodeRequired = { _isWaitingForCode.value = true },
+                inputProvider = { loginCodeChannel.receive() }
+            )
+            val isNestedHop = attemptConfig.protocol == AetherProtocol.GOOL ||
+                attemptConfig.protocol == AetherProtocol.MIM ||
+                attemptConfig.mimEnabled
+            val maxIterations = if (isNestedHop) 400 else 360
+            for (i in 0..maxIterations) {
+                currentCoroutineContext().ensureActive()
+                val currentRunnerStatus = runner.connectionStatus.value
+                val portOpen = probePort("127.0.0.1", internalCoreSocks)
+                if (currentRunnerStatus == ConnectionStatus.RUNNING ||
+                    currentRunnerStatus == ConnectionStatus.DATAPLANE_VALIDATED ||
+                    currentRunnerStatus == ConnectionStatus.SOCKS_READY ||
+                    (i > 20 && portOpen && !isNestedHop)
+                ) {
+                    return true
+                }
+                if (i > 10 && currentRunnerStatus == ConnectionStatus.ERROR) {
+                    return false
+                }
+                delay(250.milliseconds)
+            }
+            return false
+        }
+
+        private fun clearGoolMimLastconn(workDir: File) {
+            runCatching {
+                workDir.listFiles()?.forEach { f ->
+                    if (f.isFile && f.name.endsWith(".lastconn") &&
+                        (f.name.startsWith("aether") || f.name.contains("gool") || f.name.contains("mim"))
+                    ) {
+                        runCatching { f.delete() }
+                    }
+                }
             }
         }
 
@@ -498,22 +681,103 @@ actual object ConnectionController {
                             inputProvider = { loginCodeChannel.receive() }
                         )
 
+                        val isNestedReconnect = effectiveConfig.protocol == AetherProtocol.GOOL ||
+                            effectiveConfig.protocol == AetherProtocol.MIM ||
+                            effectiveConfig.mimEnabled
+                        val maxWaitLoops = if (isNestedReconnect) 140 else 45
                         var ready = false
-                        for (w in 0..40) {
+                        for (w in 0..maxWaitLoops) {
                             if (isUserInitiatedStop) break
                             val rStatus = runner.connectionStatus.value
                             if (rStatus == ConnectionStatus.RUNNING ||
                                 rStatus == ConnectionStatus.DATAPLANE_VALIDATED ||
                                 rStatus == ConnectionStatus.SOCKS_READY ||
-                                (w > 15 && probePort("127.0.0.1", internalCoreSocks))
+                                (w > 15 && !isNestedReconnect && probePort("127.0.0.1", internalCoreSocks))
                             ) {
                                 ready = true
+                                break
+                            }
+                            if (w > 10 && rStatus == ConnectionStatus.ERROR) {
                                 break
                             }
                             delay(400.milliseconds)
                         }
 
                         if (ready) {
+                            var reconnectUpstream = internalCoreSocks
+                            if (effectiveConfig.exitNodeMode == ExitNodeMode.PSIPHON_POOL && PsiphonController.isSupported(effectiveConfig)) {
+                                if (!probePort("127.0.0.1", internalCoreHttp)) {
+                                    delay(500.milliseconds)
+                                }
+                                val psStarted = PsiphonController.start(context, effectiveConfig, upstream = "http://127.0.0.1:$internalCoreHttp")
+                                if (!psStarted) throw IllegalStateException("Psiphon reconnect failed to launch")
+                                var psOk = false
+                                for (pWait in 0..40) {
+                                    if (isUserInitiatedStop) break
+                                    if (!PsiphonController.isRunning()) break
+                                    if (PsiphonController.isConnected() && probePort("127.0.0.1", PsiphonController.getPort())) {
+                                        psOk = true
+                                        break
+                                    }
+                                    delay(1000.milliseconds)
+                                }
+                                if (!psOk) throw IllegalStateException("Psiphon reconnect timed out")
+                                reconnectUpstream = PsiphonController.getPort()
+                                ActiveProxyProvider.psiphonProxyUrl = PsiphonController.getUpstreamProxy()
+                                isPsiphonActive = true
+                            } else if (effectiveConfig.exitNodeMode == ExitNodeMode.CUSTOM_WG) {
+                                val targetWgCfg = if (effectiveConfig.customWgAutoSelect && effectiveConfig.customWgProfiles.isNotEmpty()) {
+                                    io.github.immaghzbad.aetherst.shared.net.WireGuardExitTunnel.selectFastestProfile(effectiveConfig.customWgProfiles, effectiveConfig.customWgConfig)
+                                } else effectiveConfig.customWgConfig
+                                val singBoxPath = io.github.immaghzbad.aetherst.shared.core.getBinaryManager(context).prepareBinary("sing-box")
+                                val wgPort = resolveExitListenPort(10805, userSocksPort, userHttpPort, internalCoreSocks, internalCoreHttp)
+                                val forceV4Dns = effectiveConfig.connectionMode == ConnectionMode.TUNNEL ||
+                                    effectiveConfig.ipv6Leak || !physicalInfo.hasIpv6DefaultRoute
+                                val tunnel = io.github.immaghzbad.aetherst.shared.net.WireGuardExitTunnel(
+                                    config = targetWgCfg,
+                                    binaryPath = singBoxPath,
+                                    workingDir = workDir.absolutePath,
+                                    primarySocksHost = "127.0.0.1",
+                                    primarySocksPort = internalCoreSocks,
+                                    localListenPort = wgPort,
+                                    forceIpv4ExitDns = forceV4Dns
+                                )
+                                if (!tunnel.start()) throw IllegalStateException(tunnel.lastErrorMessage ?: "WG reconnect failed")
+                                wgExitTunnel = tunnel
+                                reconnectUpstream = tunnel.activePort()
+                                ActiveProxyProvider.customWgPort = reconnectUpstream
+                            } else if (effectiveConfig.exitNodeMode == ExitNodeMode.CUSTOM_SOCKS5 && effectiveConfig.customSocks5Host.isNotBlank()) {
+                                val sPort = resolveExitListenPort(10806, userSocksPort, userHttpPort, internalCoreSocks, internalCoreHttp)
+                                val relay = io.github.immaghzbad.aetherst.shared.net.CustomSocks5Relay(
+                                    listenPort = sPort,
+                                    primarySocksHost = "127.0.0.1",
+                                    primarySocksPort = internalCoreSocks,
+                                    remoteHost = effectiveConfig.customSocks5Host.trim(),
+                                    remotePort = effectiveConfig.customSocks5Port,
+                                    username = effectiveConfig.customSocks5Username,
+                                    password = effectiveConfig.customSocks5Password
+                                )
+                                if (!relay.start()) throw IllegalStateException("SOCKS5 reconnect failed")
+                                customSocksRelay = relay
+                                reconnectUpstream = sPort
+                            } else if (effectiveConfig.exitNodeMode == ExitNodeMode.FIREFOX_VPN && effectiveConfig.firefoxVpnToken.isNotBlank()) {
+                                val fPort = resolveExitListenPort(effectiveConfig.firefoxVpnPort, userSocksPort, userHttpPort, internalCoreSocks, internalCoreHttp)
+                                val singBoxPath = runCatching { io.github.immaghzbad.aetherst.shared.core.getBinaryManager(context).prepareBinary("sing-box") }.getOrNull()
+                                val tunnel = io.github.immaghzbad.aetherst.shared.net.FirefoxVpnExitTunnel(
+                                    token = effectiveConfig.firefoxVpnToken,
+                                    country = effectiveConfig.firefoxVpnCountry,
+                                    binaryPath = singBoxPath,
+                                    workingDir = workDir.absolutePath,
+                                    primarySocksHost = "127.0.0.1",
+                                    primarySocksPort = internalCoreSocks,
+                                    localListenPort = fPort
+                                )
+                                if (!tunnel.start()) throw IllegalStateException(tunnel.lastErrorMessage ?: "Firefox reconnect failed")
+                                firefoxVpnTunnel = tunnel
+                                reconnectUpstream = fPort
+                                ActiveProxyProvider.firefoxVpnPort = fPort
+                            }
+
                             val singBoxBin = io.github.immaghzbad.aetherst.shared.core.getBinaryManager(context).prepareBinary("sing-box")
                             val routerOk = DesktopRoutingManager.start(
                                 singBoxPath = singBoxBin,
@@ -521,12 +785,12 @@ actual object ConnectionController {
                                 config = effectiveConfig,
                                 routerSocksPort = userSocksPort,
                                 routerHttpPort = userHttpPort,
-                                upstreamSocksPort = internalCoreSocks,
+                                upstreamSocksPort = reconnectUpstream,
                                 physicalInfo = physicalInfo
                             )
                             if (routerOk) {
                                 _status.value = ConnectionStatus.RUNNING
-                                LogRepository.i("[Controller] Aether Layer-1 + Router reconnect SUCCESSFUL!", "Watchdog")
+                                LogRepository.i("[Controller] Aether Layer-1 + Router reconnect SUCCESSFUL (upstream=$reconnectUpstream)!", "Watchdog")
                                 return@launch
                             }
                         }
@@ -540,7 +804,7 @@ actual object ConnectionController {
                 if (!isUserInitiatedStop && _status.value == ConnectionStatus.RECONNECTING) {
                     _lastError.value = PlatformProcess.lastFailureSummary ?: DesktopRoutingManager.lastErrorMessage ?: "Reconnect attempts exhausted"
                     _status.value = ConnectionStatus.ERROR
-                    doStop()
+                    doStop(clearKillSwitch = !(effectiveConfig.killSwitch && effectiveConfig.strictKillSwitch))
                 }
             }
         }
@@ -561,10 +825,33 @@ actual object ConnectionController {
             }
         }
 
-        private suspend fun startTunnelMode(config: AetherConfig, targetPort: Int) {
+        private fun resolveExitListenPort(preferredPort: Int, vararg excludePorts: Int): Int {
+            val excluded = excludePorts.toSet()
+            if (preferredPort in 1024..65535 && preferredPort !in excluded) {
+                val available = runCatching {
+                    java.net.ServerSocket().use { s ->
+                        s.reuseAddress = true
+                        s.bind(InetSocketAddress("127.0.0.1", preferredPort))
+                    }
+                    true
+                }.getOrDefault(false)
+                if (available) return preferredPort
+            }
+            return DesktopRoutingManager.findFreeLoopbackPort(*excludePorts, preferredPort)
+        }
+
+        private suspend fun startTunnelMode(
+            config: AetherConfig,
+            targetPort: Int,
+            precomputedCoreExes: Set<String> = emptySet()
+        ) {
             if (tunnelModeStarted) return
             tunnelModeStarted = true
-            val maxSafeMtu = if (config.exitNodeMode == ExitNodeMode.CUSTOM_WG) 1120 else 1280
+            val maxSafeMtu = when {
+                config.exitNodeMode == ExitNodeMode.CUSTOM_WG -> 1120
+                config.protocol == AetherProtocol.GOOL || config.protocol == AetherProtocol.MIM || config.mimEnabled -> 1200
+                else -> 1280
+            }
             val effectiveMtu = maxSafeMtu.coerceAtMost(config.mtu.coerceIn(576, 9000))
             val ipv4CidrRegex = Regex("""^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}(?:/\d{1,2})?$""")
             val directIps = if (config.bypassIran || config.routingRules.any { it.mode == RoutingMode.DIRECT }) {
@@ -579,19 +866,70 @@ actual object ConnectionController {
             } else {
                 emptyList()
             }
-            val udpMode = if (isPsiphonActive || config.exitNodeMode == ExitNodeMode.PSIPHON_POOL) "tcp" else "udp"
-            val coreExes = listOf("aether", "sing-box", "hev-socks5-tunnel", "psiphon-tunnel-core", "cloak")
-                .mapNotNull { name ->
-                    runCatching { io.github.immaghzbad.aetherst.shared.core.getBinaryManager(context).prepareBinary(name) }.getOrNull()
-                }
-                .toSet()
+            // Match Android behavior: TCP-only exit nodes (Psiphon, Firefox H2 CONNECT) cannot relay generic UDP
+            val udpMode = if (isPsiphonActive ||
+                config.exitNodeMode == ExitNodeMode.PSIPHON_POOL ||
+                config.exitNodeMode == ExitNodeMode.FIREFOX_VPN
+            ) "off" else "udp"
 
-            val coreLower = coreExes.map { it.lowercase() }.toSet()
-            val tunneledLower = config.tunneledPackages.map { it.trim().lowercase() }.toSet()
-            val blockedLower = config.blockedPackages.map { it.trim().lowercase() }.toSet()
-            val effectiveBypassExes = if (config.tunnelAllApps) {
+            val coreExes = if (precomputedCoreExes.isNotEmpty()) {
+                precomputedCoreExes
+            } else {
+                listOf("aether", "sing-box", "hev-socks5-tunnel", "psiphon-tunnel-core", "cloak")
+                    .mapNotNull { name ->
+                        runCatching { io.github.immaghzbad.aetherst.shared.core.getBinaryManager(context).prepareBinary(name) }.getOrNull()
+                    }
+                    .toSet()
+            }
+
+            // Only Layer-1 outer physical endpoints need direct host routes; Layer-2 exits dial over 127.0.0.1:$internalCoreSocks
+            val extraEndpointIps = buildList {
+                if (config.peer.isNotBlank()) add(config.peer)
+                if (config.wgPeer.isNotBlank()) add(config.wgPeer)
+            }
+
+            val effectiveBypassExes = computeBypassExesLocked(config, coreExes)
+
+            val started = withContext(Dispatchers.IO) {
+                TunHelper.start(
+                    socksTargetPort = targetPort,
+                    configuredMtu = effectiveMtu,
+                    bypassExes = effectiveBypassExes,
+                    blockedExes = config.blockedPackages,
+                    tunneledExes = config.tunneledPackages,
+                    tunnelAllApps = config.tunnelAllApps,
+                    directIps = directIps,
+                    udpMode = udpMode,
+                    coreExes = coreExes,
+                    extraEndpointIps = extraEndpointIps,
+                    blockIpv6 = config.ipv6Leak
+                )
+            }
+            if (!started) {
+                tunnelModeStarted = false
+                throw IllegalStateException(TunHelper.lastErrorMessage ?: "Wintun TUN failed to activate cleanly")
+            }
+            if (config.killSwitch) {
+                val dataDir = File(getSystemUtils(context).getFilesDir())
+                val tunAllowed = withContext(Dispatchers.IO) {
+                    DesktopKillSwitch.allowTunInterface(dataDir, TunHelper.TUN_NAME)
+                }
+                if (!tunAllowed) {
+                    tunnelModeStarted = false
+                    TunHelper.stop(6000L)
+                    throw IllegalStateException("Kill Switch failed to allow Wintun interface '${TunHelper.TUN_NAME}' outbound traffic")
+                }
+            }
+            LogRepository.i("[Controller] Wintun TUN verified active on port $targetPort (mtu=$effectiveMtu, udp=$udpMode, ipv6Block=${config.ipv6Leak}, tunnelAll=${config.tunnelAllApps}, tunneled=${config.tunneledPackages.size}, bypass=${effectiveBypassExes.size})")
+        }
+
+        private suspend fun computeBypassExesLocked(config: AetherConfig, coreExes: Set<String>): Set<String> {
+            return if (config.tunnelAllApps) {
                 config.excludedPackages
             } else {
+                val coreLower = coreExes.map { it.lowercase() }.toSet()
+                val tunneledLower = config.tunneledPackages.map { it.trim().lowercase() }.toSet()
+                val blockedLower = config.blockedPackages.map { it.trim().lowercase() }.toSet()
                 val installedExes = runCatching { getAppInfoProvider(context).getInstalledApps() }
                     .getOrDefault(emptyList())
                     .map { it.packageName.trim() }
@@ -607,19 +945,29 @@ actual object ConnectionController {
                 }
                 combined
             }
+        }
 
-            TunHelper.start(
-                socksTargetPort = targetPort,
-                configuredMtu = effectiveMtu,
-                bypassExes = effectiveBypassExes,
-                blockedExes = config.blockedPackages,
-                tunneledExes = config.tunneledPackages,
-                tunnelAllApps = config.tunnelAllApps,
-                directIps = directIps,
-                udpMode = udpMode,
-                coreExes = coreExes
-            )
-            LogRepository.i("[Controller] TUN helper started on port $targetPort, mtu=$effectiveMtu, tunnelAll=${config.tunnelAllApps}, tunneled=${config.tunneledPackages.size}, bypass=${effectiveBypassExes.size}, coreExes=${coreExes.size}")
+        fun stopBlocking(timeoutMs: Long = 5000L) {
+            runBlocking {
+                withTimeoutOrNull(timeoutMs) {
+                    actionMutex.withLock {
+                        isUserInitiatedStop = true
+                        watchdogJob?.cancel()
+                        watchdogJob = null
+                        reconnectJob?.cancel()
+                        reconnectJob = null
+                        _status.value = ConnectionStatus.STOPPED
+                        _isWaitingForCode.value = false
+                        stopTimer()
+                        connectJob?.cancelAndJoin()
+                        connectJob = null
+                        doStop(clearKillSwitch = true)
+                    }
+                } ?: run {
+                    isUserInitiatedStop = true
+                    doStop(clearKillSwitch = true)
+                }
+            }
         }
 
         fun stop() {
@@ -631,18 +979,20 @@ actual object ConnectionController {
                     reconnectJob?.cancel()
                     reconnectJob = null
 
-                    if (_status.value == ConnectionStatus.STOPPED && connectJob?.isActive != true) return@withLock
+                    if (_status.value == ConnectionStatus.STOPPED && connectJob?.isActive != true && !DesktopKillSwitch.isActive()) {
+                        return@withLock
+                    }
                     _status.value = ConnectionStatus.STOPPED
                     _isWaitingForCode.value = false
                     stopTimer()
                     connectJob?.cancelAndJoin()
                     connectJob = null
-                    doStop()
+                    doStop(clearKillSwitch = true)
                 }
             }
         }
 
-        private fun doStop() {
+        private fun doStop(clearKillSwitch: Boolean = false) {
             LogRepository.i("[Controller] Stopping all Aether/Sing-box components")
             watchdogJob?.cancel()
             watchdogJob = null
@@ -670,6 +1020,16 @@ actual object ConnectionController {
             try { getSystemUtils(context).clearSystemProxy() } catch (_: Throwable) {}
             tunnelModeStarted = false
             try { TunHelper.stop() } catch (_: Throwable) {}
+
+            val strictActive = runCatching {
+                AetherConfigRepository.getInstance(getSettings(context)).config.value.let { it.killSwitch && it.strictKillSwitch }
+            }.getOrDefault(false)
+            if (clearKillSwitch || isUserInitiatedStop || !strictActive) {
+                runCatching {
+                    val dataDir = File(getSystemUtils(context).getFilesDir())
+                    DesktopKillSwitch.disable(dataDir)
+                }
+            }
         }
 
         private suspend fun probePort(host: String, port: Int): Boolean = withContext(Dispatchers.IO) {
@@ -704,26 +1064,58 @@ actual object ConnectionController {
         }
 
         private fun getWintunBytes(): Pair<Long, Long> {
-            return try {
-                val proc = ProcessBuilder("netsh", "interface", "ipv4", "show", "subinterfaces", "aether-tun0")
-                    .redirectErrorStream(true).start()
-                val lines = proc.inputStream.bufferedReader().readLines()
-                var rx = 0L
-                var tx = 0L
-                for (line in lines) {
-                    if (line.contains("aether-tun0", ignoreCase = true) || line.contains("AetherST", ignoreCase = true)) {
-                        val toks = line.trim().split(Regex("\\s+"))
-                        if (toks.size >= 5) {
-                            rx = toks[2].toLongOrNull() ?: 0L
-                            tx = toks[3].toLongOrNull() ?: 0L
-                            break
+            val clashPort = DesktopRoutingManager.getActiveClashApiPort()
+            if (clashPort > 0) {
+                val clashStats = runCatching {
+                    val url = java.net.URI("http://127.0.0.1:$clashPort/connections").toURL()
+                    val conn = (url.openConnection(java.net.Proxy.NO_PROXY) as java.net.HttpURLConnection).apply {
+                        connectTimeout = 400
+                        readTimeout = 400
+                    }
+                    try {
+                        if (conn.responseCode == 200) {
+                            val body = conn.inputStream.bufferedReader().use { it.readText() }
+                            val up = Regex(""""uploadTotal"\s*:\s*(\d+)""").find(body)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+                            val down = Regex(""""downloadTotal"\s*:\s*(\d+)""").find(body)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+                            up to down
+                        } else null
+                    } finally {
+                        conn.disconnect()
+                    }
+                }.getOrNull()
+                if (clashStats != null) {
+                    lastWintunPair = clashStats
+                    return clashStats
+                }
+            }
+            val now = System.currentTimeMillis()
+            if (now - lastTrafficFetchMs < 3500L) {
+                return lastWintunPair
+            }
+            lastTrafficFetchMs = now
+            return runCatching {
+                if (tunnelModeStarted) {
+                    val proc = ProcessBuilder("netsh", "interface", "ipv4", "show", "subinterfaces", TunHelper.TUN_NAME)
+                        .redirectErrorStream(true).start()
+                    proc.waitFor(1, java.util.concurrent.TimeUnit.SECONDS)
+                    val lines = proc.inputStream.bufferedReader().use { it.readLines() }
+                    var rx = 0L
+                    var tx = 0L
+                    for (line in lines) {
+                        if (line.contains(TunHelper.TUN_NAME, ignoreCase = true)) {
+                            val toks = line.trim().split(Regex("\\s+"))
+                            if (toks.size >= 5) {
+                                rx = toks[2].toLongOrNull() ?: 0L
+                                tx = toks[3].toLongOrNull() ?: 0L
+                                break
+                            }
                         }
                     }
+                    Pair(tx, rx).also { lastWintunPair = it }
+                } else {
+                    Pair(trafficProvider.getTxBytes(), trafficProvider.getRxBytes()).also { lastWintunPair = it }
                 }
-                Pair(tx, rx)
-            } catch (_: Exception) {
-                Pair(trafficProvider.getTxBytes(), trafficProvider.getRxBytes())
-            }
+            }.getOrDefault(lastWintunPair)
         }
 
         private fun updateTraffic() {

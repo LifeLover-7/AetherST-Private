@@ -263,7 +263,28 @@ fun DashboardScreen(
                                 onToggleVpn()
                                 true
                             }
-                        } else if (isWindowsOs && config.connectionMode == ConnectionMode.TUNNEL && systemUtils?.isAdministrator() == false) {
+                        } else if (isDesktop && (connectionStatus == ConnectionStatus.STOPPED || connectionStatus == ConnectionStatus.ERROR) &&
+                            config.exitNodeMode == ExitNodeMode.FIREFOX_VPN && config.firefoxVpnToken.isBlank()
+                        ) {
+                            onShowToast(
+                                if (strings is StringsFa) "ابتدا وارد حساب فایرفاکس شوید یا توکن را ثبت کنید."
+                                else "Please sign in to Firefox Account first.",
+                                true
+                            )
+                            showFirefoxVpnDialog = true
+                            false
+                        } else if (isDesktop && (connectionStatus == ConnectionStatus.STOPPED || connectionStatus == ConnectionStatus.ERROR) &&
+                            config.exitNodeMode == ExitNodeMode.CUSTOM_WG &&
+                            !config.customWgConfig.isValid() && config.customWgProfiles.none { it.isValid() }
+                        ) {
+                            showCustomWgDialog = true
+                            false
+                        } else if (isDesktop && (connectionStatus == ConnectionStatus.STOPPED || connectionStatus == ConnectionStatus.ERROR) &&
+                            config.exitNodeMode == ExitNodeMode.CUSTOM_SOCKS5 && config.customSocks5Host.isBlank()
+                        ) {
+                            showCustomSocks5Dialog = true
+                            false
+                        } else if (isWindowsOs && (config.connectionMode == ConnectionMode.TUNNEL || config.killSwitch) && systemUtils?.isAdministrator() == false) {
                             showAdminRequiredDialog = true
                             false
                         } else {

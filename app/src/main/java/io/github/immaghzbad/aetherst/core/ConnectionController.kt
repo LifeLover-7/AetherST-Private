@@ -143,7 +143,8 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
         }
         try {
             clearLastconn()
-                if (!hasPhysicalInternet()) {
+        IpInfoRepository.reset()
+        if (!hasPhysicalInternet()) {
                 LogRepository.e("[Controller] No physical internet connection detected. Aborting fake start.")
                 notifyStatusChanged(appContext, ConnectionStatus.ERROR)
                 return
@@ -155,18 +156,29 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
                 effectiveConfig = effectiveConfig.copy(psiphonEnabled = false, psiphonOnly = false)
             }
 
-            if (effectiveConfig.protocol == AetherProtocol.GOOL || effectiveConfig.protocol == AetherProtocol.MIM) {
+            if (effectiveConfig.protocol == AetherProtocol.GOOL || effectiveConfig.protocol == AetherProtocol.MIM || effectiveConfig.mimEnabled) {
+                val nestedHttp = if (effectiveConfig.httpVersion == MasqueHttpVersion.AUTO) MasqueHttpVersion.H2 else effectiveConfig.httpVersion
+                val nestedH2 = nestedHttp == MasqueHttpVersion.H2
+                val nestedScan = when (effectiveConfig.scanMode) {
+                    AetherScanMode.BALANCED -> if (effectiveConfig.goolNeighborEgress) AetherScanMode.VERIFIED else AetherScanMode.TURBO
+                    else -> effectiveConfig.scanMode
+                }
+                val nestedNoise = if (effectiveConfig.noise == AetherNoise.OFF) {
+                    if (effectiveConfig.protocol == AetherProtocol.MIM || effectiveConfig.mimEnabled) AetherNoise.FIREWALL else AetherNoise.BALANCED
+                } else {
+                    effectiveConfig.noise
+                }
                 effectiveConfig = effectiveConfig.copy(
                     ipMode = if (effectiveConfig.ipMode == AetherIpMode.AUTO) AetherIpMode.IPV4 else effectiveConfig.ipMode,
-                    noise = if (effectiveConfig.noise == AetherNoise.OFF) AetherNoise.BALANCED else effectiveConfig.noise,
-                    scanMode = if (effectiveConfig.scanMode == AetherScanMode.BALANCED) AetherScanMode.TURBO else effectiveConfig.scanMode,
-                    httpVersion = MasqueHttpVersion.H2,
-                    h2Mode = true,
-                    h2Fragment = true,
+                    noise = nestedNoise,
+                    scanMode = nestedScan,
+                    httpVersion = nestedHttp,
+                    h2Mode = nestedH2,
+                    h2Fragment = if (nestedH2) true else effectiveConfig.h2Fragment,
                     fragmentSize = effectiveConfig.fragmentSize.ifBlank { "30-60" },
                     fragmentDelay = effectiveConfig.fragmentDelay.ifBlank { "5-15" },
                     masqueSni = effectiveConfig.masqueSni.ifBlank { "consumer-masque.cloudflareclient.com" },
-                    masqueMtu = if (effectiveConfig.protocol == AetherProtocol.MIM) 1500 else effectiveConfig.masqueMtu,
+                    masqueMtu = if (effectiveConfig.protocol == AetherProtocol.MIM || effectiveConfig.mimEnabled) 1500 else effectiveConfig.masqueMtu,
                     mtu = effectiveConfig.mtu.coerceIn(1120, 1280),
                     validateSecs = effectiveConfig.validateSecs.coerceAtLeast(15)
                 )
@@ -1111,7 +1123,7 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
                     notifyStatusChanged(appContext, ConnectionStatus.STARTING)
                     validatedOk = startAetherValidated(config.copy(goolClassic = true), bindAddress, attemptId)
                 }
-                config.protocol == AetherProtocol.MIM -> {
+                config.protocol == AetherProtocol.MIM || config.mimEnabled -> {
                     internalRunnerRestarting = true
                     try {
                         runner.stop(caller = "fallback_retry", reason = "mim_to_gool_fallback")
@@ -1121,7 +1133,29 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
                     }
                     if (activeAttemptId.get() != attemptId) return false
                     notifyStatusChanged(appContext, ConnectionStatus.STARTING)
-                    validatedOk = startAetherValidated(config.copy(protocol = AetherProtocol.GOOL, mimEnabled = false, goolClassic = false), bindAddress, attemptId)
+                    val goolFallbackCfg = config.copy(
+                        protocol = AetherProtocol.GOOL,
+                        mimEnabled = false,
+                        goolClassic = false,
+                        noise = if (config.noise == AetherNoise.FIREWALL) AetherNoise.BALANCED else config.noise
+                    )
+                    validatedOk = try {
+                        startAetherValidated(goolFallbackCfg, bindAddress, attemptId)
+                    } catch (_: Exception) {
+                        false
+                    }
+                    if (!validatedOk && activeAttemptId.get() == attemptId) {
+                        internalRunnerRestarting = true
+                        try {
+                            runner.stop(caller = "fallback_retry", reason = "mim_to_gool_classic_fallback")
+                            delay(400.milliseconds)
+                        } finally {
+                            internalRunnerRestarting = false
+                        }
+                        if (activeAttemptId.get() != attemptId) return false
+                        notifyStatusChanged(appContext, ConnectionStatus.STARTING)
+                        validatedOk = startAetherValidated(goolFallbackCfg.copy(goolClassic = true), bindAddress, attemptId)
+                    }
                 }
             }
         }
@@ -1133,7 +1167,11 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
         scope.launch {
             val exit = lookupTunnelExitCountry(config, attemptId)
             if (exit != null) {
-                LogRepository.i("[ExitGuard] Exit country confirmed: $exit (Protocol: ${config.protocol})")
+                if (config.exitNodeMode == ExitNodeMode.DIRECT && exit.equals("IR", ignoreCase = true)) {
+                    LogRepository.w("[ExitGuard] Final exit resolved to IR (Protocol: ${config.protocol}) — Cloudflare WARP routed via domestic/nearby PoP; try Gool/MIM with Verified scan or Layer-2 exit node.")
+                } else {
+                    LogRepository.i("[ExitGuard] Exit country confirmed: $exit (Protocol: ${config.protocol})")
+                }
             }
         }
 
@@ -1264,7 +1302,11 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
                 continue
             }
             val stalledMs = System.currentTimeMillis() - lastProgressAt
-            val maxStallMs = if (config.exitNodeMode == ExitNodeMode.CUSTOM_WG || config.protocol == AetherProtocol.MIM) 24_000L else 180_000L
+            val maxStallMs = when {
+                config.exitNodeMode == ExitNodeMode.CUSTOM_WG -> 24_000L
+                config.protocol == AetherProtocol.MIM || config.mimEnabled || config.protocol == AetherProtocol.GOOL -> 45_000L
+                else -> 180_000L
+            }
             if (stalledMs > 120_000 && !stallWarned) {
                 LogRepository.w("[Controller] Core stalled without progress for ${stalledMs / 1000}s while awaiting data-plane validation (still waiting for core verdict)")
                 stallWarned = true

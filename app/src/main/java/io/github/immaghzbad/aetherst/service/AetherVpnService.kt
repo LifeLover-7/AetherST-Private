@@ -523,12 +523,9 @@ class AetherVpnService : VpnService() {
                 startStatsJob()
                 LogRepository.i("[VpnService] VPN tunnel active on $targetHost:$targetPort (MTU=$effectiveMtu)")
 
-                // به‌روزرسانی فوری آی‌پی خروجی لایه دوم در داشبورد
-                if (config.exitNodeMode != ExitNodeMode.DIRECT) {
-                    scope.launch {
-                        delay(400.milliseconds)
-                        IpInfoRepository.fetchIpInfo(targetHost, targetPort, useProxy = true, provider = config.ipInfoProvider)
-                    }
+                scope.launch {
+                    delay(400.milliseconds)
+                    IpInfoRepository.fetchIpInfo(targetHost, targetPort, useProxy = true, provider = config.ipInfoProvider)
                 }
             } catch (cancellation: CancellationException) {
                 throw cancellation
@@ -551,7 +548,11 @@ class AetherVpnService : VpnService() {
         if (includeIpv6) {
             return config.mtu.coerceIn(1280, 1280)
         }
-        val maxIpv4Cap = if (config.exitNodeMode == ExitNodeMode.CUSTOM_WG) 1120 else 1280
+        val maxIpv4Cap = when {
+            config.exitNodeMode == ExitNodeMode.CUSTOM_WG -> 1120
+            config.protocol == AetherProtocol.GOOL || config.protocol == AetherProtocol.MIM || config.mimEnabled -> 1200
+            else -> 1280
+        }
         return config.mtu.coerceIn(576, maxIpv4Cap)
     }
 
@@ -927,10 +928,8 @@ class AetherVpnService : VpnService() {
                 }
                 DnsMap.clear()
                 routingEngine?.clearCache()
-                if (cfg.exitNodeMode != ExitNodeMode.DIRECT) {
-                    scope.launch {
-                        IpInfoRepository.fetchIpInfo(targetHost, targetPort, useProxy = true, provider = cfg.ipInfoProvider)
-                    }
+                scope.launch {
+                    IpInfoRepository.fetchIpInfo(targetHost, targetPort, useProxy = true, provider = cfg.ipInfoProvider)
                 }
             }
             ConnectionStatus.ERROR, ConnectionStatus.FAILED -> {

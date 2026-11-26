@@ -78,8 +78,9 @@ actual class PlatformProcess actual constructor() {
             val pb = ProcessBuilder(command)
             pb.directory(workDir)
             pb.environment().putAll(env)
-            pb.environment()["GOMEMLIMIT"] = "32MiB"
-            pb.environment()["GOGC"] = "50"
+            val isSingBox = exeFile.name.contains("sing-box", ignoreCase = true)
+            pb.environment().putIfAbsent("GOMEMLIMIT", if (isSingBox) "128MiB" else "64MiB")
+            pb.environment().putIfAbsent("GOGC", if (isSingBox) "100" else "75")
             pb.redirectErrorStream(false)
 
             val proc = pb.start()

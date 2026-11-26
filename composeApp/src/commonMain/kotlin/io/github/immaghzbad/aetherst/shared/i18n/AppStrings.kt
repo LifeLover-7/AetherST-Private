@@ -190,6 +190,8 @@ interface AppStrings {
     val WIW_SCAN_SUB: String
     val GOOL_CLASSIC_MODE: String
     val GOOL_CLASSIC_MODE_SUB: String
+    val AVOID_IRAN_EXIT: String
+    val AVOID_IRAN_EXIT_SUB: String
     val MASQUE_INNER_MTU: String
     val NETSTACK_TCP_RX: String
     val NETSTACK_TCP_TX: String

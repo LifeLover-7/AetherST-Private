@@ -42,8 +42,14 @@ enum class AetherScanMode(val rawValue: String, val description: String) {
     TURBO("turbo", "Fastest endpoint match"),
     BALANCED("balanced", "Optimal speed & reliability"),
     THOROUGH("thorough", "Deep ping & latency optimization"),
-    STEALTH("stealth", "Quiet slow scanning"),
-    IRONCLAD("ironclad", "Full end-to-end HTTP data probe verification")
+    STEALTH("stealth", "Quiet verified scanning (maps to verified)"),
+    IRONCLAD("ironclad", "Full end-to-end HTTP data probe verification"),
+    VERIFIED("verified", "Verified connect-ip edges & separate 2-hop ranges");
+
+    fun cliValue(): String = when (this) {
+        STEALTH -> "verified"
+        else -> rawValue
+    }
 }
 
 @Serializable
@@ -51,7 +57,13 @@ enum class AetherIpMode(val rawValue: String, val displayName: String) {
     AUTO("Auto", "Auto (Smart)"),
     IPV4("IPv4", "IPv4 Only"),
     IPV6("IPv6", "IPv6 Only"),
-    DUAL("Dual", "Dual Stack (4+6)")
+    DUAL("Dual", "Dual Stack (4+6)");
+
+    fun cliEnvValue(): String = when (this) {
+        IPV4 -> "v4"
+        IPV6 -> "v6"
+        else -> "both"
+    }
 }
 
 @Serializable

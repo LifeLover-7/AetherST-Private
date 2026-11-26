@@ -15,14 +15,19 @@ object TunHelper {
 
     private const val STOP_FLAG = "tun-stop.flag"
     private const val PARAMS_FILE = "tun-params.json"
+    private const val STATE_FILE = "tun-state.json"
     private const val HELPER_LOG = "tun-helper.log"
     private const val HEV_OUT = "hev-out.log"
     private const val HEV_ERR = "hev-err.log"
     private const val HEV_YAML = "hev-socks5-tunnel.yml"
 
     private val isRunning = AtomicBoolean(false)
+    private val tunReadyFlag = AtomicBoolean(false)
+    private val lifecycleLock = Any()
     private var tailThread: Thread? = null
     @Volatile private var targetSocksPort = 2020
+    @Volatile var lastErrorMessage: String? = null
+        private set
 
     fun start(
         socksTargetPort: Int,
@@ -33,83 +38,162 @@ object TunHelper {
         tunnelAllApps: Boolean = true,
         directIps: List<String> = emptyList(),
         udpMode: String = "udp",
-        coreExes: Set<String> = emptySet()
-    ) {
-        if (isRunning.getAndSet(true)) return
-        targetSocksPort = socksTargetPort
-        val safeMtu = if (configuredMtu in 1200..1360) configuredMtu else DEFAULT_TUN_MTU
+        coreExes: Set<String> = emptySet(),
+        extraEndpointIps: List<String> = emptyList(),
+        blockIpv6: Boolean = true,
+        awaitReadyMs: Long = 22_000L
+    ): Boolean {
+        synchronized(lifecycleLock) {
+            if (isRunning.get()) return true
+            lastErrorMessage = null
+            targetSocksPort = socksTargetPort
+            val safeMtu = if (configuredMtu in 1120..1460) configuredMtu else DEFAULT_TUN_MTU
 
-        try {
-            val context = PlatformContext()
-            val hevExePath = getBinaryManager(context).prepareBinary("hev-socks5-tunnel.exe")
+            return try {
+                val context = PlatformContext()
+                val hevExePath = getBinaryManager(context).prepareBinary("hev-socks5-tunnel.exe")
 
-            val dataDir = getSystemUtils(context).getFilesDir()
-            val dataDirFile = File(dataDir)
+                val dataDir = getSystemUtils(context).getFilesDir()
+                val dataDirFile = File(dataDir).apply { mkdirs() }
+                val helperLogFile = File(dataDirFile, HELPER_LOG)
+                val stateFile = File(dataDirFile, STATE_FILE)
 
-            File(dataDir, HEV_YAML).writeText(buildHevConfig(socksTargetPort, safeMtu, udpMode))
-            writeParams(socksTargetPort, dataDirFile, safeMtu, bypassExes, blockedExes, tunnelAllApps, directIps, hevExePath, coreExes, tunneledExes)
-            File(dataDir, STOP_FLAG).delete()
-            writeHelperScript(dataDirFile)
+                // Clear stale helper artifacts from previous run so readiness checks only match this launch
+                runCatching { helperLogFile.delete() }
+                runCatching { stateFile.delete() }
+                runCatching { File(dataDirFile, STOP_FLAG).delete() }
 
-            val helperScript = File(dataDirFile, "tun-helper.ps1")
-            val appPid = ProcessHandle.current().pid()
-            val command = if (Elevation.isElevated()) {
-                arrayOf(
-                    "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
-                    "-File", helperScript.absolutePath, "-AppPid", "$appPid"
+                File(dataDir, HEV_YAML).writeText(buildHevConfig(socksTargetPort, safeMtu, udpMode), Charsets.UTF_8)
+                writeParams(
+                    socksTargetPort = socksTargetPort,
+                    dataDir = dataDirFile,
+                    mtu = safeMtu,
+                    bypassExes = bypassExes,
+                    blockedExes = blockedExes,
+                    tunnelAllApps = tunnelAllApps,
+                    directIps = directIps,
+                    hevExePath = hevExePath,
+                    coreExes = coreExes,
+                    tunneledExes = tunneledExes,
+                    extraEndpointIps = extraEndpointIps,
+                    blockIpv6 = blockIpv6
                 )
-            } else {
-                arrayOf(
-                    "powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command",
-                    "Start-Process -FilePath 'powershell' -WindowStyle Hidden -Verb RunAs -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','${helperScript.absolutePath}','-AppPid','$appPid'"
-                )
+                writeHelperScript(dataDirFile)
+
+                val helperScript = File(dataDirFile, "tun-helper.ps1")
+                val appPid = ProcessHandle.current().pid()
+                val isWin = System.getProperty("os.name").orEmpty().lowercase().contains("win")
+                val command = if (!isWin || Elevation.isElevated()) {
+                    arrayOf(
+                        "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
+                        "-File", helperScript.absolutePath, "-AppPid", "$appPid"
+                    )
+                } else {
+                    arrayOf(
+                        "powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command",
+                        "Start-Process -FilePath 'powershell' -WindowStyle Hidden -Verb RunAs -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','${helperScript.absolutePath}','-AppPid','$appPid'"
+                    )
+                }
+                val helperProc = ProcessBuilder(*command).redirectErrorStream(true).start()
+                tunReadyFlag.set(false)
+                isRunning.set(true)
+                LogRepository.i("[Tun] Starting Wintun helper -> 127.0.0.1:$socksTargetPort (mtu=$safeMtu, udp=$udpMode, ipv6Block=$blockIpv6, tunnelAll=$tunnelAllApps, coreExes=${coreExes.size}, directCidrs=${directIps.size})")
+                startTailing(dataDirFile)
+
+                if (awaitReadyMs <= 0L) {
+                    tunReadyFlag.set(true)
+                    return true
+                }
+
+                val deadline = System.currentTimeMillis() + awaitReadyMs
+                var tunReady = false
+                while (isRunning.get() && System.currentTimeMillis() < deadline) {
+                    if (stateFile.isFile) {
+                        val txt = runCatching { stateFile.readText(Charsets.UTF_8) }.getOrDefault("")
+                        if (txt.contains("\"ready\":true") || txt.contains("\"ready\": true")) {
+                            tunReady = true
+                            break
+                        }
+                    }
+                    if (!helperProc.isAlive && helperProc.exitValue() != 0 && !stateFile.isFile) {
+                        val logTail = runCatching { helperLogFile.readText(Charsets.UTF_8).takeLast(400) }.getOrDefault("")
+                        lastErrorMessage = "Wintun helper exited early (code=${helperProc.exitValue()})${if (logTail.isNotBlank()) ": $logTail" else ""}"
+                        break
+                    }
+                    Thread.sleep(150)
+                }
+
+                if (!tunReady) {
+                    if (lastErrorMessage == null) {
+                        val logTail = runCatching { helperLogFile.readText(Charsets.UTF_8).takeLast(300) }.getOrDefault("")
+                        lastErrorMessage = "Wintun TUN setup timed out after ${awaitReadyMs}ms${if (logTail.isNotBlank()) " ($logTail)" else ""}"
+                    }
+                    LogRepository.e("[Tun] ${lastErrorMessage}")
+                    stopInternalLocked(waitMs = 6_000L)
+                    return false
+                }
+                tunReadyFlag.set(true)
+                true
+            } catch (e: Exception) {
+                tunReadyFlag.set(false)
+                isRunning.set(false)
+                lastErrorMessage = e.localizedMessage ?: e.javaClass.simpleName
+                LogRepository.e("[Tun] Helper start failed: $lastErrorMessage")
+                false
             }
-            ProcessBuilder(*command).redirectErrorStream(true).start()
-            LogRepository.i("[Tun] Direct helper started pointing to $socksTargetPort (mtu=$safeMtu), tunnelAll=$tunnelAllApps, tunneled=${tunneledExes.size}, bypass=${bypassExes.size}, blocked=${blockedExes.size}, coreExes=${coreExes.size}, directCidrs=${directIps.size}, pid=$appPid")
-
-            startTailing(dataDirFile)
-        } catch (e: Exception) {
-            isRunning.set(false)
-            LogRepository.e("[Tun] Helper start failed: ${e.localizedMessage}")
         }
     }
 
-    fun stop() {
-        if (!isRunning.getAndSet(false)) return
-        val context = PlatformContext()
-        val dataDir = File(getSystemUtils(context).getFilesDir())
-        try {
-            File(dataDir, STOP_FLAG).writeText("stop")
-            LogRepository.i("[Tun] Stop flag written; executing cleanup")
-        } catch (_: Exception) {}
-
-        Thread {
-            try {
-                writeCleanupScript(dataDir)
-                val cleanupScript = File(dataDir, "tun-cleanup.ps1")
-                if (cleanupScript.exists()) {
-                    val command = if (Elevation.isElevated()) {
-                        arrayOf(
-                            "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
-                            "-File", cleanupScript.absolutePath
-                        )
-                    } else {
-                        arrayOf(
-                            "powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command",
-                            "Start-Process -FilePath 'powershell' -WindowStyle Hidden -Verb RunAs -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','${cleanupScript.absolutePath}'"
-                        )
-                    }
-                    ProcessBuilder(*command).redirectErrorStream(true).start().waitFor(8, java.util.concurrent.TimeUnit.SECONDS)
-                }
-                if (System.getProperty("os.name").lowercase().contains("win")) {
-                    ProcessBuilder("taskkill", "/F", "/T", "/IM", "hev-socks5-tunnel.exe")
-                        .redirectErrorStream(true).start()
-                }
-            } catch (_: Exception) {}
-        }.apply { isDaemon = true; start() }
+    fun stop(waitMs: Long = 6_000L) {
+        synchronized(lifecycleLock) {
+            stopInternalLocked(waitMs)
+        }
     }
 
-    fun isActive(): Boolean = isRunning.get()
+    private fun stopInternalLocked(waitMs: Long) {
+        tunReadyFlag.set(false)
+        val wasRunning = isRunning.getAndSet(false)
+        val context = PlatformContext()
+        val dataDir = File(getSystemUtils(context).getFilesDir())
+        val stateFile = File(dataDir, STATE_FILE)
+        val cleanupNeeded = wasRunning || stateFile.exists()
+        if (!cleanupNeeded) return
+
+        try {
+            File(dataDir, STOP_FLAG).writeText("stop")
+            LogRepository.i("[Tun] Stop flag written; executing synchronous Wintun cleanup")
+        } catch (_: Exception) {}
+
+        try {
+            writeCleanupScript(dataDir)
+            val cleanupScript = File(dataDir, "tun-cleanup.ps1")
+            if (cleanupScript.exists() && System.getProperty("os.name").orEmpty().lowercase().contains("win")) {
+                val command = if (Elevation.isElevated()) {
+                    arrayOf(
+                        "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
+                        "-File", cleanupScript.absolutePath
+                    )
+                } else {
+                    arrayOf(
+                        "powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command",
+                        "Start-Process -FilePath 'powershell' -WindowStyle Hidden -Verb RunAs -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','${cleanupScript.absolutePath}' -Wait"
+                    )
+                }
+                val proc = ProcessBuilder(*command).redirectErrorStream(true).start()
+                if (!proc.waitFor(waitMs, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                    proc.destroyForcibly()
+                }
+            }
+            if (System.getProperty("os.name").orEmpty().lowercase().contains("win")) {
+                ProcessBuilder("taskkill", "/F", "/T", "/IM", "hev-socks5-tunnel.exe")
+                    .redirectErrorStream(true).start().waitFor(3, java.util.concurrent.TimeUnit.SECONDS)
+            }
+        } catch (_: Exception) {}
+        runCatching { tailThread?.interrupt() }
+        tailThread = null
+    }
+
+    fun isActive(): Boolean = isRunning.get() && tunReadyFlag.get()
 
     private fun buildHevConfig(targetPort: Int, mtu: Int, udpMode: String = "udp"): String {
         val logFile = runCatching {
@@ -136,8 +220,8 @@ object TunHelper {
         |misc:
         |  log-file: '$logFile'
         |  log-level: warn
-        |  connect-timeout: 5000
-        |  read-write-timeout: 60000
+        |  connect-timeout: 10000
+        |  read-write-timeout: 120000
         |""".trimMargin()
     }
 
@@ -151,9 +235,11 @@ object TunHelper {
         directIps: List<String> = emptyList(),
         hevExePath: String,
         coreExes: Set<String> = emptySet(),
-        tunneledExes: Set<String> = emptySet()
+        tunneledExes: Set<String> = emptySet(),
+        extraEndpointIps: List<String> = emptyList(),
+        blockIpv6: Boolean = true
     ) {
-        val endpointIps = collectEndpointIps().joinToString(",") { "\"$it\"" }
+        val endpointIps = collectEndpointIps(dataDir, extraEndpointIps).joinToString(",") { "\"$it\"" }
         val validBypass = bypassExes.filter { it.isNotBlank() && it.endsWith(".exe", ignoreCase = true) }
         val validBlocked = blockedExes.filter { it.isNotBlank() && it.endsWith(".exe", ignoreCase = true) }
         val validCore = coreExes.filter { it.isNotBlank() && it.endsWith(".exe", ignoreCase = true) }
@@ -165,24 +251,46 @@ object TunHelper {
         val directIpsJson = directIps.filter { it.isNotBlank() }.joinToString(",") { "\"${it.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
         val hevExeEscaped = hevExePath.replace("\\", "\\\\").replace("\"", "\\\"")
         val json = """
-        {"tunName":"$TUN_NAME","tunIp":"$TUN_IPV4","dnsFake":"$DNS_FAKE","socksPort":$socksTargetPort,"targetSocksPort":$socksTargetPort,"mtu":$mtu,"hevExe":"$hevExeEscaped","endpointIps":[$endpointIps],"bypassExes":[$bypassJson],"blockedExes":[$blockedJson],"tunneledExes":[$tunneledJson],"coreExes":[$coreJson],"tunnelAllApps":$tunnelAllApps,"directIps":[$directIpsJson]}
+        {"tunName":"$TUN_NAME","tunIp":"$TUN_IPV4","dnsFake":"$DNS_FAKE","socksPort":$socksTargetPort,"targetSocksPort":$socksTargetPort,"mtu":$mtu,"blockIpv6":$blockIpv6,"hevExe":"$hevExeEscaped","endpointIps":[$endpointIps],"bypassExes":[$bypassJson],"blockedExes":[$blockedJson],"tunneledExes":[$tunneledJson],"coreExes":[$coreJson],"tunnelAllApps":$tunnelAllApps,"directIps":[$directIpsJson]}
         """.trimIndent()
-        File(dataDir, PARAMS_FILE).writeText(json)
+        File(dataDir, PARAMS_FILE).writeText(json, Charsets.UTF_8)
     }
 
-    private fun collectEndpointIps(): List<String> {
+    internal fun collectEndpointIps(dataDir: File? = null, extraEndpoints: List<String> = emptyList()): List<String> {
         val result = LinkedHashSet<String>()
-        val context = PlatformContext()
-        val baseDir = File(getSystemUtils(context).getFilesDir())
+        val ipv4Regex = Regex("""\b(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})\b""")
+        val excludedResolvers = setOf("1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9")
+        fun addIpv4IfValid(raw: String) {
+            val clean = raw.trim().substringBefore(':').substringBefore('/')
+            val parts = clean.split('.')
+            if (parts.size == 4 && parts.all { p -> p.toIntOrNull() in 0..255 }) {
+                if (!clean.startsWith("127.") && !clean.startsWith("0.") && !clean.startsWith("198.18.") && clean !in excludedResolvers) {
+                    result.add(clean)
+                }
+            }
+        }
+        extraEndpoints.forEach { entry ->
+            ipv4Regex.findAll(entry).forEach { m -> addIpv4IfValid(m.groupValues[1]) }
+        }
+        val baseDir = dataDir ?: runCatching {
+            File(getSystemUtils(PlatformContext()).getFilesDir())
+        }.getOrNull() ?: return result.toList()
+
+        val activeEpFile = File(baseDir, "aether-active-endpoint.txt")
+        if (activeEpFile.isFile) {
+            runCatching {
+                ipv4Regex.findAll(activeEpFile.readText()).forEach { m -> addIpv4IfValid(m.groupValues[1]) }
+            }
+        }
         val candidates = mutableListOf<File>()
         baseDir.listFiles()?.forEach { candidates.add(it) }
         File(baseDir, "bin").listFiles()?.forEach { candidates.add(it) }
-        val pattern = Regex("""(?i)(?:peer|assigned_endpoint)\s*=\s*"?([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)""")
+        val pattern = Regex("""(?i)(?:peer|assigned_endpoint|endpoint)\s*=\s*"?([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)""")
         for (file in candidates) {
             if (!file.isFile || !file.extension.equals("toml", ignoreCase = true)) continue
             runCatching {
                 val text = file.readText()
-                pattern.findAll(text).forEach { result.add(it.groupValues[1]) }
+                pattern.findAll(text).forEach { addIpv4IfValid(it.groupValues[1]) }
             }
         }
         return result.toList()
@@ -201,15 +309,17 @@ object TunHelper {
         |if (-not (Test-Path ${'$'}data)) { New-Item -ItemType Directory -Path ${'$'}data -Force | Out-Null }
         |if (-not (Test-Path ${'$'}bin)) { New-Item -ItemType Directory -Path ${'$'}bin -Force | Out-Null }
         |${'$'}logFile = Join-Path ${'$'}data '$HELPER_LOG'
-        |function L(${'$'}m) { "${'$'}(Get-Date -Format 'HH:mm:ss') ${'$'}m" | Out-File ${'$'}logFile -Append }
+        |${'$'}utf8NoBom = [System.Text.UTF8Encoding]::new(${'$'}false)
+        |function L(${'$'}m) { [System.IO.File]::AppendAllText(${'$'}logFile, "${'$'}(Get-Date -Format 'HH:mm:ss') ${'$'}m" + [Environment]::NewLine, ${'$'}utf8NoBom) }
         |function Convert-CidrToMask([int]${'$'}prefix) {
         |  if (${'$'}prefix -le 0) { return "0.0.0.0" }
         |  if (${'$'}prefix -ge 32) { return "255.255.255.255" }
         |  ${'$'}maskInt = ([uint32]::MaxValue) -shl (32 - ${'$'}prefix)
         |  return "${'$'}(${'$'}maskInt -shr 24 -band 255).${'$'}(${'$'}maskInt -shr 16 -band 255).${'$'}(${'$'}maskInt -shr 8 -band 255).${'$'}(${'$'}maskInt -band 255)"
         |}
+        |${'$'}dnsBackups = @()
         |function Add-TunRoutes(${'$'}ifIndex) {
-        |  try { 
+        |  try {
         |    Set-NetIPInterface -InterfaceIndex ${'$'}ifIndex -InterfaceMetric 1 -NlMtu ${'$'}params.mtu -ErrorAction SilentlyContinue | Out-Null
         |    netsh interface ipv4 set subinterface ${'$'}ifIndex mtu=${'$'}params.mtu store=active 2>&1 | Out-Null
         |  } catch {}
@@ -217,16 +327,31 @@ object TunHelper {
         |  ${'$'}r2 = route add 128.0.0.0 mask 128.0.0.0 ${'$'}params.tunIp metric 1 if ${'$'}ifIndex 2>&1
         |  L "route add: ${'$'}r1"
         |  L "route add: ${'$'}r2"
-        |  try {
-        |    New-NetFirewallRule -DisplayName 'AetherST_Block_IPv6' -Direction Outbound -Action Block -RemoteAddress '2000::/3' -ErrorAction SilentlyContinue | Out-Null
-        |    L "Global IPv6 leak protection activated (LAN/link-local preserved)"
-        |  } catch {}
+        |  Remove-NetFirewallRule -DisplayName 'AetherST_Block_IPv6' -ErrorAction SilentlyContinue | Out-Null
+        |  if (${'$'}params.blockIpv6 -ne ${'$'}false) {
+        |    try {
+        |      New-NetFirewallRule -DisplayName 'AetherST_Block_IPv6' -Direction Outbound -Action Block -Profile Any -RemoteAddress '2000::/3' -ErrorAction SilentlyContinue | Out-Null
+        |      L "Global IPv6 leak protection activated (LAN/link-local preserved)"
+        |    } catch {}
+        |  }
         |  try {
         |    Clear-DnsClientCache -ErrorAction SilentlyContinue | Out-Null
         |    Get-NetAdapter | Where-Object { ${'$'}_.InterfaceIndex -ne ${'$'}ifIndex -and ${'$'}_.Status -eq 'Up' } | ForEach-Object {
-        |      Set-DnsClientServerAddress -InterfaceIndex ${'$'}_.InterfaceIndex -ServerAddresses '1.1.1.1','1.0.0.1' -ErrorAction SilentlyContinue
+        |      ${'$'}idx = [int]${'$'}_.InterfaceIndex
+        |      ${'$'}guid = "${'$'}(${'$'}_.InterfaceGuid)"
+        |      ${'$'}ns4 = (Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\${'$'}guid" -Name NameServer -ErrorAction SilentlyContinue).NameServer
+        |      ${'$'}ns6 = (Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters\Interfaces\${'$'}guid" -Name NameServer -ErrorAction SilentlyContinue).NameServer
+        |      ${'$'}isDhcpV4 = [string]::IsNullOrWhiteSpace("${'$'}ns4")
+        |      ${'$'}isDhcpV6 = [string]::IsNullOrWhiteSpace("${'$'}ns6")
+        |      ${'$'}cur4 = @((Get-DnsClientServerAddress -InterfaceIndex ${'$'}idx -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses | Where-Object { ${'$'}_ -and ${'$'}_ -ne ${'$'}params.dnsFake })
+        |      ${'$'}cur6 = @((Get-DnsClientServerAddress -InterfaceIndex ${'$'}idx -AddressFamily IPv6 -ErrorAction SilentlyContinue).ServerAddresses)
+        |      ${'$'}script:dnsBackups += @{ ifIndex = ${'$'}idx; isDhcpV4 = ${'$'}isDhcpV4; isDhcpV6 = ${'$'}isDhcpV6; v4 = ${'$'}cur4; v6 = ${'$'}cur6 }
+        |      if (${'$'}params.blockIpv6 -ne ${'$'}false) {
+        |        netsh interface ipv6 delete dnsservers ${'$'}idx all 2>&1 | Out-Null
+        |      }
+        |      Set-DnsClientServerAddress -InterfaceIndex ${'$'}idx -ServerAddresses ${'$'}params.dnsFake -ErrorAction SilentlyContinue
         |    }
-        |    L "DNS cache cleared & leak protection applied to physical adapters"
+        |    L "DNS cache cleared & physical adapter DNS bound to TUN (${'$'}(${'$'}params.dnsFake), backed up=${'$'}(${'$'}script:dnsBackups.Count))"
         |  } catch {}
         |}
         |function Test-TunRoutes {
@@ -234,10 +359,9 @@ object TunHelper {
         |  return ((${'$'}t | Measure-Object).Count -ge 2)
         |}
         |L "helper started (app pid ${'$'}AppPid) data=${'$'}data bin=${'$'}bin"
-        |${'$'}params = Get-Content (Join-Path ${'$'}data '$PARAMS_FILE') -Raw | ConvertFrom-Json
+        |${'$'}params = Get-Content (Join-Path ${'$'}data '$PARAMS_FILE') -Raw -Encoding UTF8 | ConvertFrom-Json
         |${'$'}exe = if (${'$'}params.hevExe) { ${'$'}params.hevExe } else { Join-Path ${'$'}bin 'hev-socks5-tunnel.exe' }
         |${'$'}yml = Join-Path ${'$'}data '$HEV_YAML'
-        |${'$'}stopFile = Join-Path ${'$'}data '$STOP_FLAG'
         |if (-not (Test-Path ${'$'}exe)) {
         |  ${'$'}alt = Join-Path ${'$'}bin 'hev-socks5-tunnel.exe'
         |  if (Test-Path ${'$'}alt) { ${'$'}exe = ${'$'}alt }
@@ -248,9 +372,11 @@ object TunHelper {
         |${'$'}hev = Start-Process -FilePath ${'$'}exe -ArgumentList "`"${'$'}yml`"" -WorkingDirectory ${'$'}exeDir -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path ${'$'}data '$HEV_OUT') -RedirectStandardError (Join-Path ${'$'}data '$HEV_ERR')
         |L "hev started pid ${'$'}(${'$'}hev.Id) exe=${'$'}exe yml=${'$'}yml"
         |${'$'}ifIndex = ${'$'}null
-        |for (${'$'}i = 0; ${'$'}i -lt 40; ${'$'}i++) {
-        |  Start-Sleep -Milliseconds 500
-        |  ${'$'}line = netsh interface ipv4 show interfaces | Select-String ${'$'}params.tunName
+        |for (${'$'}i = 0; ${'$'}i -lt 50; ${'$'}i++) {
+        |  Start-Sleep -Milliseconds 200
+        |  ${'$'}adp = Get-NetAdapter -Name ${'$'}params.tunName -ErrorAction SilentlyContinue | Select-Object -First 1
+        |  if (${'$'}adp) { ${'$'}ifIndex = [string]${'$'}adp.ifIndex; break }
+        |  ${'$'}line = netsh interface ipv4 show interfaces | Where-Object { ${'$'}_ -match ("\b" + [regex]::Escape(${'$'}params.tunName) + "${'$'}") } | Select-Object -First 1
         |  if (${'$'}line) {
         |    ${'$'}toks = ${'$'}line.ToString().Trim() -split '\s+'
         |    if (${'$'}toks.Count -ge 2) { ${'$'}ifIndex = ${'$'}toks[0]; break }
@@ -265,21 +391,22 @@ object TunHelper {
         |try { Set-NetIPInterface -InterfaceIndex ${'$'}ifIndex -InterfaceMetric 1 -NlMtu ${'$'}params.mtu -ErrorAction SilentlyContinue | Out-Null } catch {}
         |try { Set-DnsClientServerAddress -InterfaceIndex ${'$'}ifIndex -ServerAddresses ${'$'}params.dnsFake -ErrorAction Stop | Out-Null } catch { netsh interface ipv4 set dnsservers name="$(${'$'}params.tunName)" static ${'$'}params.dnsFake primary 2>&1 | Out-Null }
         |Add-TunRoutes ${'$'}ifIndex
-        |L "routes present: $(Test-TunRoutes)"
+        |${'$'}routesOk = Test-TunRoutes
+        |L "routes present: ${'$'}routesOk"
         |function Apply-SplitTunnelingRules(${'$'}tunAlias) {
         |  Get-NetFirewallRule -DisplayName "AetherST_Split_*" -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
         |  Get-NetFirewallRule -DisplayName "AetherST_CoreBypass_*" -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
         |  foreach (${'$'}exe in ${'$'}params.coreExes) {
         |    if (${'$'}exe -and (Test-Path ${'$'}exe)) {
         |      ${'$'}hash = [Math]::Abs(${'$'}exe.GetHashCode())
-        |      New-NetFirewallRule -DisplayName "AetherST_CoreBypass_${'$'}hash" -Direction Outbound -Program ${'$'}exe -InterfaceAlias ${'$'}tunAlias -Action Block -ErrorAction SilentlyContinue | Out-Null
+        |      New-NetFirewallRule -DisplayName "AetherST_CoreBypass_${'$'}hash" -Direction Outbound -Profile Any -Program ${'$'}exe -InterfaceAlias ${'$'}tunAlias -Action Block -ErrorAction SilentlyContinue | Out-Null
         |      L "Firewall CORE BYPASS rule for: ${'$'}exe"
         |    }
         |  }
         |  foreach (${'$'}exe in ${'$'}params.blockedExes) {
         |    if (${'$'}exe -and (Test-Path ${'$'}exe)) {
         |      ${'$'}hash = [Math]::Abs(${'$'}exe.GetHashCode())
-        |      New-NetFirewallRule -DisplayName "AetherST_Split_Block_${'$'}hash" -Direction Outbound -Program ${'$'}exe -Action Block -ErrorAction SilentlyContinue | Out-Null
+        |      New-NetFirewallRule -DisplayName "AetherST_Split_Block_${'$'}hash" -Direction Outbound -Profile Any -Program ${'$'}exe -Action Block -ErrorAction SilentlyContinue | Out-Null
         |      L "Firewall BLOCK rule for: ${'$'}exe"
         |    }
         |  }
@@ -288,7 +415,7 @@ object TunHelper {
         |    foreach (${'$'}exe in ${'$'}params.bypassExes) {
         |      if (${'$'}exe -and (Test-Path ${'$'}exe)) {
         |        ${'$'}hash = [Math]::Abs(${'$'}exe.GetHashCode())
-        |        New-NetFirewallRule -DisplayName "AetherST_Split_Bypass_${'$'}hash" -Direction Outbound -Program ${'$'}exe -InterfaceAlias ${'$'}tunAlias -Action Block -ErrorAction SilentlyContinue | Out-Null
+        |        New-NetFirewallRule -DisplayName "AetherST_Split_Bypass_${'$'}hash" -Direction Outbound -Profile Any -Program ${'$'}exe -InterfaceAlias ${'$'}tunAlias -Action Block -ErrorAction SilentlyContinue | Out-Null
         |        ${'$'}bypassCount++
         |        L "Firewall BYPASS rule for: ${'$'}exe"
         |      }
@@ -322,7 +449,7 @@ object TunHelper {
         |    foreach (${'$'}exe in ${'$'}candidates) {
         |      if (${'$'}exe -and -not ${'$'}keepTun.ContainsKey(${'$'}exe.ToLowerInvariant()) -and (Test-Path ${'$'}exe)) {
         |        ${'$'}hash = [Math]::Abs(${'$'}exe.GetHashCode())
-        |        New-NetFirewallRule -DisplayName "AetherST_Split_Bypass_${'$'}hash" -Direction Outbound -Program ${'$'}exe -InterfaceAlias ${'$'}tunAlias -Action Block -ErrorAction SilentlyContinue | Out-Null
+        |        New-NetFirewallRule -DisplayName "AetherST_Split_Bypass_${'$'}hash" -Direction Outbound -Profile Any -Program ${'$'}exe -InterfaceAlias ${'$'}tunAlias -Action Block -ErrorAction SilentlyContinue | Out-Null
         |        ${'$'}bypassCount++
         |      }
         |    }
@@ -333,19 +460,6 @@ object TunHelper {
         |${'$'}gw = (Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Where-Object { ${'$'}_.InterfaceAlias -ne ${'$'}params.tunName -and ${'$'}_.NextHop -ne '0.0.0.0' } | Sort-Object RouteMetric | Select-Object -First 1).NextHop
         |if (-not ${'$'}gw) { ${'$'}gw = (Get-NetIPConfiguration | Where-Object { ${'$'}_.NetAdapter.Status -eq 'Up' -and ${'$'}_.IPv4DefaultGateway -ne ${'$'}null } | Select-Object -First 1).IPv4DefaultGateway.NextHop }
         |L "physical gateway ${'$'}gw"
-        |${'$'}cfRanges = @(
-        |  @{ ip = '162.159.192.0'; mask = '255.255.255.0' },
-        |  @{ ip = '162.159.193.0'; mask = '255.255.255.0' },
-        |  @{ ip = '162.159.195.0'; mask = '255.255.255.0' },
-        |  @{ ip = '188.114.96.0'; mask = '255.255.255.0' },
-        |  @{ ip = '188.114.97.0'; mask = '255.255.255.0' },
-        |  @{ ip = '188.114.98.0'; mask = '255.255.255.0' },
-        |  @{ ip = '188.114.99.0'; mask = '255.255.255.0' },
-        |  @{ ip = '172.64.0.0'; mask = '255.248.0.0' }
-        |)
-        |foreach (${'$'}r in ${'$'}cfRanges) {
-        |  if (${'$'}gw) { route add ${'$'}r.ip mask ${'$'}r.mask ${'$'}gw metric 1 2>&1 | Out-Null }
-        |}
         |foreach (${'$'}ip in ${'$'}params.endpointIps) {
         |  if (${'$'}ip -and ${'$'}gw) { route add ${'$'}ip mask 255.255.255.255 ${'$'}gw metric 1 2>&1 | Out-Null }
         |}
@@ -365,18 +479,20 @@ object TunHelper {
         |}
         |L "Applied direct routes count: ${'$'}(${'$'}appliedDirect.Count)"
         |${'$'}state = @{
+        |  ready = ${'$'}routesOk
         |  ifIndex = "${'$'}ifIndex"
         |  tunIp = "${'$'}(${'$'}params.tunIp)"
         |  gw = "${'$'}gw"
         |  hevPid = ${'$'}hev.Id
         |  endpointIps = @(${'$'}params.endpointIps)
         |  directRoutes = @(${'$'}appliedDirect)
+        |  dnsBackups = @(${'$'}dnsBackups)
         |}
-        |${'$'}state | ConvertTo-Json -Depth 4 | Out-File (Join-Path ${'$'}data 'tun-state.json') -Encoding utf8
+        |[System.IO.File]::WriteAllText((Join-Path ${'$'}data '$STATE_FILE'), (${'$'}state | ConvertTo-Json -Depth 5 -Compress), ${'$'}utf8NoBom)
         |L "TUN setup complete. PowerShell exiting to save RAM."
         |exit 0
         |""".trimMargin()
-        File(dataDir, "tun-helper.ps1").writeText(script)
+        File(dataDir, "tun-helper.ps1").writeText(script, Charsets.UTF_8)
     }
 
     fun writeCleanupScript(dataDir: File) {
@@ -386,17 +502,17 @@ object TunHelper {
         |${'$'}ErrorActionPreference = 'SilentlyContinue'
         |${'$'}data = '$escapedData'
         |${'$'}logFile = Join-Path ${'$'}data '$HELPER_LOG'
-        |function L(${'$'}m) { "${'$'}(Get-Date -Format 'HH:mm:ss') ${'$'}m" | Out-File ${'$'}logFile -Append }
+        |${'$'}utf8NoBom = [System.Text.UTF8Encoding]::new(${'$'}false)
+        |function L(${'$'}m) { [System.IO.File]::AppendAllText(${'$'}logFile, "${'$'}(Get-Date -Format 'HH:mm:ss') ${'$'}m" + [Environment]::NewLine, ${'$'}utf8NoBom) }
         |L "helper cleanup started"
         |try { Remove-NetFirewallRule -DisplayName 'AetherST_Block_IPv6' -ErrorAction SilentlyContinue | Out-Null } catch {}
         |try { Get-NetFirewallRule -DisplayName "AetherST_Split_*" -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue } catch {}
         |try { Get-NetFirewallRule -DisplayName "AetherST_CoreBypass_*" -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue } catch {}
         |try { Clear-DnsClientCache -ErrorAction SilentlyContinue | Out-Null } catch {}
-        |try { Get-NetAdapter | Where-Object { ${'$'}_.Status -eq 'Up' } | ForEach-Object { Set-DnsClientServerAddress -InterfaceIndex ${'$'}_.InterfaceIndex -ResetServerAddresses -ErrorAction SilentlyContinue } } catch {}
-        |${'$'}stateFile = Join-Path ${'$'}data 'tun-state.json'
+        |${'$'}stateFile = Join-Path ${'$'}data '$STATE_FILE'
         |if (Test-Path ${'$'}stateFile) {
         |  try {
-        |    ${'$'}state = Get-Content ${'$'}stateFile -Raw | ConvertFrom-Json
+        |    ${'$'}state = Get-Content ${'$'}stateFile -Raw -Encoding UTF8 | ConvertFrom-Json
         |    if (${'$'}state.ifIndex -and ${'$'}state.tunIp) {
         |      route delete 0.0.0.0 mask 128.0.0.0 ${'$'}state.tunIp metric 1 if ${'$'}state.ifIndex 2>&1 | Out-Null
         |      route delete 128.0.0.0 mask 128.0.0.0 ${'$'}state.tunIp metric 1 if ${'$'}state.ifIndex 2>&1 | Out-Null
@@ -411,13 +527,42 @@ object TunHelper {
         |        if (${'$'}dr.ip -and ${'$'}dr.mask) { route delete ${'$'}dr.ip mask ${'$'}dr.mask ${'$'}state.gw 2>&1 | Out-Null }
         |      }
         |    }
+        |    if (${'$'}state.dnsBackups) {
+        |      foreach (${'$'}bk in ${'$'}state.dnsBackups) {
+        |        if (${'$'}bk.ifIndex) {
+        |          ${'$'}bkIdx = [int]${'$'}bk.ifIndex
+        |          if (${'$'}bk.isDhcpV4 -eq ${'$'}true) {
+        |            Set-DnsClientServerAddress -InterfaceIndex ${'$'}bkIdx -ResetServerAddresses -ErrorAction SilentlyContinue
+        |            netsh interface ipv4 set dnsservers ${'$'}bkIdx dhcp 2>&1 | Out-Null
+        |          } elseif (${'$'}bk.v4 -and (${'$'}(@(${'$'}bk.v4)).Count -gt 0)) {
+        |            Set-DnsClientServerAddress -InterfaceIndex ${'$'}bkIdx -ServerAddresses @(${'$'}bk.v4) -ErrorAction SilentlyContinue
+        |          } else {
+        |            Set-DnsClientServerAddress -InterfaceIndex ${'$'}bkIdx -ResetServerAddresses -ErrorAction SilentlyContinue
+        |            netsh interface ipv4 set dnsservers ${'$'}bkIdx dhcp 2>&1 | Out-Null
+        |          }
+        |          if (${'$'}bk.isDhcpV6 -eq ${'$'}true) {
+        |            netsh interface ipv6 set dnsservers ${'$'}bkIdx dhcp 2>&1 | Out-Null
+        |          } elseif (${'$'}bk.v6 -and (${'$'}(@(${'$'}bk.v6)).Count -gt 0)) {
+        |            Set-DnsClientServerAddress -InterfaceIndex ${'$'}bkIdx -ServerAddresses @(${'$'}bk.v6) -ErrorAction SilentlyContinue
+        |          }
+        |        }
+        |      }
+        |    }
         |    if (${'$'}state.hevPid) {
         |      Stop-Process -Id ${'$'}state.hevPid -Force -ErrorAction SilentlyContinue
         |    }
         |  } catch {}
         |  Remove-Item ${'$'}stateFile -ErrorAction SilentlyContinue
         |}
-        |${'$'}cfRanges = @(
+        |try {
+        |  Get-NetAdapter | Where-Object { ${'$'}_.Status -eq 'Up' } | ForEach-Object {
+        |    ${'$'}cur = @((Get-DnsClientServerAddress -InterfaceIndex ${'$'}_.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses)
+        |    if (${'$'}cur -contains '$DNS_FAKE') {
+        |      Set-DnsClientServerAddress -InterfaceIndex ${'$'}_.InterfaceIndex -ResetServerAddresses -ErrorAction SilentlyContinue
+        |    }
+        |  }
+        |} catch {}
+        |${'$'}staleCf = @(
         |  @{ ip = '162.159.192.0'; mask = '255.255.255.0' },
         |  @{ ip = '162.159.193.0'; mask = '255.255.255.0' },
         |  @{ ip = '162.159.195.0'; mask = '255.255.255.0' },
@@ -427,7 +572,7 @@ object TunHelper {
         |  @{ ip = '188.114.99.0'; mask = '255.255.255.0' },
         |  @{ ip = '172.64.0.0'; mask = '255.248.0.0' }
         |)
-        |foreach (${'$'}r in ${'$'}cfRanges) {
+        |foreach (${'$'}r in ${'$'}staleCf) {
         |  route delete ${'$'}r.ip mask ${'$'}r.mask 2>&1 | Out-Null
         |}
         |route delete 0.0.0.0 mask 128.0.0.0 $TUN_IPV4 2>&1 | Out-Null
@@ -437,32 +582,34 @@ object TunHelper {
         |L "helper cleanup done"
         |exit 0
         |""".trimMargin()
-        File(dataDir, "tun-cleanup.ps1").writeText(script)
+        File(dataDir, "tun-cleanup.ps1").writeText(script, Charsets.UTF_8)
     }
 
     private fun startTailing(dataDir: File) {
+        runCatching { tailThread?.interrupt() }
         tailThread = Thread {
             val helperFile = File(dataDir, HELPER_LOG)
             var helperOffset = 0L
             var checkCounter = 0
-            while (isRunning.get()) {
+            while (isRunning.get() && !Thread.currentThread().isInterrupted) {
                 try {
                     if (helperFile.exists()) {
                         val len = helperFile.length()
+                        if (len < helperOffset) helperOffset = 0L
                         if (len > helperOffset) {
                             java.io.RandomAccessFile(helperFile, "r").use { raf ->
                                 raf.seek(helperOffset)
                                 val bytes = ByteArray((len - helperOffset).toInt())
                                 raf.readFully(bytes)
                                 helperOffset = len
-                                String(bytes).lineSequence().filter { it.isNotBlank() }.forEach {
+                                String(bytes, Charsets.UTF_8).replace("\u0000", "").lineSequence().filter { it.isNotBlank() }.forEach {
                                     LogRepository.i("[Tun] $it")
                                 }
                             }
                         }
                     }
                     checkCounter++
-                    if (checkCounter % 5 == 0) {
+                    if (checkCounter % 10 == 0) {
                         val isHevAlive = ProcessHandle.allProcesses().anyMatch {
                             it.info().command().map { c -> c.contains("hev-socks5-tunnel", ignoreCase = true) }.orElse(false)
                         }
@@ -470,8 +617,12 @@ object TunHelper {
                             LogRepository.w("[Tun] hev-socks5-tunnel process exited unexpectedly")
                         }
                     }
-                } catch (_: Exception) {}
-                Thread.sleep(1000)
+                    Thread.sleep(1000)
+                } catch (_: InterruptedException) {
+                    break
+                } catch (_: Exception) {
+                    try { Thread.sleep(1000) } catch (_: InterruptedException) { break }
+                }
             }
         }
         tailThread?.isDaemon = true
