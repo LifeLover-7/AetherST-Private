@@ -22,7 +22,7 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.file.Files
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -30,13 +30,13 @@ class DesktopIranRoutingTest {
 
     private lateinit var tempDir: File
     private var routerProcess: PlatformProcess? = null
-    private val capturedRouterLogs = Collections.synchronizedList(mutableListOf<String>())
+    private val capturedRouterLogs = CopyOnWriteArrayList<String>()
     private var logPumpThread: Thread? = null
 
     private var mockTunnelServer: ServerSocket? = null
     private var mockTunnelThread: Thread? = null
     private val mockTunnelRunning = AtomicBoolean(false)
-    private val tunneledTargets = Collections.synchronizedList(mutableListOf<String>())
+    private val tunneledTargets = CopyOnWriteArrayList<String>()
 
     private var localEchoServer: ServerSocket? = null
     private var localEchoThread: Thread? = null
