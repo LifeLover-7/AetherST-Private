@@ -86,6 +86,8 @@ if (!isAndroidDisabled) {
     }
 }
 
+val isWindowsHost = System.getProperty("os.name").orEmpty().lowercase().contains("win")
+
 val buildCloakWindows by tasks.registering(Exec::class) {
     group = "cloak"
     description = "Compile cloak_windows.c to cloak.exe for Windows package"
@@ -95,6 +97,7 @@ val buildCloakWindows by tasks.registering(Exec::class) {
     val buildDir = project.file("build/cloak")
     outputs.file(outFile)
     inputs.file(src)
+    onlyIf { isWindowsHost }
     isIgnoreExitValue = true
     notCompatibleWithConfigurationCache("Uses Exec with file copy at execution")
     doFirst {
@@ -102,7 +105,11 @@ val buildCloakWindows by tasks.registering(Exec::class) {
         buildDir.mkdirs()
         if (!src.exists()) throw GradleException("cloak source missing: $src")
     }
-    commandLine("cmd", "/c", "where gcc >nul 2>&1 && gcc -O2 -o \"${outFile.absolutePath}\" \"${src.absolutePath}\" -lws2_32 || where clang >nul 2>&1 && clang -O2 -o \"${outFile.absolutePath}\" \"${src.absolutePath}\" -lws2_32 || echo cloak compiler not found, using embedded Kotlin fallback")
+    if (isWindowsHost) {
+        commandLine("cmd", "/c", "where gcc >nul 2>&1 && gcc -O2 -o \"${outFile.absolutePath}\" \"${src.absolutePath}\" -lws2_32 || where clang >nul 2>&1 && clang -O2 -o \"${outFile.absolutePath}\" \"${src.absolutePath}\" -lws2_32 || echo cloak compiler not found, using embedded Kotlin fallback")
+    } else {
+        commandLine("true")
+    }
     doLast {
         if (outFile.exists() && outFile.length() > 0) {
             outFile.copyTo(File(buildDir, outFile.name), overwrite = true)

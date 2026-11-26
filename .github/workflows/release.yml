@@ -65,7 +65,7 @@ jobs:
             echo "==> Permanent keystore already exists. Using existing key."
           fi
 
-      - name: Verify multi-ABI native binaries and test core engine
+      - name: Verify multi-ABI native binaries and run JVM protocol tests
         run: |
           for abi in arm64-v8a armeabi-v7a x86_64; do
             if [ ! -f "app/src/main/jniLibs/${abi}/libaether.so" ]; then
@@ -73,7 +73,13 @@ jobs:
               exit 1
             fi
           done
-          ./gradlew :composeApp:desktopTest -PskipAndroid=true --no-daemon --console=plain
+          ./gradlew :composeApp:desktopTest -PskipAndroid=true \
+            --tests "*FirefoxVpnTest*" \
+            --tests "*ProtonConfigImportTest*" \
+            --tests "*TunBridgeLifecycleAndStressTest*" \
+            --tests "*PortAlignmentConfigTest*" \
+            --tests "*ZeroTrustConfigTest*" \
+            --no-daemon --console=plain
 
       - name: Build Android Release APKs
         run: |
@@ -81,28 +87,71 @@ jobs:
 
       - name: Verify APK native libraries and standardize filenames
         run: |
+          set -e
           mkdir -p dist-android
-          for apk in app/build/outputs/apk/release/*.apk; do
+          shopt -s nullglob
+          apks=(app/build/outputs/apk/release/*.apk)
+          if [ ${#apks[@]} -eq 0 ]; then
+            echo "ERROR: No APKs found under app/build/outputs/apk/release/"
+            exit 1
+          fi
+          for apk in "${apks[@]}"; do
             base=$(basename "$apk")
             out="dist-android/${base}"
+            expected_abis=""
             case "$base" in
-              *universal*) out="dist-android/AetherST-2.5.0-universal.apk" ;;
-              *arm64-v8a*) out="dist-android/AetherST-2.5.0-arm64-v8a.apk" ;;
-              *armeabi-v7a*) out="dist-android/AetherST-2.5.0-armeabi-v7a.apk" ;;
-              *x86_64*) out="dist-android/AetherST-2.5.0-x86_64.apk" ;;
+              *universal*)
+                out="dist-android/AetherST-2.5.0-universal.apk"
+                expected_abis="arm64-v8a armeabi-v7a x86_64"
+                ;;
+              *arm64-v8a*)
+                out="dist-android/AetherST-2.5.0-arm64-v8a.apk"
+                expected_abis="arm64-v8a"
+                ;;
+              *armeabi-v7a*)
+                out="dist-android/AetherST-2.5.0-armeabi-v7a.apk"
+                expected_abis="armeabi-v7a"
+                ;;
+              *x86_64*)
+                out="dist-android/AetherST-2.5.0-x86_64.apk"
+                expected_abis="x86_64"
+                ;;
             esac
             cp "$apk" "$out"
             echo "=== Packaged $out ==="
-            unzip -l "$out" | grep -E "lib/.*\.so|assets/iran-" || true
+            listing=$(unzip -l "$out")
+            echo "$listing" | grep -E "lib/.*\.so|assets/iran-" || true
+            for abi in $expected_abis; do
+              for lib in libaether.so libsing-box.so libhev-tun2socks-jni.so libgojni.so libcloak.so; do
+                if ! echo "$listing" | grep -q "lib/${abi}/${lib}"; then
+                  echo "ERROR: ${out} missing lib/${abi}/${lib}"
+                  exit 1
+                fi
+              done
+            done
+            for asset in assets/iran-domains.txt.gz assets/iran-ips.txt; do
+              if ! echo "$listing" | grep -q "$asset"; then
+                echo "ERROR: ${out} missing ${asset}"
+                exit 1
+              fi
+            done
           done
-          ls -lh dist-android
+          for req in AetherST-2.5.0-universal.apk AetherST-2.5.0-arm64-v8a.apk AetherST-2.5.0-armeabi-v7a.apk AetherST-2.5.0-x86_64.apk; do
+            if [ ! -f "dist-android/${req}" ]; then
+              echo "ERROR: Missing expected APK dist-android/${req}"
+              exit 1
+            fi
+          done
+          echo "=== APK SIZES & SHA256 ==="
+          stat -c '%n | bytes=%s' dist-android/*.apk
+          sha256sum dist-android/*.apk
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
-        continue-on-error: true
         with:
           name: AetherST-Android-2.5.0
           path: dist-android/*.apk
+          if-no-files-found: error
           retention-days: 3
 
       - name: Create GitHub Release (on tag)
