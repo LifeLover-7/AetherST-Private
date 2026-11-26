@@ -550,7 +550,9 @@ class AetherVpnService : VpnService() {
         }
         val maxIpv4Cap = when {
             config.exitNodeMode == ExitNodeMode.CUSTOM_WG -> 1120
-            config.protocol == AetherProtocol.GOOL || config.protocol == AetherProtocol.MIM || config.mimEnabled -> 1200
+            config.protocol == io.github.immaghzbad.aetherst.shared.model.AetherProtocol.GOOL ||
+                config.protocol == io.github.immaghzbad.aetherst.shared.model.AetherProtocol.MIM ||
+                config.mimEnabled -> 1200
             else -> 1280
         }
         return config.mtu.coerceIn(576, maxIpv4Cap)
