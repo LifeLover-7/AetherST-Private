@@ -616,4 +616,190 @@ class FirefoxVpnTest {
             LogRepository.logs.value.none { it.tag == "FirefoxVpn" }
         )
     }
+
+    @Test
+    fun http1ConnectWithWarmPoolAndFastlyAuthFailedImmediateRotation() {
+        val tracePort = startTraceHttpsTarget("ip=198.51.100.88\nloc=NL\n")
+        val edgeSs = startTlsServer("http/1.1")
+        val refreshedJwt = java.util.concurrent.atomic.AtomicInteger(0)
+
+        thread(start = true, isDaemon = true, name = "MockFirefoxEdgeHttp1AuthFail") {
+            while (!edgeSs.isClosed) {
+                try {
+                    val sock = edgeSs.accept() as SSLSocket
+                    sock.soTimeout = 6_000
+                    thread(start = true, isDaemon = true) {
+                        runCatching {
+                            sock.startHandshake()
+                            val ins = sock.inputStream
+                            val out = sock.outputStream
+                            val hdrBuf = ByteArrayOutputStream()
+                            val one = ByteArray(1)
+                            var tail = 0
+                            while (ins.read(one) == 1) {
+                                hdrBuf.write(one[0].toInt())
+                                tail = ((tail shl 8) or (one[0].toInt() and 0xFF)) and -1
+                                val cur = hdrBuf.toString(Charsets.ISO_8859_1.name())
+                                if (cur.endsWith("\r\n\r\n")) break
+                            }
+                            val reqText = hdrBuf.toString(Charsets.ISO_8859_1.name())
+                            if (reqText.contains("Bearer stale-jwt") || reqText.contains("ProxyPass stale-jwt")) {
+                                out.write(
+                                    ("HTTP/1.1 407 Proxy Authentication Required\r\n" +
+                                        "x-fastly-proxy-auth-failed: 1\r\n" +
+                                        "Content-Length: 0\r\n\r\n").toByteArray(Charsets.US_ASCII)
+                                )
+                                out.flush()
+                                sock.close()
+                                return@runCatching
+                            }
+                            assertTrue("Expected rotated fresh-jwt in CONNECT header: $reqText", reqText.contains("Bearer fresh-jwt"))
+                            out.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                            out.flush()
+
+                            val upstream = Socket("127.0.0.1", tracePort)
+                            val tDown = thread(start = true, isDaemon = true) {
+                                runCatching {
+                                    upstream.inputStream.copyTo(out)
+                                    out.flush()
+                                }
+                                runCatching { sock.close() }
+                            }
+                            runCatching {
+                                ins.copyTo(upstream.outputStream)
+                                upstream.outputStream.flush()
+                            }
+                            tDown.join(3_000)
+                            runCatching { upstream.close() }
+                        }
+                    }
+                } catch (_: Exception) {
+                    break
+                }
+            }
+        }
+
+        var currentToken = "stale-jwt"
+        val refresher = io.github.immaghzbad.aetherst.shared.net.SingleFlightProxyPassRefresher()
+        val warmPool = io.github.immaghzbad.aetherst.shared.net.WarmHttp1TlsPool()
+        val tunnel = FirefoxVpnExitTunnel(token = currentToken, country = "NL", binaryPath = null, workingDir = tempDir.absolutePath)
+        tunnel.setRunningForTest(true)
+
+        val session = FirefoxVpnExitTunnel.H2ConnectSession(
+            edgeHost = "127.0.0.1",
+            edgePort = edgeSs.localPort,
+            socksHost = "127.0.0.1",
+            socksPort = 0,
+            proxyPassProvider = { currentToken },
+            runningCheck = { true },
+            directTcpWithoutSocks = true,
+            edgeTrustManagersOverride = clientTrustManagers,
+            probeTrustManagersOverride = clientTrustManagers,
+            warmHttp1Pool = warmPool,
+            onPassRefused = { rejected ->
+                refresher.onPassRefused(rejected, currentToken) {
+                    refreshedJwt.incrementAndGet()
+                    currentToken = "fresh-jwt"
+                    "fresh-jwt"
+                }
+            }
+        )
+        closables.add(AutoCloseable { session.close(); warmPool.closeAll() })
+
+        assertTrue(session.connect())
+        assertEquals("http/1.1", session.negotiatedProtocol)
+        val outcome = tunnel.verifyEdgeSessionConnectAndExitIp(session, listOf("1.1.1.1" to 443))
+        assertNull("Expected successful HTTP/1.1 CONNECT exit trace after immediate refresh: ${outcome.failureReason}", outcome.failureReason)
+        assertEquals("198.51.100.88", outcome.exitIp)
+        assertEquals("Pass should refresh cleanly once on x-fastly-proxy-auth-failed", 1, refreshedJwt.get())
+    }
+
+    @Test
+    fun jwtClockSkewAndNbfExpEnforcedWithHttpDateCalibration() {
+        val nowMs = java.util.concurrent.atomic.AtomicLong(1_000_000_000L * 1000L) // year 2001 local clock!
+        val policy = io.github.immaghzbad.aetherst.shared.net.FirefoxJwtClockPolicy(localNowMs = { nowMs.get() })
+
+        // Calibrate via HTTP Date header pointing to 2026-11-26 (epoch ~1_795_651_200)
+        val delta = policy.calibrateFromHttpDate("Thu, 26 Nov 2026 00:00:00 GMT")
+        assertNotNull(delta)
+        val adjNow = policy.adjustedNowSeconds()
+
+        fun makeJwt(nbf: Long, exp: Long): String {
+            val hdr = io.github.immaghzbad.aetherst.shared.net.FirefoxBase64.encodeUrlNoPadding("""{"alg":"ES256"}""".toByteArray())
+            val body = io.github.immaghzbad.aetherst.shared.net.FirefoxBase64.encodeUrlNoPadding("""{"nbf":$nbf,"iat":$nbf,"exp":$exp}""".toByteArray())
+            return "$hdr.$body.c2ln"
+        }
+
+        val validJwt = makeJwt(adjNow - 10, adjNow + 600)
+        val futureNbfJwt = makeJwt(adjNow + 120, adjNow + 720)
+        val expiredJwt = makeJwt(adjNow - 700, adjNow - 10)
+
+        assertTrue("Valid skewed JWT should be accepted after Date calibration", policy.isFresh(validJwt, 30))
+        assertFalse("JWT before nbf must be rejected", policy.isFresh(futureNbfJwt, 30))
+        assertFalse("Expired JWT must be rejected", policy.isFresh(expiredJwt, 30))
+    }
+
+    @Test
+    fun httpCapsuleCodecAndPort443FallbackWorkCleanly() {
+        val payload = "hello-stun".toByteArray(Charsets.UTF_8)
+        val wire = io.github.immaghzbad.aetherst.shared.net.HttpCapsuleCodec.encodeDatagramCapsule(payload)
+        val (decoded, consumed) = io.github.immaghzbad.aetherst.shared.net.HttpCapsuleCodec.decodeNextDatagram(wire, wire.size)
+        assertNotNull(decoded)
+        assertEquals(wire.size, consumed)
+        assertEquals("hello-stun", String(decoded!!, Charsets.UTF_8))
+
+        assertTrue(io.github.immaghzbad.aetherst.shared.net.HttpCapsuleCodec.isQuicOrProhibitedUdpPort(443, emptyMap(), 1000L))
+        assertTrue(io.github.immaghzbad.aetherst.shared.net.HttpCapsuleCodec.isQuicOrProhibitedUdpPort(80, emptyMap(), 1000L))
+        assertFalse(io.github.immaghzbad.aetherst.shared.net.HttpCapsuleCodec.isQuicOrProhibitedUdpPort(3478, emptyMap(), 1000L))
+        assertTrue(io.github.immaghzbad.aetherst.shared.net.HttpCapsuleCodec.isQuicOrProhibitedUdpPort(3478, mapOf(3478 to 5000L), 1000L))
+
+        assertEquals(2499, io.github.immaghzbad.aetherst.shared.net.resolveFirefoxEdgePort("us.m1.fastly-masque.net", null))
+        assertEquals(443, io.github.immaghzbad.aetherst.shared.net.resolveFirefoxEdgePort("edge-connect.mozilla.net", null))
+        assertEquals(2499, io.github.immaghzbad.aetherst.shared.net.resolveFirefoxEdgePort("edge-connect.mozilla.net", 2499))
+    }
+
+    @Test
+    fun parallelDialRacesFastestRouteAndSingleFlightCoalescesRefreshes() {
+        val ss = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+        closables.add(ss)
+        val accepted = java.util.concurrent.atomic.AtomicInteger(0)
+        thread(start = true, isDaemon = true) {
+            while (!ss.isClosed) {
+                runCatching {
+                    val s = ss.accept()
+                    accepted.incrementAndGet()
+                    closables.add(s)
+                }
+            }
+        }
+        val winning = io.github.immaghzbad.aetherst.shared.net.raceParallelDials(4) {
+            Socket().apply { connect(java.net.InetSocketAddress("127.0.0.1", ss.localPort), 2_000) }
+        }
+        assertNotNull(winning)
+        closables.add(winning!!)
+
+        // 16 concurrent x-fastly-proxy-auth-failed triggers collapse into 1 refresh call
+        val refresher = io.github.immaghzbad.aetherst.shared.net.SingleFlightProxyPassRefresher()
+        val fetchCount = java.util.concurrent.atomic.AtomicInteger(0)
+        val latch = CountDownLatch(16)
+        val outputs = java.util.Collections.synchronizedList(mutableListOf<String?>())
+        val current = java.util.concurrent.atomic.AtomicReference("stale")
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(16)
+        repeat(16) {
+            pool.submit {
+                val res = refresher.onPassRefused("stale", current.get()) {
+                    fetchCount.incrementAndGet()
+                    Thread.sleep(40)
+                    current.set("fresh-rotated")
+                    "fresh-rotated"
+                }
+                outputs.add(res)
+                latch.countDown()
+            }
+        }
+        assertTrue(latch.await(5, TimeUnit.SECONDS))
+        pool.shutdown()
+        assertEquals(1, fetchCount.get())
+        assertTrue(outputs.all { it == "fresh-rotated" })
+    }
 }
