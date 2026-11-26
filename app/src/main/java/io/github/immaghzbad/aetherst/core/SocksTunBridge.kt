@@ -12,6 +12,10 @@ import android.system.OsConstants
 import io.github.immaghzbad.aetherst.shared.data.LogRepository
 import io.github.immaghzbad.aetherst.shared.model.RoutingMode
 import io.github.immaghzbad.aetherst.shared.model.SocksReadiness
+import io.github.immaghzbad.aetherst.shared.net.FlowEvictionCandidate
+import io.github.immaghzbad.aetherst.shared.net.SharedUdpAssociateTracker
+import io.github.immaghzbad.aetherst.shared.net.TunEvictionPlanner
+import io.github.immaghzbad.aetherst.shared.net.TunFlowAdmissionController
 import java.io.BufferedOutputStream
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -26,14 +30,13 @@ import java.net.Socket
 import java.net.SocketTimeoutException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.launch
 
 sealed interface FlowKey
 
@@ -99,18 +102,49 @@ class SocksTunBridge(
         private const val UDP_IDLE_SHORT = 60000L
         private const val UDP_IDLE_VOIP = 180000L
         private const val TCP_IDLE_MS = 120000L
-        private const val MAX_PENDING_SESSIONS = 512
-        private const val MAX_TCP_SESSIONS = 2048
+        private const val MAX_PENDING_HANDSHAKES = 128
+        private const val MAX_TCP_SESSIONS = 512
+        private const val MAX_UDP_SESSIONS = 256
         private const val TUN_QUEUE_CAP = 8192
         private const val SNI_WAIT_MS = 250L
         private const val CONNECT_WARMUP_MS = 1500
         private const val CONNECT_READY_MS = 4000
+        private const val SOCKS_HANDSHAKE_SO_TIMEOUT_MS = 8000
+        private const val TCP_READ_SO_TIMEOUT_MS = 15000
         private const val BLOCK_CACHE_TTL_MS = 300000L
+        private val CLOSE_SIGNAL = ByteArray(0)
         private fun isVoipPort(port: Int) = port in 3478..3480 || port >= 1024
+        private fun daemonFactory(prefix: String): ThreadFactory {
+            val counter = AtomicInteger(1)
+            return ThreadFactory { r ->
+                Thread(r, "$prefix-${counter.getAndIncrement()}").apply { isDaemon = true }
+            }
+        }
     }
-    private val bridgeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(64))
-    private val pendingSessions = AtomicLong(0)
+    private val admission = TunFlowAdmissionController(
+        maxPendingHandshakes = MAX_PENDING_HANDSHAKES,
+        maxActiveTcp = MAX_TCP_SESSIONS,
+        maxActiveUdp = MAX_UDP_SESSIONS
+    )
+    private val ioExecutor = ThreadPoolExecutor(
+        16,
+        1600,
+        30L,
+        TimeUnit.SECONDS,
+        SynchronousQueue(),
+        daemonFactory("Aether-BridgeIO")
+    )
+    private val dnsExecutor = ThreadPoolExecutor(
+        4,
+        32,
+        30L,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue(512),
+        daemonFactory("Aether-BridgeDNS"),
+        ThreadPoolExecutor.DiscardOldestPolicy()
+    )
     private val rejectedCount = AtomicLong(0)
+    private val evictedCount = AtomicLong(0)
     private val fastGateRst = AtomicLong(0)
     private val fastGateDrop = AtomicLong(0)
     private val blockRstCount = AtomicLong(0)
@@ -120,38 +154,78 @@ class SocksTunBridge(
     private val tunnelFlowCount = AtomicLong(0)
     private val directFlowCount = AtomicLong(0)
     private val lastSummaryAt = AtomicLong(0)
+    private val lastUidWarnAt = AtomicLong(0)
     private val blockCache = ConcurrentHashMap<String, Long>()
     @Volatile
     private var lastGateSeen: SocksReadiness? = null
-    private fun launchSession(key: FlowKey, isTcp: Boolean, onRst: () -> Unit, block: suspend () -> Unit) {
-        pendingSessions.incrementAndGet()
-        if (pendingSessions.get() > MAX_PENDING_SESSIONS) {
-            pendingSessions.decrementAndGet()
-            evictIdleSessions()
-            if (pendingSessions.get() >= MAX_PENDING_SESSIONS) {
-                val c = rejectedCount.incrementAndGet()
-                if (c <= 5 || c % 50 == 0L) LogRepository.w("[TunBridge] shed new flow tcp=${tcpSessions.size} udp=${udpSessions.size} count=$c")
-                if (isTcp) removeTcpKey(key) else removeUdpKey(key)
-                onRst()
-                return
-            }
+
+    private fun logUnresolvedUidOnce() {
+        val now = SystemClock.elapsedRealtime()
+        val prev = lastUidWarnAt.get()
+        if (now - prev >= 60_000L && lastUidWarnAt.compareAndSet(prev, now)) {
+            LogRepository.d("[TunBridge] Flow owner UID unresolved (-1); permitting flow (builder rules active)")
         }
-        try {
-            bridgeScope.launch {
-                try {
-                    block()
-                } catch (_: Exception) {
-                } finally {
-                    pendingSessions.decrementAndGet()
-                }
+    }
+
+    private fun launchSession(
+        key: FlowKey,
+        isTcp: Boolean,
+        onRst: () -> Unit,
+        block: (markHandshakeDone: () -> Unit) -> Unit
+    ) {
+        var admitted = admission.tryAcquireHandshake(isTcp, tcpSessions.size, udpSessions.size)
+        if (!admitted) {
+            evictIdleSessions(forcePressure = true)
+            admitted = admission.tryAcquireHandshake(isTcp, tcpSessions.size, udpSessions.size)
+        }
+        if (!admitted) {
+            val c = rejectedCount.incrementAndGet()
+            if (c <= 5 || c % 50 == 0L) {
+                LogRepository.w("[TunBridge] shed new flow tcp=${tcpSessions.size} udp=${udpSessions.size} pend=${admission.pendingCount()} count=$c")
             }
-        } catch (_: Exception) {
-            pendingSessions.decrementAndGet()
             if (isTcp) removeTcpKey(key) else removeUdpKey(key)
             onRst()
             return
         }
+        if (admission.isUnderPressure(tcpSessions.size, udpSessions.size)) {
+            evictIdleSessions(forcePressure = true)
+        }
+        val handshakeReleased = AtomicBoolean(false)
+        val releaseHandshake = {
+            if (handshakeReleased.compareAndSet(false, true)) {
+                admission.releaseHandshake()
+            }
+        }
+        try {
+            ioExecutor.execute {
+                try {
+                    block(releaseHandshake)
+                } catch (_: Throwable) {
+                } finally {
+                    releaseHandshake()
+                }
+            }
+        } catch (_: Throwable) {
+            releaseHandshake()
+            if (isTcp) removeTcpKey(key) else removeUdpKey(key)
+            rejectedCount.incrementAndGet()
+            onRst()
+        }
     }
+
+    private fun launchDnsResolve(block: () -> Unit) {
+        if (!isRunning.get()) return
+        try {
+            dnsExecutor.execute {
+                try {
+                    if (isRunning.get()) block()
+                } catch (_: Throwable) {
+                }
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
     private fun removeTcpKey(key: FlowKey) {
         tcpSessions.remove(key)?.forceClose()
         uidCache.remove(key)
@@ -160,25 +234,40 @@ class SocksTunBridge(
         udpSessions.remove(key)?.forceClose()
         uidCache.remove(key)
     }
-    private fun evictIdleSessions() {
-        if (tcpSessions.size < MAX_TCP_SESSIONS && udpSessions.size < MAX_TCP_SESSIONS) return
+    private fun evictIdleSessions(forcePressure: Boolean = false) {
         val now = SystemClock.elapsedRealtime()
+        val tcpOver = tcpSessions.size >= (MAX_TCP_SESSIONS * 3) / 4
+        val udpOver = udpSessions.size >= (MAX_UDP_SESSIONS * 3) / 4
+        if (!forcePressure && !tcpOver && !udpOver) return
+
         var evicted = 0
-        for ((k, s) in tcpSessions.entries) {
-            if (evicted >= 64) break
-            if (!s.isActiveFlow(now) && tcpSessions.remove(k, s)) {
+        val tcpCandidates = tcpSessions.entries.map { (k, s) -> s.evictionSnapshot(k) }
+        val tcpTarget = if (forcePressure && tcpOver) (tcpSessions.size / 8).coerceAtLeast(8) else 0
+        for (k in TunEvictionPlanner.selectEvictableKeys(tcpCandidates, now, TCP_IDLE_MS, 10_000L, 5_000L, tcpTarget, 64)) {
+            val s = tcpSessions.remove(k)
+            if (s != null) {
                 s.forceClose()
+                uidCache.remove(k)
                 evicted++
             }
         }
-        for ((k, s) in udpSessions.entries) {
-            if (evicted >= 128) break
-            if (!s.isActiveFlow(now) && udpSessions.remove(k, s)) {
-                s.forceClose()
-                evicted++
+
+        val udpCandidates = udpSessions.entries.map { (k, s) -> s.evictionSnapshot(k) }
+        val udpTarget = if (forcePressure && udpOver) (udpSessions.size / 8).coerceAtLeast(8) else 0
+        for (k in TunEvictionPlanner.selectEvictableKeys(udpCandidates, now, UDP_IDLE_SHORT, 10_000L, UDP_IDLE_SHORT, udpTarget, 64)) {
+            val s = udpSessions[k] ?: continue
+            if (!s.isActiveFlow(now) || udpTarget > 0) {
+                if (udpSessions.remove(k, s)) {
+                    s.forceClose()
+                    uidCache.remove(k)
+                    evicted++
+                }
             }
         }
-        if (evicted > 0) LogRepository.i("[TunBridge] evict idle=$evicted tcp=${tcpSessions.size} udp=${udpSessions.size}")
+        if (evicted > 0) {
+            evictedCount.addAndGet(evicted.toLong())
+            LogRepository.i("[TunBridge] evict=$evicted tcp=${tcpSessions.size} udp=${udpSessions.size} pend=${admission.pendingCount()}")
+        }
     }
     private val tunOutputQueue = LinkedBlockingQueue<ByteArray>(TUN_QUEUE_CAP)
     private val tcpSessions = ConcurrentHashMap<FlowKey, TcpSession>()
@@ -259,7 +348,8 @@ class SocksTunBridge(
 
     override fun stop() {
         if (!isRunning.getAndSet(false)) return
-        bridgeScope.cancel()
+        ioExecutor.shutdownNow()
+        dnsExecutor.shutdownNow()
         tcpSessions.values.forEach { it.forceClose() }
         tcpSessions.clear()
         udpSessions.values.forEach { it.forceClose() }
@@ -340,32 +430,32 @@ class SocksTunBridge(
         val now = SystemClock.elapsedRealtime()
         if (now - lastSummaryAt.get() < 30000) return
         lastSummaryAt.set(now)
-        LogRepository.i("[TunBridge] sum gate=${SocksGate.readiness.value} tcp=${tcpSessions.size} udp=${udpSessions.size} pend=${pendingSessions.get()} rst=${blockRstCount.get()} gateRst=${fastGateRst.get()} gateDrop=${fastGateDrop.get()} nx=${blockNxCount.get()} tunDrop=${tunDropCount.get()} sessDrop=${sessDropCount.get()} rej=${rejectedCount.get()} tun=${tunnelFlowCount.get()} dir=${directFlowCount.get()} assocRe=${associatePool.reuseCount.get()} assocNew=${associatePool.establishCount.get()}")
+        LogRepository.i(
+            "[TunBridge] sum gate=${SocksGate.readiness.value} tcp=${tcpSessions.size} udp=${udpSessions.size} pend=${admission.pendingCount()} evict=${evictedCount.get()} dnsHit=${dnsResolver.cacheHits()} dnsMiss=${dnsResolver.cacheMisses()} dnsCoal=${dnsResolver.coalescedHits()} rst=${blockRstCount.get()} gateRst=${fastGateRst.get()} gateDrop=${fastGateDrop.get()} nx=${blockNxCount.get()} tunDrop=${tunDropCount.get()} sessDrop=${sessDropCount.get()} rej=${rejectedCount.get()} tun=${tunnelFlowCount.get()} dir=${directFlowCount.get()} assocRe=${associatePool.reuseCount.get()} assocNew=${associatePool.establishCount.get()}"
+        )
     }
 
     private val associatePool = SharedAssociatePool()
     private inner class SharedAssociatePool {
         private val lock = Any()
         private var ctrl: Socket? = null
-        private var relay: InetSocketAddress? = null
-        private var upstreamKey: String = ""
+        private val tracker = SharedUdpAssociateTracker { SystemClock.elapsedRealtime() }
         val reuseCount = AtomicLong(0)
         val establishCount = AtomicLong(0)
-        @Volatile
-        var multiplexUnsupported: Boolean = false
+
         fun relayFor(): InetSocketAddress? {
-            if (multiplexUnsupported) return null
+            if (tracker.isInCooldown()) return null
             synchronized(lock) {
                 val key = "$socksHost:$socksPort"
                 val c = ctrl
-                val r = relay
-                if (c != null && r != null && key == upstreamKey && !c.isClosed && c.isConnected) {
+                val existing = tracker.currentRelay(key)
+                if (c != null && existing != null && !c.isClosed && c.isConnected && !c.isInputShutdown) {
                     reuseCount.incrementAndGet()
-                    return r
+                    return existing
                 }
-                runCatching { ctrl?.close() }
-                ctrl = null
-                relay = null
+                if (tracker.isInCooldown()) return null
+                closeControlLocked(clearCooldown = false)
+
                 val s = Socket()
                 if (!protectIfRemote(s)) {
                     runCatching { s.close() }
@@ -375,52 +465,96 @@ class SocksTunBridge(
                 s.keepAlive = true
                 try {
                     s.connect(InetSocketAddress(socksHost, socksPort), connectTimeoutMs())
+                    s.soTimeout = SOCKS_HANDSHAKE_SO_TIMEOUT_MS
+                    val ins = s.getInputStream()
+                    val out = s.getOutputStream()
+                    if (!socksHandshake(ins, out)) {
+                        runCatching { s.close() }
+                        tracker.recordEstablishFailure()
+                        LogRepository.w("[TunBridge] assoc shared handshake rejected, per-flow cooldown")
+                        return null
+                    }
+                    out.write(socksRequest(3, null, ByteArray(4), 0))
+                    out.flush()
+                    val rep = readSocksReply(ins)
+                    if (rep == null) {
+                        runCatching { s.close() }
+                        tracker.recordEstablishFailure()
+                        LogRepository.w("[TunBridge] assoc shared reply rejected, per-flow cooldown")
+                        return null
+                    }
+                    s.soTimeout = 0
+                    val host = if (rep.address.isAnyLocalAddress) runCatching { InetAddress.getByName(socksHost) }.getOrNull() ?: rep.address else rep.address
+                    val addr = InetSocketAddress(host, rep.port)
+                    ctrl = s
+                    val epoch = tracker.markEstablished(key, addr)
+                    establishCount.incrementAndGet()
+                    startControlWatcher(s, ins, epoch)
+                    if (establishCount.get() <= 3 || establishCount.get() % 25 == 0L) {
+                        LogRepository.i("[TunBridge] assoc shared established relay=$addr via $key re=${reuseCount.get()}")
+                    }
+                    return addr
                 } catch (_: Exception) {
                     runCatching { s.close() }
+                    tracker.recordEstablishFailure()
                     return null
                 }
-                val ins = s.getInputStream()
-                val out = s.getOutputStream()
-                if (!socksHandshake(ins, out)) {
-                    runCatching { s.close() }
-                    multiplexUnsupported = true
-                    LogRepository.w("[TunBridge] assoc shared handshake rejected, per-flow fallback")
-                    return null
-                }
-                out.write(socksRequest(3, null, ByteArray(4), 0))
-                out.flush()
-                val rep = readSocksReply(ins)
-                if (rep == null) {
-                    runCatching { s.close() }
-                    multiplexUnsupported = true
-                    LogRepository.w("[TunBridge] assoc shared reply rejected, per-flow fallback")
-                    return null
-                }
-                val host = if (rep.address.isAnyLocalAddress) runCatching { InetAddress.getByName(socksHost) }.getOrNull() ?: rep.address else rep.address
-                val addr = InetSocketAddress(host, rep.port)
-                ctrl = s
-                relay = addr
-                upstreamKey = key
-                establishCount.incrementAndGet()
-                if (establishCount.get() <= 3 || establishCount.get() % 25 == 0L) LogRepository.i("[TunBridge] assoc shared established relay=$addr via $key re=${reuseCount.get()}")
-                return addr
             }
         }
+
+        private fun startControlWatcher(socket: Socket, ins: InputStream, epoch: Long) {
+            Thread({
+                try {
+                    val buf = ByteArray(16)
+                    while (isRunning.get() && !socket.isClosed) {
+                        val n = ins.read(buf)
+                        if (n <= 0) break
+                    }
+                } catch (_: Exception) {
+                } finally {
+                    invalidateControlSocket(socket, epoch)
+                }
+            }, "Aether-AssocWatch-$epoch").apply {
+                isDaemon = true
+                start()
+            }
+        }
+
+        private fun invalidateControlSocket(socket: Socket, epoch: Long) {
+            synchronized(lock) {
+                if (tracker.invalidateIfEpoch(epoch) && ctrl === socket) {
+                    ctrl = null
+                    LogRepository.i("[TunBridge] assoc shared ctrl EOF/closed; relay invalidated")
+                }
+                runCatching { socket.close() }
+            }
+        }
+
+        fun invalidateRelay(relayAddr: InetSocketAddress) {
+            synchronized(lock) {
+                if (tracker.invalidateIfRelay(relayAddr)) {
+                    runCatching { ctrl?.close() }
+                    ctrl = null
+                    LogRepository.w("[TunBridge] assoc shared relay send error ($relayAddr); invalidated")
+                }
+            }
+        }
+
+        private fun closeControlLocked(clearCooldown: Boolean) {
+            runCatching { ctrl?.close() }
+            ctrl = null
+            tracker.reset(clearCooldown = clearCooldown)
+        }
+
         fun reset() {
             synchronized(lock) {
-                runCatching { ctrl?.close() }
-                ctrl = null
-                relay = null
-                upstreamKey = ""
+                closeControlLocked(clearCooldown = true)
             }
         }
+
         fun onUpstreamChanged() {
             synchronized(lock) {
-                runCatching { ctrl?.close() }
-                ctrl = null
-                relay = null
-                upstreamKey = ""
-                multiplexUnsupported = false
+                closeControlLocked(clearCooldown = true)
             }
         }
     }
@@ -484,11 +618,7 @@ class SocksTunBridge(
                 val uid = resolveOwnerUid(key, OsConstants.IPPROTO_TCP, local, remote)
 
                 if (uid == -1) {
-                    if (currentBlockedUids().isNotEmpty()) {
-                        LogRepository.d("[TunBridge] UID unresolved for ${local.address.hostAddress}:$srcPort->${remote.address.hostAddress}:$dstPort proto=TCP; holding for retransmit")
-                        return
-                    }
-                    LogRepository.w("Flow owner UID unresolved; permitting connection")
+                    logUnresolvedUidOnce()
                 }
 
                 if (isUidBlocked(uid)) {
@@ -518,7 +648,7 @@ class SocksTunBridge(
                 launchSession(key, true, {
                     val s = getLong(packet, hLen + 4)
                     enqueueTun(buildTcp4(dstIp, srcIp, dstPort, srcPort, null, 0, (s + 1) and 0xFFFFFFFFL, 0x14), true)
-                }) { newSession.run() }
+                }) { markDone -> newSession.run(markDone) }
                 maybeSummary()
             }
         } else {
@@ -531,31 +661,17 @@ class SocksTunBridge(
                 val payload = packet.copyOfRange(hLen + 8, len)
                 val domain = extractDomainName(payload, payload.size)
                 val dstIpStr = InetAddress.getByAddress(packet.copyOfRange(16, 20)).hostAddress ?: ""
-                logDnsQuery(domain, dstIpStr)
-                if (domain != null && routingEngine.resolve(dstIpStr, 53, domain, null, null).mode == RoutingMode.BLOCK) {
-                    LogRepository.i("[DnsGuard] [Block] domain=$domain", "DnsGuard")
-                    blockNxCount.incrementAndGet()
-                    val nxResponse = buildDnsNXResponse(payload)
-                    if (nxResponse != null) {
-                        enqueueTun(buildUdp4(dstIp, srcIp, 53, srcPort, nxResponse), true)
-                        return
-                    }
-                }
-                if (!gateReady()) {
-                    fastGateDrop.incrementAndGet()
-                    maybeSummary()
-                    return
-                }
-                val q = payload
-                val srv = dstIpStr
-                launchSession(FlowKey4(17, srcIp, srcPort, dstIp, dstPort), false, {}) {
-                    val response = dnsResolver.resolve(q, srv)
-                    if (response != null) {
-                        sniffDnsResponse(response)
-                        enqueueTun(buildUdp4(dstIp, srcIp, 53, srcPort, response), true)
-                        logDnsResponse()
-                    }
-                }
+                handleDnsPacket(
+                    version = 4,
+                    srcIpV4 = srcIp,
+                    dstIpV4 = dstIp,
+                    srcIpV6 = null,
+                    dstIpV6 = null,
+                    srcPort = srcPort,
+                    payload = payload,
+                    dstIpStr = dstIpStr,
+                    domain = domain
+                )
                 return
             }
 
@@ -565,6 +681,64 @@ class SocksTunBridge(
             }
 
             dispatchUdp4(FlowKey4(17, srcIp, srcPort, dstIp, dstPort), srcIp, dstIp, srcPort, dstPort, packet.copyOfRange(hLen + 8, len))
+        }
+    }
+
+    private fun handleDnsPacket(
+        version: Int,
+        srcIpV4: Int,
+        dstIpV4: Int,
+        srcIpV6: ByteArray?,
+        dstIpV6: ByteArray?,
+        srcPort: Int,
+        payload: ByteArray,
+        dstIpStr: String,
+        domain: String?
+    ) {
+        logDnsQuery(domain, dstIpStr)
+        if (domain != null && routingEngine.resolve(dstIpStr, 53, domain, null, null).mode == RoutingMode.BLOCK) {
+            LogRepository.i("[DnsGuard] [Block] domain=$domain", "DnsGuard")
+            blockNxCount.incrementAndGet()
+            val nxResponse = buildDnsNXResponse(payload)
+            if (nxResponse != null) {
+                val pkt = if (version == 4) {
+                    buildUdp4(dstIpV4, srcIpV4, 53, srcPort, nxResponse)
+                } else {
+                    buildUdp6(dstIpV6!!, srcIpV6!!, 53, srcPort, nxResponse)
+                }
+                enqueueTun(pkt, true)
+                return
+            }
+        }
+        if (!gateReady()) {
+            fastGateDrop.incrementAndGet()
+            maybeSummary()
+            return
+        }
+        val cached = dnsResolver.resolveFromCacheOnly(payload)
+        if (cached != null) {
+            sniffDnsResponse(cached)
+            val pkt = if (version == 4) {
+                buildUdp4(dstIpV4, srcIpV4, 53, srcPort, cached)
+            } else {
+                buildUdp6(dstIpV6!!, srcIpV6!!, 53, srcPort, cached)
+            }
+            enqueueTun(pkt, true)
+            logDnsResponse()
+            return
+        }
+        launchDnsResolve {
+            val response = dnsResolver.resolve(payload, dstIpStr)
+            if (response != null) {
+                sniffDnsResponse(response)
+                val pkt = if (version == 4) {
+                    buildUdp4(dstIpV4, srcIpV4, 53, srcPort, response)
+                } else {
+                    buildUdp6(dstIpV6!!, srcIpV6!!, 53, srcPort, response)
+                }
+                enqueueTun(pkt, true)
+                logDnsResponse()
+            }
         }
     }
 
@@ -605,11 +779,7 @@ class SocksTunBridge(
         val uid = resolveOwnerUid(key, OsConstants.IPPROTO_UDP, local, remote)
 
         if (uid == -1) {
-            if (currentBlockedUids().isNotEmpty()) {
-                LogRepository.d("[TunBridge] UID unresolved for ${local.address.hostAddress}:$srcPort->${remote.address.hostAddress}:$dstPort proto=UDP; holding for next datagram")
-                return
-            }
-            LogRepository.w("Flow owner UID unresolved; permitting connection")
+            logUnresolvedUidOnce()
         }
 
         if (isUidBlocked(uid)) return
@@ -621,7 +791,7 @@ class SocksTunBridge(
             return
         }
         if (!newSession.queue(payload)) sessDropCount.incrementAndGet()
-        launchSession(key, false, {}) { newSession.run() }
+        launchSession(key, false, {}) { markDone -> newSession.run(markDone) }
         maybeSummary()
     }
 
@@ -672,11 +842,7 @@ class SocksTunBridge(
                 val uid = resolveOwnerUid(key, OsConstants.IPPROTO_TCP, local, remote)
 
                 if (uid == -1) {
-                    if (currentBlockedUids().isNotEmpty()) {
-                        LogRepository.d("[TunBridge] UID unresolved for ${local.address.hostAddress}:$srcPort->${remote.address.hostAddress}:$dstPort proto=TCP; holding for retransmit")
-                        return
-                    }
-                    LogRepository.w("Flow owner UID unresolved; permitting connection")
+                    logUnresolvedUidOnce()
                 }
 
                 if (isUidBlocked(uid)) {
@@ -706,7 +872,7 @@ class SocksTunBridge(
                 launchSession(key, true, {
                     val s = getLong(packet, offset + 4)
                     enqueueTun(buildTcp6(dstIp, srcIp, dstPort, srcPort, null, 0, (s + 1) and 0xFFFFFFFFL, 0x14), true)
-                }) { newSession.run() }
+                }) { markDone -> newSession.run(markDone) }
                 maybeSummary()
             }
         } else if (transport.nextHeader == 17) {
@@ -716,31 +882,17 @@ class SocksTunBridge(
                 val payload = packet.copyOfRange(offset + 8, len)
                 val domain = extractDomainName(payload, payload.size)
                 val dstIpStr = InetAddress.getByAddress(packet.copyOfRange(24, 40)).hostAddress ?: ""
-                logDnsQuery(domain, dstIpStr)
-                if (domain != null && routingEngine.resolve(dstIpStr, 53, domain, null, null).mode == RoutingMode.BLOCK) {
-                    LogRepository.i("[DnsGuard] [Block] domain=$domain", "DnsGuard")
-                    blockNxCount.incrementAndGet()
-                    val nxResponse = buildDnsNXResponse(payload)
-                    if (nxResponse != null) {
-                        enqueueTun(buildUdp6(dstIp, srcIp, 53, srcPort, nxResponse), true)
-                        return
-                    }
-                }
-                if (!gateReady()) {
-                    fastGateDrop.incrementAndGet()
-                    maybeSummary()
-                    return
-                }
-                val q = payload
-                val srv = dstIpStr
-                launchSession(FlowKey6(17, srcIp, srcPort, dstIp, dstPort), false, {}) {
-                    val response = dnsResolver.resolve(q, srv)
-                    if (response != null) {
-                        sniffDnsResponse(response)
-                        enqueueTun(buildUdp6(dstIp, srcIp, 53, srcPort, response), true)
-                        logDnsResponse()
-                    }
-                }
+                handleDnsPacket(
+                    version = 6,
+                    srcIpV4 = 0,
+                    dstIpV4 = 0,
+                    srcIpV6 = srcIp,
+                    dstIpV6 = dstIp,
+                    srcPort = srcPort,
+                    payload = payload,
+                    dstIpStr = dstIpStr,
+                    domain = domain
+                )
                 return
             }
 
@@ -788,11 +940,7 @@ class SocksTunBridge(
         val uid = resolveOwnerUid(key, OsConstants.IPPROTO_UDP, local, remote)
 
         if (uid == -1) {
-            if (currentBlockedUids().isNotEmpty()) {
-                LogRepository.d("[TunBridge] UID unresolved for ${local.address.hostAddress}:$srcPort->${remote.address.hostAddress}:$dstPort proto=UDP; holding for next datagram")
-                return
-            }
-            LogRepository.w("Flow owner UID unresolved; permitting connection")
+            logUnresolvedUidOnce()
         }
 
         if (isUidBlocked(uid)) return
@@ -804,7 +952,7 @@ class SocksTunBridge(
             return
         }
         if (!newSession.queue(payload)) sessDropCount.incrementAndGet()
-        launchSession(key, false, {}) { newSession.run() }
+        launchSession(key, false, {}) { markDone -> newSession.run(markDone) }
         maybeSummary()
     }
 
@@ -1060,7 +1208,11 @@ class SocksTunBridge(
             enqueueTun(packet, true)
         }
 
-        fun run() {
+        fun evictionSnapshot(k: FlowKey): FlowEvictionCandidate<FlowKey> {
+            return FlowEvictionCandidate(k, lastActivity.get(), connected.get(), clientClosed.get())
+        }
+
+        fun run(markHandshakeDone: () -> Unit = {}) {
             state.set(TcpState.POLICY)
             try {
                 val targetIpStr: String = InetAddress.getByAddress(serverIp).hostAddress ?: ""
@@ -1085,6 +1237,7 @@ class SocksTunBridge(
                     while (SystemClock.elapsedRealtime() < deadline) {
                         if (isClosed.get() || !isRunning.get()) return
                         val p = queue.poll(25, TimeUnit.MILLISECONDS) ?: continue
+                        if (p === CLOSE_SIGNAL || p.isEmpty()) return
                         firstPayload = p
                         break
                     }
@@ -1140,6 +1293,7 @@ class SocksTunBridge(
                         sendRstOnce()
                         return
                     }
+                    s.soTimeout = TCP_READ_SO_TIMEOUT_MS
                     ins = s.getInputStream()
                     out = BufferedOutputStream(s.getOutputStream(), 131072)
                     val directNetworkType = networkLabel(network)
@@ -1153,6 +1307,7 @@ class SocksTunBridge(
                     }
                     try {
                         s.connect(InetSocketAddress(socksHost, socksPort), connectTimeoutMs())
+                        s.soTimeout = SOCKS_HANDSHAKE_SO_TIMEOUT_MS
                     } catch (e: Exception) {
                         val gate = SocksGate.readiness.value
                         LogRepository.w("[TunBridge] upstream connect failed target=$targetIpStr:$serverPort gate=$gate err=${e.message}")
@@ -1173,14 +1328,16 @@ class SocksTunBridge(
                         sendRstOnce()
                         return
                     }
+                    s.soTimeout = TCP_READ_SO_TIMEOUT_MS
                 }
                 connected.set(true)
                 state.set(TcpState.ESTABLISHED)
                 lastActivity.set(SystemClock.elapsedRealtime())
+                markHandshakeDone()
                 if (isClosed.get()) return
                 try {
-                    bridgeScope.launch { readFromSocks(ins) }
-                } catch (_: Exception) {
+                    ioExecutor.execute { readFromSocks(ins) }
+                } catch (_: Throwable) {
                     sendRstOnce()
                     return
                 }
@@ -1210,6 +1367,9 @@ class SocksTunBridge(
                 var sniffDone = sniffedDomain != null || !needSniff
                 while (!isClosed.get() && isRunning.get()) {
                     val data = queue.poll(2, TimeUnit.SECONDS)
+                    if (data === CLOSE_SIGNAL || (data != null && data.isEmpty())) {
+                        break
+                    }
                     if (data == null) {
                         if (clientClosed.get() && queue.isEmpty() && outputShutdown.compareAndSet(false, true)) {
                             runCatching { sock?.shutdownOutput() }
@@ -1242,8 +1402,13 @@ class SocksTunBridge(
                     }
                     var count = 0
                     var drainBytes = data.size
+                    var closeRequested = false
                     while (count < 64) {
                         val next = queue.poll() ?: break
+                        if (next === CLOSE_SIGNAL || next.isEmpty()) {
+                            closeRequested = true
+                            break
+                        }
                         try {
                             out.write(next)
                         } catch (_: Exception) {
@@ -1253,6 +1418,7 @@ class SocksTunBridge(
                         drainBytes += next.size
                         count++
                     }
+                    if (closeRequested) break
                     try {
                         out.flush()
                     } catch (_: Exception) {
@@ -1270,6 +1436,7 @@ class SocksTunBridge(
                     LogRepository.w("[Routing] TCP session failed: ${exception.localizedMessage}")
                 }
             } finally {
+                markHandshakeDone()
                 close()
             }
         }
@@ -1280,7 +1447,16 @@ class SocksTunBridge(
                 val maxPayload = if (version == 4) (mtu - 40).coerceAtLeast(20) else (mtu - 60).coerceAtLeast(20)
 
                 while (!isClosed.get() && isRunning.get()) {
-                    val n = ins.read(buffer)
+                    val n = try {
+                        ins.read(buffer)
+                    } catch (_: SocketTimeoutException) {
+                        val idle = SystemClock.elapsedRealtime() - lastActivity.get()
+                        if (isClosed.get() || !isRunning.get() || idle > TCP_IDLE_MS || (outputShutdown.get() && idle > 15_000L)) {
+                            sendFinOnce()
+                            break
+                        }
+                        continue
+                    }
 
                     if (n <= 0) {
                         sendFinOnce()
@@ -1315,6 +1491,8 @@ class SocksTunBridge(
         fun close() {
             if (isClosed.getAndSet(true)) return
             state.set(TcpState.CLOSING)
+            queue.clear()
+            queue.offer(CLOSE_SIGNAL)
             runCatching { sock?.close() }
             tcpSessions.remove(key, this)
             uidCache.remove(key)
@@ -1322,6 +1500,8 @@ class SocksTunBridge(
         fun forceClose() {
             if (isClosed.getAndSet(true)) return
             state.set(TcpState.CLOSING)
+            queue.clear()
+            queue.offer(CLOSE_SIGNAL)
             runCatching { sock?.close() }
             uidCache.remove(key)
         }
@@ -1353,7 +1533,12 @@ class SocksTunBridge(
             return lastActivity.get() + idle > now
         }
 
-        fun run() {
+        fun lastSeenMs(): Long = lastActivity.get()
+        fun evictionSnapshot(k: FlowKey): FlowEvictionCandidate<FlowKey> {
+            return FlowEvictionCandidate(k, lastActivity.get(), true, false)
+        }
+
+        fun run(markHandshakeDone: () -> Unit = {}) {
             try {
                 val targetIpStr: String = InetAddress.getByAddress(serverIp).hostAddress ?: ""
                 val targetDomain = DnsMap.get(targetIpStr)
@@ -1413,29 +1598,31 @@ class SocksTunBridge(
                         ctrl.tcpNoDelay = true
                         try {
                             ctrl.connect(InetSocketAddress(socksHost, socksPort), connectTimeoutMs())
+                            ctrl.soTimeout = SOCKS_HANDSHAKE_SO_TIMEOUT_MS
                         } catch (e: Exception) {
                             LogRepository.w("[TunBridge] UDP upstream connect failed target=$targetIpStr:$serverPort gate=${SocksGate.readiness.value} err=${e.message}")
                             close()
                             return
                         }
-                    val ins = ctrl.getInputStream()
-                    val out = ctrl.getOutputStream()
-                    if (!socksHandshake(ins, out)) {
-                        LogRepository.w("[TunBridge] UDP: SOCKS5 handshake failed for target=$targetIpStr:$serverPort mtu=$mtu gate=${SocksGate.readiness.value}")
-                        close()
-                        return
-                    }
-                    val associateAddress = if (version == 4) ByteArray(4) else ByteArray(16)
-                    out.write(socksRequest(3, null, associateAddress, 0))
-                    out.flush()
-                    val relay = readSocksReply(ins) ?: run {
-                        LogRepository.w("[TunBridge] UDP: SOCKS5 ASSOCIATE reply failed for target=$targetIpStr:$serverPort mtu=$mtu gate=${SocksGate.readiness.value}")
-                        close()
-                        return
-                    }
-                    relayHost = if (relay.address.isAnyLocalAddress) InetAddress.getByName(socksHost) else relay.address
-                    relayPort = relay.port
-                    header = socksUdpHeader(targetDomain, serverIp, serverPort)
+                        val ins = ctrl.getInputStream()
+                        val out = ctrl.getOutputStream()
+                        if (!socksHandshake(ins, out)) {
+                            LogRepository.w("[TunBridge] UDP: SOCKS5 handshake failed for target=$targetIpStr:$serverPort mtu=$mtu gate=${SocksGate.readiness.value}")
+                            close()
+                            return
+                        }
+                        val associateAddress = if (version == 4) ByteArray(4) else ByteArray(16)
+                        out.write(socksRequest(3, null, associateAddress, 0))
+                        out.flush()
+                        val relay = readSocksReply(ins) ?: run {
+                            LogRepository.w("[TunBridge] UDP: SOCKS5 ASSOCIATE reply failed for target=$targetIpStr:$serverPort mtu=$mtu gate=${SocksGate.readiness.value}")
+                            close()
+                            return
+                        }
+                        ctrl.soTimeout = 0
+                        relayHost = if (relay.address.isAnyLocalAddress) InetAddress.getByName(socksHost) else relay.address
+                        relayPort = relay.port
+                        header = socksUdpHeader(targetDomain, serverIp, serverPort)
                     }
                 }
 
@@ -1453,10 +1640,11 @@ class SocksTunBridge(
                     }
                 }
                 relaySocket.soTimeout = 10000
+                markHandshakeDone()
 
                 try {
-                    bridgeScope.launch { receiveFromNetwork(relaySocket, isDirect) }
-                } catch (_: Exception) {
+                    ioExecutor.execute { receiveFromNetwork(relaySocket, isDirect) }
+                } catch (_: Throwable) {
                     close()
                     return
                 }
@@ -1466,6 +1654,9 @@ class SocksTunBridge(
 
                 while (!isClosed.get() && isRunning.get()) {
                     val payload = payloadQueue.poll(2, TimeUnit.SECONDS)
+                    if (payload === CLOSE_SIGNAL || (payload != null && payload.isEmpty())) {
+                        break
+                    }
 
                     if (payload == null) {
                         if (SystemClock.elapsedRealtime() - lastActivity.get() > idleTimeoutMs) {
@@ -1484,7 +1675,14 @@ class SocksTunBridge(
                         f
                     }
 
-                    relaySocket.send(DatagramPacket(full, full.size, relayAddress))
+                    try {
+                        relaySocket.send(DatagramPacket(full, full.size, relayAddress))
+                    } catch (e: Exception) {
+                        if (sharedRelay != null) {
+                            associatePool.invalidateRelay(sharedRelay)
+                        }
+                        throw e
+                    }
                     lastActivity.set(SystemClock.elapsedRealtime())
                 }
             } catch (exception: Exception) {
@@ -1492,6 +1690,7 @@ class SocksTunBridge(
                     LogRepository.w("[Routing] UDP session failed: ${exception.localizedMessage}")
                 }
             } finally {
+                markHandshakeDone()
                 close()
             }
         }
@@ -1544,6 +1743,8 @@ class SocksTunBridge(
 
         fun close() {
             if (isClosed.getAndSet(true)) return
+            payloadQueue.clear()
+            payloadQueue.offer(CLOSE_SIGNAL)
             val shared = ctrlSock == null
             if (!shared) runCatching { ctrlSock?.close() }
             runCatching { udpSock?.close() }
@@ -1552,6 +1753,8 @@ class SocksTunBridge(
         }
         fun forceClose() {
             if (isClosed.getAndSet(true)) return
+            payloadQueue.clear()
+            payloadQueue.offer(CLOSE_SIGNAL)
             runCatching { ctrlSock?.close() }
             runCatching { udpSock?.close() }
             uidCache.remove(key)

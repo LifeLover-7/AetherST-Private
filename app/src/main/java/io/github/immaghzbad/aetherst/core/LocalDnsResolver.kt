@@ -2,6 +2,7 @@ package io.github.immaghzbad.aetherst.core
 
 import android.net.VpnService
 import io.github.immaghzbad.aetherst.shared.data.LogRepository
+import io.github.immaghzbad.aetherst.shared.net.DnsQueryCache
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetAddress
@@ -14,20 +15,55 @@ class LocalDnsResolver(
     @Volatile private var socksHost: String,
     @Volatile private var socksPort: Int
 ) {
-    fun updateUpstream(host: String, port: Int) {
-        socksHost = host
-        socksPort = port
-    }
+    private val dnsCache = DnsQueryCache()
     private val closed = AtomicBoolean(false)
 
+    fun updateUpstream(host: String, port: Int) {
+        val changed = socksHost != host || socksPort != port
+        socksHost = host
+        socksPort = port
+        if (changed) {
+            dnsCache.clear()
+        }
+    }
+
+    fun cacheHits(): Long = dnsCache.cacheHits.get()
+    fun cacheMisses(): Long = dnsCache.cacheMisses.get()
+    fun coalescedHits(): Long = dnsCache.coalescedHits.get()
+
+    fun resolveFromCacheOnly(query: ByteArray): ByteArray? {
+        if (closed.get() || !isUsableQuery(query)) return null
+        return dnsCache.getCached(query)
+    }
+
+    /**
+     * Resolves DNS strictly through the active SOCKS5 tunnel with in-memory TTL caching and
+     * in-flight single-flight deduplication so bursts never saturate tunnel threads or leak
+     * plaintext queries directly onto the physical network.
+     */
     fun resolve(query: ByteArray, serverIp: String): ByteArray? {
         if (closed.get()) return null
         if (!isUsableQuery(query)) return null
-        return resolveViaSocks(query, serverIp) ?: resolveDirect(query, serverIp)
+        return dnsCache.resolveCoalesced(query) { q ->
+            resolveViaSocksWithRetry(q, serverIp)
+        }
     }
 
     fun shutdown() {
         closed.set(true)
+        dnsCache.clear()
+    }
+
+    private fun resolveViaSocksWithRetry(query: ByteArray, serverIp: String): ByteArray? {
+        resolveViaSocks(query, serverIp)?.let { return it }
+        if (closed.get()) return null
+        try {
+            Thread.sleep(40L)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            return null
+        }
+        return resolveViaSocks(query, serverIp)
     }
 
     private fun isUsableQuery(data: ByteArray): Boolean {
@@ -45,6 +81,7 @@ class LocalDnsResolver(
         return try {
             socket.tcpNoDelay = true
             socket.connect(InetSocketAddress(socksHost, socksPort), 3000)
+            socket.soTimeout = 4000
             val ins = socket.getInputStream()
             val out = socket.getOutputStream()
             out.write(byteArrayOf(5, 1, 0))
@@ -57,23 +94,6 @@ class LocalDnsResolver(
             exchange(socket, ins, out, query)
         } catch (e: Exception) {
             LogRepository.w("[DnsResolver] SOCKS resolve failed server=$serverIp: ${e.localizedMessage}")
-            null
-        } finally {
-            runCatching { socket.close() }
-        }
-    }
-
-    private fun resolveDirect(query: ByteArray, serverIp: String): ByteArray? {
-        if (closed.get()) return null
-        val address = runCatching { InetAddress.getByName(serverIp) }.getOrNull() ?: return null
-        val socket = Socket()
-        runCatching { vpnService.protect(socket) }
-        return try {
-            socket.tcpNoDelay = true
-            socket.connect(InetSocketAddress(address, 53), 3000)
-            exchange(socket, socket.getInputStream(), socket.getOutputStream(), query)
-        } catch (e: Exception) {
-            LogRepository.w("[DnsResolver] Direct resolve failed server=$serverIp: ${e.localizedMessage}")
             null
         } finally {
             runCatching { socket.close() }
