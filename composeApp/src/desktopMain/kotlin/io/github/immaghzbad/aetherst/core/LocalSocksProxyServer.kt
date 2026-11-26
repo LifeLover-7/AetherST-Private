@@ -1,6 +1,8 @@
 package io.github.immaghzbad.aetherst.shared.core
 
+import io.github.immaghzbad.aetherst.shared.data.LogRepository
 import io.github.immaghzbad.aetherst.shared.model.RoutingMode
+import io.github.immaghzbad.aetherst.shared.net.DirectConnectHelper
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetAddress
@@ -16,7 +18,8 @@ class LocalSocksProxyServer(
     private val listenPort: Int = 10808,
     private val targetHost: String = "127.0.0.1",
     private val targetPort: Int = 2020,
-    private val routingEngine: RoutingEngine
+    private val routingEngine: RoutingEngine,
+    private val preferIpv4Direct: Boolean = true
 ) {
     data class Stats(val txBytes: Long = 0, val rxBytes: Long = 0)
 
@@ -98,7 +101,11 @@ class LocalSocksProxyServer(
                     val pBytes = ByteArray(2)
                     readExact(clientIn, pBytes)
                     port = ((pBytes[0].toInt() and 0xFF) shl 8) or (pBytes[1].toInt() and 0xFF)
-                    finalTargetDomain = String(domain)
+                    val hostStr = String(domain).trim()
+                    finalTargetDomain = hostStr
+                    if (hostStr.all { it.isDigit() || it == '.' } || (hostStr.contains(':') && !hostStr.contains('/'))) {
+                        finalTargetIp = hostStr
+                    }
                 }
                 else -> finalTargetDomain = null
             }
@@ -146,10 +153,18 @@ class LocalSocksProxyServer(
             }
 
             if (decision.mode == RoutingMode.DIRECT) {
+                var directSocket: Socket? = null
                 try {
-                    val directSocket = Socket()
-                    directSocket.tcpNoDelay = true
-                    directSocket.connect(InetSocketAddress(finalTargetIp ?: finalTargetDomain, port), 5000)
+                    val dialTarget = finalTargetIp ?: finalTargetDomain ?: return
+                    directSocket = DirectConnectHelper.dialMultiAddress(
+                        host = dialTarget,
+                        port = port,
+                        connectTimeoutMs = 5_000,
+                        preferIpv4 = preferIpv4Direct
+                    )
+                    directSocket.soTimeout = 300_000
+                    runCatching { clientSocket.soTimeout = 300_000 }
+                    LogRepository.d("[Routing] DIRECT SOCKS host=${finalTargetDomain ?: dialTarget} port=$port via=${decision.matchedBy}", "Routing")
 
                     if (!fakeSuccessSent) {
                         clientOut.write(byteArrayOf(0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
@@ -164,19 +179,32 @@ class LocalSocksProxyServer(
                         dOut.flush()
                     }
 
-                    val t1 = Thread { pipe(dIn, clientOut, rxBytes) }
-                    val t2 = Thread { pipe(clientIn, dOut, txBytes) }
+                    val t1 = Thread { pipe(dIn, clientOut, rxBytes) { runCatching { clientSocket.shutdownOutput() } } }
+                    val t2 = Thread { pipe(clientIn, dOut, txBytes) { runCatching { directSocket.shutdownOutput() } } }
                     t1.start()
                     t2.start()
-                    t1.join(300000)
-                    t2.join(300000)
-                    runCatching { directSocket.close() }
-                } catch (_: Exception) {}
+                    t1.join()
+                    t2.join()
+                } catch (e: Exception) {
+                    LogRepository.w("[Routing] DIRECT SOCKS failed host=${finalTargetDomain ?: finalTargetIp}:$port err=${e.message}", "Routing")
+                    if (!fakeSuccessSent) {
+                        runCatching {
+                            clientOut.write(byteArrayOf(0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
+                            clientOut.flush()
+                        }
+                    }
+                } finally {
+                    runCatching { directSocket?.close() }
+                    runCatching { clientSocket.close() }
+                }
                 return
             }
 
             targetSocket = Socket()
             targetSocket.tcpNoDelay = true
+            targetSocket.receiveBufferSize = 262_144
+            targetSocket.sendBufferSize = 262_144
+            targetSocket.soTimeout = 30_000
             targetSocket.connect(InetSocketAddress(targetHost, targetPort), 5000)
 
             val targetIn = targetSocket.getInputStream()
@@ -252,12 +280,14 @@ class LocalSocksProxyServer(
                     targetOut.flush()
                 }
 
-                val t1 = Thread { pipe(targetIn, clientOut, rxBytes) }
-                val t2 = Thread { pipe(clientIn, targetOut, txBytes) }
+                runCatching { clientSocket.soTimeout = 300_000 }
+                runCatching { targetSocket.soTimeout = 300_000 }
+                val t1 = Thread { pipe(targetIn, clientOut, rxBytes) { runCatching { clientSocket.shutdownOutput() } } }
+                val t2 = Thread { pipe(clientIn, targetOut, txBytes) { runCatching { targetSocket.shutdownOutput() } } }
                 t1.start()
                 t2.start()
-                t1.join(300000)
-                t2.join(300000)
+                t1.join()
+                t2.join()
             } else {
                 if (!fakeSuccessSent) {
                     clientOut.write(targetReplyHeader)
@@ -282,17 +312,19 @@ class LocalSocksProxyServer(
         return o
     }
 
-    private fun pipe(ins: InputStream, out: OutputStream, counter: AtomicLong) {
+    private fun pipe(ins: InputStream, out: OutputStream, counter: AtomicLong, onEof: (() -> Unit)? = null) {
         try {
-            val buffer = ByteArray(32768)
+            val buffer = ByteArray(65536)
             while (isRunning.get()) {
                 val n = ins.read(buffer)
                 if (n <= 0) break
                 out.write(buffer, 0, n)
-                out.flush()
                 counter.addAndGet(n.toLong())
             }
+            out.flush()
         } catch (_: Exception) {
+        } finally {
+            onEof?.invoke()
         }
     }
 

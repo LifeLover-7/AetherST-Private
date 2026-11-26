@@ -29,6 +29,7 @@ object TunHelper {
         configuredMtu: Int = DEFAULT_TUN_MTU,
         bypassExes: Set<String> = emptySet(),
         blockedExes: Set<String> = emptySet(),
+        tunneledExes: Set<String> = emptySet(),
         tunnelAllApps: Boolean = true,
         directIps: List<String> = emptyList(),
         udpMode: String = "udp",
@@ -46,7 +47,7 @@ object TunHelper {
             val dataDirFile = File(dataDir)
 
             File(dataDir, HEV_YAML).writeText(buildHevConfig(socksTargetPort, safeMtu, udpMode))
-            writeParams(socksTargetPort, dataDirFile, safeMtu, bypassExes, blockedExes, tunnelAllApps, directIps, hevExePath, coreExes)
+            writeParams(socksTargetPort, dataDirFile, safeMtu, bypassExes, blockedExes, tunnelAllApps, directIps, hevExePath, coreExes, tunneledExes)
             File(dataDir, STOP_FLAG).delete()
             writeHelperScript(dataDirFile)
 
@@ -64,7 +65,7 @@ object TunHelper {
                 )
             }
             ProcessBuilder(*command).redirectErrorStream(true).start()
-            LogRepository.i("[Tun] Direct helper started pointing to $socksTargetPort (mtu=$safeMtu), bypass=${bypassExes.size}, blocked=${blockedExes.size}, coreExes=${coreExes.size}, directCidrs=${directIps.size}, pid=$appPid")
+            LogRepository.i("[Tun] Direct helper started pointing to $socksTargetPort (mtu=$safeMtu), tunnelAll=$tunnelAllApps, tunneled=${tunneledExes.size}, bypass=${bypassExes.size}, blocked=${blockedExes.size}, coreExes=${coreExes.size}, directCidrs=${directIps.size}, pid=$appPid")
 
             startTailing(dataDirFile)
         } catch (e: Exception) {
@@ -149,19 +150,22 @@ object TunHelper {
         tunnelAllApps: Boolean = true,
         directIps: List<String> = emptyList(),
         hevExePath: String,
-        coreExes: Set<String> = emptySet()
+        coreExes: Set<String> = emptySet(),
+        tunneledExes: Set<String> = emptySet()
     ) {
         val endpointIps = collectEndpointIps().joinToString(",") { "\"$it\"" }
         val validBypass = bypassExes.filter { it.isNotBlank() && it.endsWith(".exe", ignoreCase = true) }
         val validBlocked = blockedExes.filter { it.isNotBlank() && it.endsWith(".exe", ignoreCase = true) }
         val validCore = coreExes.filter { it.isNotBlank() && it.endsWith(".exe", ignoreCase = true) }
+        val validTunneled = tunneledExes.filter { it.isNotBlank() && it.endsWith(".exe", ignoreCase = true) }
         val bypassJson = validBypass.joinToString(",") { "\"${it.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
         val blockedJson = validBlocked.joinToString(",") { "\"${it.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
         val coreJson = validCore.joinToString(",") { "\"${it.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
+        val tunneledJson = validTunneled.joinToString(",") { "\"${it.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
         val directIpsJson = directIps.filter { it.isNotBlank() }.joinToString(",") { "\"${it.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
         val hevExeEscaped = hevExePath.replace("\\", "\\\\").replace("\"", "\\\"")
         val json = """
-        {"tunName":"$TUN_NAME","tunIp":"$TUN_IPV4","dnsFake":"$DNS_FAKE","socksPort":$socksTargetPort,"targetSocksPort":$socksTargetPort,"mtu":$mtu,"hevExe":"$hevExeEscaped","endpointIps":[$endpointIps],"bypassExes":[$bypassJson],"blockedExes":[$blockedJson],"coreExes":[$coreJson],"tunnelAllApps":$tunnelAllApps,"directIps":[$directIpsJson]}
+        {"tunName":"$TUN_NAME","tunIp":"$TUN_IPV4","dnsFake":"$DNS_FAKE","socksPort":$socksTargetPort,"targetSocksPort":$socksTargetPort,"mtu":$mtu,"hevExe":"$hevExeEscaped","endpointIps":[$endpointIps],"bypassExes":[$bypassJson],"blockedExes":[$blockedJson],"tunneledExes":[$tunneledJson],"coreExes":[$coreJson],"tunnelAllApps":$tunnelAllApps,"directIps":[$directIpsJson]}
         """.trimIndent()
         File(dataDir, PARAMS_FILE).writeText(json)
     }
@@ -280,13 +284,49 @@ object TunHelper {
         |    }
         |  }
         |  if (${'$'}params.tunnelAllApps) {
+        |    ${'$'}bypassCount = 0
         |    foreach (${'$'}exe in ${'$'}params.bypassExes) {
         |      if (${'$'}exe -and (Test-Path ${'$'}exe)) {
         |        ${'$'}hash = [Math]::Abs(${'$'}exe.GetHashCode())
         |        New-NetFirewallRule -DisplayName "AetherST_Split_Bypass_${'$'}hash" -Direction Outbound -Program ${'$'}exe -InterfaceAlias ${'$'}tunAlias -Action Block -ErrorAction SilentlyContinue | Out-Null
+        |        ${'$'}bypassCount++
         |        L "Firewall BYPASS rule for: ${'$'}exe"
         |      }
         |    }
+        |    L "Split tunneling mode=ALL_EXCEPT_BYPASSED bypassed=${'$'}bypassCount"
+        |  } else {
+        |    ${'$'}keepTun = @{}
+        |    foreach (${'$'}exe in ${'$'}params.tunneledExes) {
+        |      if (${'$'}exe) { ${'$'}keepTun[${'$'}exe.ToLowerInvariant()] = ${'$'}true }
+        |    }
+        |    foreach (${'$'}exe in ${'$'}params.coreExes) {
+        |      if (${'$'}exe) { ${'$'}keepTun[${'$'}exe.ToLowerInvariant()] = ${'$'}true }
+        |    }
+        |    foreach (${'$'}exe in ${'$'}params.blockedExes) {
+        |      if (${'$'}exe) { ${'$'}keepTun[${'$'}exe.ToLowerInvariant()] = ${'$'}true }
+        |    }
+        |    ${'$'}candidates = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+        |    foreach (${'$'}exe in ${'$'}params.bypassExes) {
+        |      if (${'$'}exe) { [void]${'$'}candidates.Add(${'$'}exe) }
+        |    }
+        |    ${'$'}winRoot = if (${'$'}env:SystemRoot) { ${'$'}env:SystemRoot.ToLowerInvariant() } else { "c:\windows" }
+        |    try {
+        |      Get-Process | ForEach-Object {
+        |        ${'$'}p = ${'$'}_.Path
+        |        if (${'$'}p -and ${'$'}p.ToLowerInvariant().EndsWith('.exe') -and -not ${'$'}p.ToLowerInvariant().StartsWith(${'$'}winRoot)) {
+        |          [void]${'$'}candidates.Add(${'$'}p)
+        |        }
+        |      }
+        |    } catch {}
+        |    ${'$'}bypassCount = 0
+        |    foreach (${'$'}exe in ${'$'}candidates) {
+        |      if (${'$'}exe -and -not ${'$'}keepTun.ContainsKey(${'$'}exe.ToLowerInvariant()) -and (Test-Path ${'$'}exe)) {
+        |        ${'$'}hash = [Math]::Abs(${'$'}exe.GetHashCode())
+        |        New-NetFirewallRule -DisplayName "AetherST_Split_Bypass_${'$'}hash" -Direction Outbound -Program ${'$'}exe -InterfaceAlias ${'$'}tunAlias -Action Block -ErrorAction SilentlyContinue | Out-Null
+        |        ${'$'}bypassCount++
+        |      }
+        |    }
+        |    L "Split tunneling mode=ONLY_SELECTED tunneled=${'$'}((@(${'$'}params.tunneledExes)).Count) bypassed=${'$'}bypassCount"
         |  }
         |}
         |Apply-SplitTunnelingRules ${'$'}params.tunName

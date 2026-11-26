@@ -49,7 +49,7 @@ object DesktopRoutingManager {
     private val MIN_SRS_BYTES = mapOf(
         "geoip-ir.srs" to 2_048L,
         "geosite-ir.srs" to 50_000L,
-        "iran-direct-custom.srs" to 256L
+        "iran-direct-custom.srs" to 100_000L
     )
 
     data class PhysicalInterfaceInfo(
@@ -148,7 +148,11 @@ object DesktopRoutingManager {
                     tmp.outputStream().use { output -> input.copyTo(output) }
                 }
                 if (tmp.length() >= minSize) {
-                    Files.move(tmp.toPath(), cachedFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                    if (!cachedFile.isFile || cachedFile.length() != tmp.length()) {
+                        Files.move(tmp.toPath(), cachedFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                    } else {
+                        tmp.delete()
+                    }
                     return cachedFile
                 }
             }.onFailure {
@@ -213,7 +217,8 @@ object DesktopRoutingManager {
                 bypassIran = config.bypassIran,
                 userRules = config.routingRules,
                 bindInterface = bindIface,
-                logLevel = if (config.coreLogLevel.name == "DEBUG" || config.coreLogLevel.name == "TRACE") "debug" else "warn"
+                logLevel = if (config.coreLogLevel.name == "DEBUG" || config.coreLogLevel.name == "TRACE") "debug" else "warn",
+                preferIpv4OnlyDirect = (config.connectionMode == ConnectionMode.TUNNEL)
             )
             cfgFile.writeText(configJson, Charsets.UTF_8)
 
@@ -315,7 +320,8 @@ object DesktopRoutingManager {
         userRules: List<RoutingRule>,
         bindInterface: String? = null,
         logLevel: String = "warn",
-        clashApiPort: Int? = null
+        clashApiPort: Int? = null,
+        preferIpv4OnlyDirect: Boolean = false
     ): String {
         val blockRules = userRules.filter { it.mode == RoutingMode.BLOCK }
         val tunnelRules = userRules.filter { it.mode == RoutingMode.TUNNEL }
@@ -380,6 +386,10 @@ object DesktopRoutingManager {
                 if (!bindInterface.isNullOrBlank()) {
                     put("bind_interface", bindInterface)
                 }
+                put("domain_resolver", buildJsonObject {
+                    put("server", "dns-direct")
+                    put("strategy", if (preferIpv4OnlyDirect) "ipv4_only" else "prefer_ipv4")
+                })
             })
             add(buildJsonObject {
                 put("type", "direct")

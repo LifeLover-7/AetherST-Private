@@ -8,6 +8,7 @@ import io.github.immaghzbad.aetherst.shared.model.*
 import io.github.immaghzbad.aetherst.core.CloakController
 import io.github.immaghzbad.aetherst.core.PsiphonController
 import io.github.immaghzbad.aetherst.platform.PlatformContext
+import io.github.immaghzbad.aetherst.platform.getAppInfoProvider
 import io.github.immaghzbad.aetherst.platform.getSettings
 import io.github.immaghzbad.aetherst.platform.getTrafficProvider
 import io.github.immaghzbad.aetherst.platform.getSystemUtils
@@ -402,6 +403,9 @@ actual object ConnectionController {
                 startTunnelMode(effectiveConfig, configuredUserSocks)
             } else if (effectiveConfig.connectionMode == ConnectionMode.SYSTEM_PROXY) {
                 getSystemUtils(context).setSystemProxy("127.0.0.1", httpPort = configuredUserHttp, socksPort = configuredUserSocks)
+                if (!effectiveConfig.tunnelAllApps || effectiveConfig.excludedPackages.isNotEmpty() || effectiveConfig.blockedPackages.isNotEmpty()) {
+                    LogRepository.i("[Controller] System Proxy mode uses system-wide routing; switch to TUNNEL mode for per-app split tunneling.", "SplitTunnel")
+                }
             }
 
             _status.value = ConnectionStatus.RUNNING
@@ -557,7 +561,7 @@ actual object ConnectionController {
             }
         }
 
-        private fun startTunnelMode(config: AetherConfig, targetPort: Int) {
+        private suspend fun startTunnelMode(config: AetherConfig, targetPort: Int) {
             if (tunnelModeStarted) return
             tunnelModeStarted = true
             val maxSafeMtu = if (config.exitNodeMode == ExitNodeMode.CUSTOM_WG) 1120 else 1280
@@ -565,10 +569,13 @@ actual object ConnectionController {
             val ipv4CidrRegex = Regex("""^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}(?:/\d{1,2})?$""")
             val directIps = if (config.bypassIran || config.routingRules.any { it.mode == RoutingMode.DIRECT }) {
                 config.routingRules
+                    .asSequence()
                     .filter { it.mode == RoutingMode.DIRECT }
                     .map { it.pattern.removePrefix("ip:").trim() }
                     .filter { ipv4CidrRegex.matches(it) }
                     .distinct()
+                    .take(64)
+                    .toList()
             } else {
                 emptyList()
             }
@@ -578,17 +585,41 @@ actual object ConnectionController {
                     runCatching { io.github.immaghzbad.aetherst.shared.core.getBinaryManager(context).prepareBinary(name) }.getOrNull()
                 }
                 .toSet()
+
+            val coreLower = coreExes.map { it.lowercase() }.toSet()
+            val tunneledLower = config.tunneledPackages.map { it.trim().lowercase() }.toSet()
+            val blockedLower = config.blockedPackages.map { it.trim().lowercase() }.toSet()
+            val effectiveBypassExes = if (config.tunnelAllApps) {
+                config.excludedPackages
+            } else {
+                val installedExes = runCatching { getAppInfoProvider(context).getInstalledApps() }
+                    .getOrDefault(emptyList())
+                    .map { it.packageName.trim() }
+                    .filter { it.endsWith(".exe", ignoreCase = true) }
+                val combined = (config.excludedPackages + installedExes)
+                    .filter { exe ->
+                        val l = exe.trim().lowercase()
+                        l.endsWith(".exe") && l !in tunneledLower && l !in blockedLower && l !in coreLower
+                    }
+                    .toSet()
+                if (config.tunneledPackages.isEmpty()) {
+                    LogRepository.w("[Controller] Split tunneling ONLY_SELECTED active with 0 selected apps; known apps bypassed.", "SplitTunnel")
+                }
+                combined
+            }
+
             TunHelper.start(
                 socksTargetPort = targetPort,
                 configuredMtu = effectiveMtu,
-                bypassExes = config.excludedPackages,
+                bypassExes = effectiveBypassExes,
                 blockedExes = config.blockedPackages,
+                tunneledExes = config.tunneledPackages,
                 tunnelAllApps = config.tunnelAllApps,
                 directIps = directIps,
                 udpMode = udpMode,
                 coreExes = coreExes
             )
-            LogRepository.i("[Controller] TUN helper started on port $targetPort, mtu=$effectiveMtu, coreExes=${coreExes.size}")
+            LogRepository.i("[Controller] TUN helper started on port $targetPort, mtu=$effectiveMtu, tunnelAll=${config.tunnelAllApps}, tunneled=${config.tunneledPackages.size}, bypass=${effectiveBypassExes.size}, coreExes=${coreExes.size}")
         }
 
         fun stop() {

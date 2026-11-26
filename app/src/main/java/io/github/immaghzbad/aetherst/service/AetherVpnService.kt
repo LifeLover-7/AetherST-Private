@@ -397,12 +397,22 @@ class AetherVpnService : VpnService() {
 
             try {
                 val config = AetherConfigRepository.getInstance(getSettings(PlatformContext(this@AetherVpnService))).config.value
-                routingEngine = RoutingEngine(config.routingRules)
+                routingEngine = RoutingEngine(
+                    rules = config.routingRules,
+                    bypassIran = config.bypassIran,
+                    streamOpener = { assetName -> runCatching { assets.open(assetName) }.getOrNull() }
+                )
 
-                val hasDomainRules = config.routingRules.any { it.mode == RoutingMode.BLOCK || it.mode == RoutingMode.DIRECT } || config.bypassIran
+                val requiresSocksBridge =
+                    config.routingRules.any { it.mode == RoutingMode.BLOCK || it.mode == RoutingMode.DIRECT } ||
+                        config.bypassIran ||
+                        config.blockedPackages.isNotEmpty()
                 val effectiveEngine = if (
-                    hasDomainRules && config.tunnelEngine == TunnelEngine.HEV_TUN2SOCKS
+                    requiresSocksBridge && config.tunnelEngine == TunnelEngine.HEV_TUN2SOCKS
                 ) {
+                    LogRepository.i(
+                        "[VpnService] Switching tunnel engine to SOCKS_TUN_BRIDGE (rules=${config.routingRules.size}, bypassIran=${config.bypassIran}, blockedApps=${config.blockedPackages.size})"
+                    )
                     TunnelEngine.SOCKS_TUN_BRIDGE
                 } else {
                     config.tunnelEngine
