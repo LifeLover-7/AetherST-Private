@@ -163,14 +163,12 @@ object BuiltInIranCatalog {
             val v4List = ArrayList<Pair<Int, Int>>(2048)
             val v6List = ArrayList<LongArray>(768)
 
-            openAsset("iran-domains.txt.gz", streamOpener)?.let { raw ->
+            openIranDomainsReader(streamOpener)?.use { reader ->
                 runCatching {
-                    GZIPInputStream(raw).use { gz ->
-                        BufferedReader(InputStreamReader(gz, Charsets.UTF_8)).forEachLine { line ->
-                            val clean = line.trim().trimEnd('.').lowercase(Locale.ROOT)
-                            if (clean.isNotEmpty() && !clean.startsWith("#")) {
-                                domains.add(clean)
-                            }
+                    reader.forEachLine { line ->
+                        val clean = line.trim().trimEnd('.').lowercase(Locale.ROOT)
+                        if (clean.isNotEmpty() && !clean.startsWith("#")) {
+                            domains.add(clean)
                         }
                     }
                 }
@@ -272,8 +270,28 @@ object BuiltInIranCatalog {
         }
     }
 
+    private fun openIranDomainsReader(opener: ((String) -> InputStream?)?): BufferedReader? {
+        // Android aapt2 strips `.gz` and decompresses `assets/*.gz` at APK packaging time, while
+        // Desktop keeps `iran-domains.txt.gz` compressed on classpath. Sniff gzip magic bytes (0x1F 0x8B)
+        // across both filenames so neither platform silently skips the offline catalog.
+        val raw = openAsset("iran-domains.txt.gz", opener)
+            ?: openAsset("iran-domains.txt", opener)
+            ?: return null
+        val buffered = java.io.BufferedInputStream(raw, 8192)
+        buffered.mark(2)
+        val b0 = buffered.read()
+        val b1 = buffered.read()
+        buffered.reset()
+        val stream: InputStream = if (b0 == 0x1F && b1 == 0x8B) {
+            GZIPInputStream(buffered)
+        } else {
+            buffered
+        }
+        return BufferedReader(InputStreamReader(stream, Charsets.UTF_8))
+    }
+
     private fun openAsset(name: String, opener: ((String) -> InputStream?)?): InputStream? {
-        opener?.invoke(name)?.let { return it }
+        runCatching { opener?.invoke(name) }.getOrNull()?.let { return it }
         val tccl = Thread.currentThread().contextClassLoader
         tccl?.getResourceAsStream(name)?.let { return it }
         BuiltInIranCatalog::class.java.getResourceAsStream("/$name")?.let { return it }

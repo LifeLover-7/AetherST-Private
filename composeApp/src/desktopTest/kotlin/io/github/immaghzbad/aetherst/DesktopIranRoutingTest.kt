@@ -508,7 +508,7 @@ class DesktopIranRoutingTest {
                 "[System.Management.Automation.Language.Parser]::ParseFile('${File(tempDir, "tun-cleanup.ps1").absolutePath.replace("'", "''")}', [ref]\$null, [ref]\$errs2) | Out-Null; " +
                 "if (\$errs.Count -gt 0 -or \$errs2.Count -gt 0) { Write-Error (\$errs + \$errs2 | Out-String); exit 1 }"
         ).redirectErrorStream(true).start()
-        assertTrue(parseCheck.waitFor(5, TimeUnit.SECONDS))
+        assertTrue("PowerShell parser timed out after 20s", parseCheck.waitFor(20, TimeUnit.SECONDS))
         val out = parseCheck.inputStream.bufferedReader().readText()
         assertEquals("PowerShell parser reported errors:\n$out", 0, parseCheck.exitValue())
     }

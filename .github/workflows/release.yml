@@ -129,7 +129,11 @@ jobs:
                 fi
               done
             done
-            for asset in assets/iran-domains.txt.gz assets/iran-ips.txt; do
+            if ! echo "$listing" | grep -qE "assets/iran-domains\.txt(\.gz)?$"; then
+              echo "ERROR: ${out} missing assets/iran-domains.txt(.gz)"
+              exit 1
+            fi
+            for asset in assets/iran-ips.txt assets/iran-direct-domains-ipv4-ipv6.astb; do
               if ! echo "$listing" | grep -q "$asset"; then
                 echo "ERROR: ${out} missing ${asset}"
                 exit 1
