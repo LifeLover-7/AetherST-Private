@@ -9,6 +9,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
 
 class AetherConfigRepository private constructor(private val settings: Settings) {
 
@@ -29,6 +31,13 @@ class AetherConfigRepository private constructor(private val settings: Settings)
         }
 
         internal fun createForTest(settings: Settings): AetherConfigRepository = AetherConfigRepository(settings)
+    }
+
+    private val backupJson = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+        coerceInputValues = true
+        prettyPrint = true
     }
 
     init {
@@ -228,6 +237,20 @@ class AetherConfigRepository private constructor(private val settings: Settings)
             firefoxVpnToken = settings.getString("${prefix}firefox_vpn_token", ""),
             firefoxVpnCountry = settings.getString("${prefix}firefox_vpn_country", ""),
             firefoxVpnPort = settings.getInt("${prefix}firefox_vpn_port", 10810),
+            tunnelEngine = runCatching {
+                TunnelEngine.valueOf(settings.getString("${prefix}tunnel_engine", TunnelEngine.HEV_TUN2SOCKS.name))
+            }.getOrDefault(TunnelEngine.HEV_TUN2SOCKS),
+            killSwitch = settings.getBoolean("${prefix}kill_switch", false),
+            ipv6Leak = settings.getBoolean("${prefix}ipv6_leak", true),
+            strictKillSwitch = settings.getBoolean("${prefix}strict_kill_switch", false),
+            appTheme = run {
+                val themeFallback = if (prefix.isEmpty()) {
+                    settings.getString("app_theme_pref", "default").ifBlank { "default" }
+                } else {
+                    "default"
+                }
+                settings.getString("${prefix}app_theme", themeFallback).ifBlank { themeFallback }
+            }
         ).let { enforceWireGuardConstraints(it) }
     }
 
@@ -552,6 +575,15 @@ class AetherConfigRepository private constructor(private val settings: Settings)
         settings.putString("${prefix}firefox_vpn_token", cfg.firefoxVpnToken)
         settings.putString("${prefix}firefox_vpn_country", cfg.firefoxVpnCountry)
         settings.putInt("${prefix}firefox_vpn_port", cfg.firefoxVpnPort)
+        settings.putString("${prefix}tunnel_engine", cfg.tunnelEngine.name)
+        settings.putBoolean("${prefix}kill_switch", cfg.killSwitch)
+        settings.putBoolean("${prefix}ipv6_leak", cfg.ipv6Leak)
+        settings.putBoolean("${prefix}strict_kill_switch", cfg.strictKillSwitch)
+        val cleanTheme = cfg.appTheme.ifBlank { "default" }
+        settings.putString("${prefix}app_theme", cleanTheme)
+        if (prefix.isEmpty()) {
+            settings.putString("app_theme_pref", cleanTheme)
+        }
     }
 
     fun resetToDefaults() {
@@ -560,15 +592,158 @@ class AetherConfigRepository private constructor(private val settings: Settings)
         LogRepository.i("System reset: All settings restored to factory defaults")
     }
 
+    private fun sanitizeConfigForBackup(cfg: AetherConfig, themeOverride: String? = null): AetherConfig {
+        val normalizedProfiles = when {
+            cfg.customWgProfiles.isNotEmpty() -> cfg.customWgProfiles
+            cfg.customWgConfig.isValid() -> listOf(cfg.customWgConfig)
+            else -> emptyList()
+        }
+        val normalizedActiveWg = when {
+            cfg.customWgConfig.isValid() -> cfg.customWgConfig
+            normalizedProfiles.isNotEmpty() -> normalizedProfiles.first()
+            else -> cfg.customWgConfig
+        }
+        return cfg.copy(
+            appTheme = themeOverride?.ifBlank { null } ?: cfg.appTheme.ifBlank { "default" },
+            customWgConfig = normalizedActiveWg,
+            customWgProfiles = normalizedProfiles,
+            // Exclude Firefox/Proton account credentials from backups while retaining non-credential prefs and WG tunnels.
+            firefoxVpnAccount = "",
+            firefoxVpnToken = ""
+        )
+    }
+
+    private fun mergeRestoredConfig(
+        restored: AetherConfig,
+        preservedAccount: String,
+        preservedToken: String,
+        restoredTheme: String
+    ): AetherConfig {
+        val normalizedProfiles = when {
+            restored.customWgProfiles.isNotEmpty() -> restored.customWgProfiles
+            restored.customWgConfig.isValid() -> listOf(restored.customWgConfig)
+            else -> emptyList()
+        }
+        val normalizedActiveWg = when {
+            restored.customWgConfig.isValid() -> restored.customWgConfig
+            normalizedProfiles.isNotEmpty() -> normalizedProfiles.first()
+            else -> restored.customWgConfig
+        }
+        return enforceWireGuardConstraints(
+            restored.copy(
+                appTheme = restoredTheme,
+                customWgConfig = normalizedActiveWg,
+                customWgProfiles = normalizedProfiles,
+                firefoxVpnAccount = preservedAccount,
+                firefoxVpnToken = preservedToken
+            )
+        )
+    }
+
     fun getFullConfigJson(): String {
-        return Json.encodeToString(_config.value)
+        val liveTheme = settings.getString("app_theme_pref", _config.value.appTheme)
+            .ifBlank { _config.value.appTheme }
+            .ifBlank { "default" }
+        val activeSanitized = sanitizeConfigForBackup(_config.value, themeOverride = liveTheme)
+        val manualSanitized = sanitizeConfigForBackup(loadManualConfig(), themeOverride = liveTheme)
+        val protocolMap = linkedMapOf<String, AetherConfig>()
+        for (proto in AetherProtocol.entries) {
+            if (settings.getBoolean("protocol_${proto.name}_initialized", false)) {
+                protocolMap[proto.name] = sanitizeConfigForBackup(
+                    loadProtocolSettings(proto, activeSanitized),
+                    themeOverride = liveTheme
+                )
+            }
+        }
+        val cachedRegions = settings.getString("psiphon_egress_regions_cache", "")
+            .split(",")
+            .map { it.trim().uppercase() }
+            .filter { it.matches(Regex("^[A-Z]{2}$")) }
+            .distinct()
+            .sorted()
+        val backup = AetherFullBackup(
+            backupVersion = 2,
+            activeConfig = activeSanitized,
+            manualConfig = manualSanitized,
+            protocolConfigs = protocolMap,
+            speedTestConfig = SpeedTestRepository.exportConfig(settings),
+            dnsBenchmark = DnsBenchmarkRepository.exportBackup(settings),
+            appTheme = liveTheme,
+            psiphonEgressRegions = cachedRegions
+        )
+        return backupJson.encodeToString(backup)
     }
 
     fun restoreFullConfig(json: String): Boolean {
         return try {
-            val restored = Json.decodeFromString<AetherConfig>(json)
-            updateConfig(restored)
-            LogRepository.i("Full configuration restored from backup successfully")
+            val root = backupJson.parseToJsonElement(json).jsonObject
+            val preservedFfAccount = _config.value.firefoxVpnAccount
+            val preservedFfToken = _config.value.firefoxVpnToken
+
+            val isV2 = root.containsKey("activeConfig") && root["activeConfig"] is JsonObject
+            val backup = if (isV2) {
+                backupJson.decodeFromString<AetherFullBackup>(json)
+            } else {
+                val hasKnownLegacyKey = listOf(
+                    "protocol", "presetId", "socksPort", "routingRules",
+                    "customWgConfig", "customWgProfiles", "connectionMode", "exitNodeMode"
+                ).any { root.containsKey(it) }
+                if (!hasKnownLegacyKey) return false
+                val legacyCfg = backupJson.decodeFromString<AetherConfig>(json)
+                AetherFullBackup(
+                    backupVersion = 1,
+                    activeConfig = legacyCfg,
+                    appTheme = legacyCfg.appTheme
+                )
+            }
+
+            val resolvedTheme = backup.appTheme.ifBlank { backup.activeConfig.appTheme }.ifBlank { "default" }
+            val restoredActive = mergeRestoredConfig(
+                restored = backup.activeConfig,
+                preservedAccount = preservedFfAccount,
+                preservedToken = preservedFfToken,
+                restoredTheme = resolvedTheme
+            )
+            val restoredManual = backup.manualConfig?.let {
+                mergeRestoredConfig(
+                    restored = it,
+                    preservedAccount = preservedFfAccount,
+                    preservedToken = preservedFfToken,
+                    restoredTheme = resolvedTheme
+                )
+            } ?: restoredActive
+
+            if (isV2) {
+                for (proto in AetherProtocol.entries) {
+                    if (proto != restoredActive.protocol && !backup.protocolConfigs.containsKey(proto.name)) {
+                        settings.putBoolean("protocol_${proto.name}_initialized", false)
+                    }
+                }
+                backup.protocolConfigs.forEach { (protoName, protoCfg) ->
+                    val proto = AetherProtocol.entries.find { it.name == protoName } ?: return@forEach
+                    val mergedProto = mergeRestoredConfig(
+                        restored = protoCfg.copy(protocol = proto),
+                        preservedAccount = preservedFfAccount,
+                        preservedToken = preservedFfToken,
+                        restoredTheme = resolvedTheme
+                    )
+                    saveProtocolSettings(mergedProto)
+                }
+            }
+            saveProtocolSettings(restoredActive)
+            saveToSettings("manual_", restoredManual)
+            saveToSettings("", restoredActive)
+
+            backup.speedTestConfig?.let { SpeedTestRepository.restoreConfig(it, settings) }
+            backup.dnsBenchmark?.let { DnsBenchmarkRepository.restoreBackup(it, settings) }
+            if (backup.psiphonEgressRegions.isNotEmpty()) {
+                cacheEgressRegions(backup.psiphonEgressRegions)
+            }
+
+            LogRepository.currentAppLogLevel = restoredActive.appLogLevel
+            LogRepository.currentCoreLogLevel = restoredActive.coreLogLevel
+            _config.value = restoredActive
+            LogRepository.i("Full configuration restored from backup successfully (v${backup.backupVersion})")
             true
         } catch (_: Exception) {
             false

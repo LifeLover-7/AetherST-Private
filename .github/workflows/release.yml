@@ -78,6 +78,7 @@ jobs:
             --tests "*ProtonConfigImportTest*" \
             --tests "*TunBridgeLifecycleAndStressTest*" \
             --tests "*PortAlignmentConfigTest*" \
+            --tests "*BackupRestoreConfigTest*" \
             --tests "*ZeroTrustConfigTest*" \
             --no-daemon --console=plain
 

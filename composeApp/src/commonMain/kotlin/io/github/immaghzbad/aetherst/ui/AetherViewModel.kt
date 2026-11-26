@@ -989,6 +989,8 @@ private fun hasActiveNetworkInterface(): Boolean {
         systemUtils.importFile { content ->
             if (content != null) {
                 if (repository.restoreFullConfig(content)) {
+                    io.github.immaghzbad.aetherst.shared.ui.theme.AppPalette.currentTheme =
+                        repository.config.value.appTheme.ifBlank { "default" }
                     showToast(localizedToast { TOAST_CONFIG_RESTORED }, false)
                     restartConnection()
                 } else {

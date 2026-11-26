@@ -55,8 +55,8 @@ object SpeedTestRepository {
         )
     }
 
-    private fun saveConfig(config: SpeedTestConfig) {
-        val s = settings ?: return
+    private fun saveConfig(config: SpeedTestConfig, targetSettings: io.github.immaghzbad.aetherst.platform.Settings? = settings) {
+        val s = targetSettings ?: return
         s.putString("${PREFIX}server", config.selectedServer.name)
         s.putBoolean("${PREFIX}show_bits", config.showBits)
         s.putInt("${PREFIX}download_size", config.downloadSizeMb)
@@ -66,6 +66,26 @@ object SpeedTestRepository {
         s.putInt("${PREFIX}download_streams", config.downloadStreams)
         s.putInt("${PREFIX}ping_warmup", config.pingWarmup)
         s.putBoolean("${PREFIX}auto_unit", config.autoUnit)
+    }
+
+    fun exportConfig(sourceSettings: io.github.immaghzbad.aetherst.platform.Settings? = settings): SpeedTestConfig {
+        val s = sourceSettings
+        return if (s != null) loadConfig(s) else _state.value.config
+    }
+
+    fun restoreConfig(
+        restored: SpeedTestConfig,
+        targetSettings: io.github.immaghzbad.aetherst.platform.Settings? = settings
+    ) {
+        val sanitized = restored.copy(
+            downloadSizeMb = restored.downloadSizeMb.coerceIn(1, 500),
+            uploadSizeMb = restored.uploadSizeMb.coerceIn(1, 500),
+            pingSamples = restored.pingSamples.coerceIn(3, 100),
+            downloadStreams = restored.downloadStreams.coerceIn(1, 6),
+            pingWarmup = restored.pingWarmup.coerceIn(0, 5)
+        )
+        _state.update { it.copy(config = sanitized) }
+        saveConfig(sanitized, targetSettings)
     }
 
 

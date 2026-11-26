@@ -1,6 +1,7 @@
 package io.github.immaghzbad.aetherst.shared.data
 
 import io.github.immaghzbad.aetherst.platform.Settings
+import io.github.immaghzbad.aetherst.shared.model.DnsBenchmarkBackup
 import io.github.immaghzbad.aetherst.shared.model.ProbeStatus
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -144,6 +145,45 @@ object DnsBenchmarkRepository {
         if (current.contains(id)) current.remove(id) else current.add(id)
         _state.value = _state.value.copy(enabledIds = current)
         settings?.putString("dns_bench_enabled", current.joinToString(","))
+    }
+
+    fun exportBackup(sourceSettings: Settings? = settings): DnsBenchmarkBackup {
+        if (sourceSettings != null) {
+            val includeIpv6 = sourceSettings.getBoolean("dns_bench_include_ipv6", true)
+            val customDns = sourceSettings.getString("dns_bench_custom", "")
+            val enabledRaw = sourceSettings.getString("dns_bench_enabled", "")
+            val enabled = if (enabledRaw.isBlank()) {
+                allCatalog.map { it.id }.toSet()
+            } else {
+                enabledRaw.split(",").map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+            }
+            return DnsBenchmarkBackup(includeIpv6 = includeIpv6, customDns = customDns, enabledIds = enabled)
+        }
+        val s = _state.value
+        return DnsBenchmarkBackup(
+            includeIpv6 = s.includeIpv6,
+            customDns = s.customDns,
+            enabledIds = s.enabledIds
+        )
+    }
+
+    fun restoreBackup(backup: DnsBenchmarkBackup, targetSettings: Settings? = settings) {
+        val normalizedCustom = backup.customDns.split(",").map { it.trim() }.filter { it.isNotEmpty() }.joinToString(",")
+        val validIds = backup.enabledIds.filter { id -> allCatalog.any { it.id == id } }.toSet()
+        val effectiveIds = if (validIds.isEmpty()) allCatalog.map { it.id }.toSet() else validIds
+        _state.update {
+            it.copy(
+                includeIpv6 = backup.includeIpv6,
+                customDns = normalizedCustom,
+                enabledIds = effectiveIds
+            )
+        }
+        val s = targetSettings
+        if (s != null) {
+            s.putBoolean("dns_bench_include_ipv6", backup.includeIpv6)
+            s.putString("dns_bench_custom", normalizedCustom)
+            s.putString("dns_bench_enabled", effectiveIds.joinToString(","))
+        }
     }
 
     fun activeEntries(): List<DnsServerEntry> {
