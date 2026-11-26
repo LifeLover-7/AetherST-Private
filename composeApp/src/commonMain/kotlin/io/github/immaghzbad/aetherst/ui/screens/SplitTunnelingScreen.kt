@@ -95,7 +95,8 @@ fun SplitTunnelingScreen(
     onBack: () -> Unit,
     scaleFactor: Float = 1f,
     tunneledPackages: Set<String> = emptySet(),
-    onBulkUpdateMode: (List<String>, Int) -> Unit = { _, _ -> }
+    onBulkUpdateMode: (List<String>, Int) -> Unit = { _, _ -> },
+    requiresTunModeNotice: Boolean = false
 ) {
     val strings = LocalAppStrings.current
     val focusManager = LocalFocusManager.current
@@ -235,6 +236,31 @@ fun SplitTunnelingScreen(
             }
         }
 
+        if (requiresTunModeNotice) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = (16 * scaleFactor).dp, vertical = (4 * scaleFactor).dp)
+                    .background(Color(0xFFFF9F0A).copy(alpha = 0.14f), RoundedCornerShape(10.dp))
+                    .padding((10 * scaleFactor).dp),
+                verticalAlignment = Alignment.Top
+            ) {
+                Icon(Icons.Default.Info, null, tint = Color(0xFFFF9F0A), modifier = Modifier.size((16 * scaleFactor).dp))
+                Spacer(modifier = Modifier.width((8 * scaleFactor).dp))
+                val isFa = strings.NAV_SETTINGS.any { it in '\u0600'..'\u06FF' }
+                Text(
+                    text = if (isFa) {
+                        "تفکیک برنامه‌ای در ویندوز فقط در حالت اتصال TUN فعال است (در حالت فعلی System Proxy همه برنامه‌ها از یک پروکسی مشترک عبور می‌کنند)."
+                    } else {
+                        "Per-app Split Tunneling on Windows requires TUN connection mode (System Proxy applies globally across browser apps)."
+                    },
+                    color = Color(0xFFFFD60A),
+                    fontSize = (11 * scaleFactor).sp,
+                    lineHeight = (15 * scaleFactor).sp
+                )
+            }
+        }
+
         if (tunnelAllApps) {
             Row(modifier = Modifier.fillMaxWidth().padding(horizontal = (16 * scaleFactor).dp, vertical = (6 * scaleFactor).dp).background(Color(0xFFFFD60A).copy(alpha = 0.1f), RoundedCornerShape(10.dp)).padding((10 * scaleFactor).dp), verticalAlignment = Alignment.Top) {
                 Icon(Icons.Default.Info, null, tint = Color(0xFFFFD60A), modifier = Modifier.size((16 * scaleFactor).dp))
@@ -243,6 +269,23 @@ fun SplitTunnelingScreen(
                     Text(strings.SPLIT_WHOLE_DEVICE_ON, color = Color(0xFFFFD60A), fontWeight = FontWeight.Bold, fontSize = (12 * scaleFactor).sp, textAlign = TextAlign.Start)
                     Text("هر برنامه‌ای را که در لیست زیر خاموش کنید (یا با دکمه «اپ‌های ایرانی» انتخاب شود)، مستقیم و بدون فیلترشکن (Bypass) وصل می‌شود.", color = Color.White.copy(alpha = 0.7f), fontSize = (11 * scaleFactor).sp, lineHeight = (15 * scaleFactor).sp, textAlign = TextAlign.Start)
                 }
+            }
+        } else {
+            val isFa = strings.NAV_SETTINGS.any { it in '\u0600'..'\u06FF' }
+            Row(modifier = Modifier.fillMaxWidth().padding(horizontal = (16 * scaleFactor).dp, vertical = (6 * scaleFactor).dp).background(IosActiveBlue.copy(alpha = 0.12f), RoundedCornerShape(10.dp)).padding((10 * scaleFactor).dp), verticalAlignment = Alignment.Top) {
+                Icon(Icons.Default.Info, null, tint = IosActiveBlue, modifier = Modifier.size((16 * scaleFactor).dp))
+                Spacer(modifier = Modifier.width((8 * scaleFactor).dp))
+                Text(
+                    text = if (isFa) {
+                        "حالت «فقط برنامه‌های انتخاب‌شده» فعال است: تنها برنامه‌های روشن‌شده از تونل VPN عبور می‌کنند و بقیه برنامه‌ها مستقیماً به اینترنت وصل می‌شوند."
+                    } else {
+                        "Only Selected Apps mode is active: only enabled apps use the VPN tunnel while all other apps connect directly."
+                    },
+                    color = Color.White.copy(alpha = 0.8f),
+                    fontSize = (11 * scaleFactor).sp,
+                    lineHeight = (15 * scaleFactor).sp,
+                    textAlign = TextAlign.Start
+                )
             }
         }
 

@@ -350,7 +350,8 @@ private fun DashboardContent(viewModel: AetherViewModel, scaleFactor: Float, pla
                     onUpdateMode = { pkg, mode -> viewModel.updateAppSplitTunnelingMode(pkg, mode) },
                     onBulkUpdateMode = { pkgs, mode -> viewModel.bulkUpdateAppSplitTunnelingMode(pkgs, mode) },
                     onBack = { navController.popBackStack() },
-                    scaleFactor = scaleFactor
+                    scaleFactor = scaleFactor,
+                    requiresTunModeNotice = io.github.immaghzbad.aetherst.platform.isDesktop && config.connectionMode != ConnectionMode.TUNNEL
                 )
             }
             composable(Screen.SpeedTest.route) {
