@@ -1614,7 +1614,8 @@ class SocksTunBridge(
                         val associateAddress = if (version == 4) ByteArray(4) else ByteArray(16)
                         out.write(socksRequest(3, null, associateAddress, 0))
                         out.flush()
-                        val relay = readSocksReply(ins) ?: run {
+                        val relay = readSocksReply(ins)
+                        if (relay == null) {
                             LogRepository.w("[TunBridge] UDP: SOCKS5 ASSOCIATE reply failed for target=$targetIpStr:$serverPort mtu=$mtu gate=${SocksGate.readiness.value}")
                             close()
                             return
