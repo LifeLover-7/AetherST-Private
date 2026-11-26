@@ -4,10 +4,52 @@ import io.github.immaghzbad.aetherst.platform.Settings
 import io.github.immaghzbad.aetherst.shared.data.AetherConfigRepository
 import io.github.immaghzbad.aetherst.shared.model.AetherConfig
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PortAlignmentConfigTest {
+
+    /**
+     * Simulates Android SharedPreferencesImpl strict runtime type enforcement:
+     * reading any key with a mismatched getter throws ClassCastException.
+     */
+    private class StrictSharedPreferencesSettings : Settings {
+        private val entries = mutableMapOf<String, Any>()
+
+        override fun getString(key: String, defaultValue: String): String {
+            val raw = entries[key] ?: return defaultValue
+            return raw as? String
+                ?: throw ClassCastException("${raw::class.java.name} cannot be cast to java.lang.String for key=$key")
+        }
+
+        override fun putString(key: String, value: String) { entries[key] = value }
+
+        override fun getBoolean(key: String, defaultValue: Boolean): Boolean {
+            val raw = entries[key] ?: return defaultValue
+            return raw as? Boolean
+                ?: throw ClassCastException("${raw::class.java.name} cannot be cast to java.lang.Boolean for key=$key")
+        }
+
+        override fun putBoolean(key: String, value: Boolean) { entries[key] = value }
+
+        override fun getInt(key: String, defaultValue: Int): Int {
+            val raw = entries[key] ?: return defaultValue
+            return raw as? Int
+                ?: throw ClassCastException("${raw::class.java.name} cannot be cast to java.lang.Integer for key=$key")
+        }
+
+        override fun putInt(key: String, value: Int) { entries[key] = value }
+
+        @Suppress("UNCHECKED_CAST")
+        override fun getStringSet(key: String, defaultValue: Set<String>): Set<String> {
+            val raw = entries[key] ?: return defaultValue
+            return raw as? Set<String>
+                ?: throw ClassCastException("${raw::class.java.name} cannot be cast to java.util.Set for key=$key")
+        }
+
+        override fun putStringSet(key: String, value: Set<String>) { entries[key] = value.toSet() }
+    }
 
     private class InMemorySettings(
         initialStrings: Map<String, String> = emptyMap()
@@ -69,5 +111,30 @@ class PortAlignmentConfigTest {
         repo.updateConfig(repo.config.value.copy(socksPort = "2020", httpPort = "2020"))
         assertEquals("2020", repo.config.value.socksPort)
         assertEquals("2021", repo.config.value.httpPort)
+    }
+
+    @Test
+    fun strictSharedPreferencesUpgradeAndRelaunchNeverThrowsClassCastException() {
+        // Simulate upgrade from v2.4.4* where bypass_iran & manual_bypass_iran were Boolean
+        val strictUpgrade = StrictSharedPreferencesSettings().apply {
+            putBoolean("bypass_iran", false)
+            putBoolean("manual_bypass_iran", false)
+            putString("socks_port", "2021")
+            putString("http_port", "2020")
+        }
+        val upgraded = AetherConfigRepository.createForTest(strictUpgrade)
+        assertFalse(upgraded.config.value.bypassIran)
+
+        // Mutate and save via updateConfig, then simulate second app launch reading back all keys
+        upgraded.updateConfig(upgraded.config.value.copy(bypassIran = true))
+        val relaunched = AetherConfigRepository.createForTest(strictUpgrade)
+        assertTrue(relaunched.config.value.bypassIran)
+
+        // Fresh install -> save -> relaunch cycle under strict SharedPreferences semantics
+        val freshStrict = StrictSharedPreferencesSettings()
+        val firstLaunch = AetherConfigRepository.createForTest(freshStrict)
+        firstLaunch.updateConfig(firstLaunch.config.value.copy(bypassIran = false))
+        val secondLaunch = AetherConfigRepository.createForTest(freshStrict)
+        assertFalse(secondLaunch.config.value.bypassIran)
     }
 }

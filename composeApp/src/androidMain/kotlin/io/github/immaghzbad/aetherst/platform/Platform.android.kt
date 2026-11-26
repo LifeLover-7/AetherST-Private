@@ -198,7 +198,7 @@ class AndroidSystemUtils(private val context: Context) : SystemUtils {
         } else {
             @Suppress("DEPRECATION") info.versionCode
         }
-    } catch (_: Exception) { 34 }
+    } catch (_: Exception) { 35 }
     override fun exitApp() { Process.killProcess(Process.myPid()) }
 
     override fun readLastCrashLog(): String? {

@@ -146,9 +146,7 @@ class AetherConfigRepository private constructor(private val settings: Settings)
             routingRules = settings.getString("${prefix}routing_rules", "").let {
                 if (it.isEmpty()) emptyList() else runCatching { Json.decodeFromString<List<RoutingRule>>(it) }.getOrDefault(emptyList())
             },
-            bypassIran = settings.getString("${prefix}bypass_iran", "").let { saved ->
-                if (saved.isBlank()) io.github.immaghzbad.aetherst.platform.isDesktop else saved.toBoolean()
-            },
+            bypassIran = settings.getBoolean("${prefix}bypass_iran", io.github.immaghzbad.aetherst.platform.isDesktop),
             teamName = settings.getString("${prefix}team_name", ""),
             accessEmail = settings.getString("${prefix}access_email", ""),
             accessId = settings.getString("${prefix}access_id", ""),
