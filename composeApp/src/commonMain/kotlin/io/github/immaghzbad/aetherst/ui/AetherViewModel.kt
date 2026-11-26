@@ -235,8 +235,19 @@ private fun hasActiveNetworkInterface(): Boolean {
         if (effectiveNewConfig.protocol != AetherProtocol.MASQUE && (effectiveNewConfig.mimEnabled || effectiveNewConfig.mimOuter.isNotEmpty() || effectiveNewConfig.mimInner.isNotEmpty())) {
             effectiveNewConfig = effectiveNewConfig.copy(mimEnabled = false, mimOuter = "", mimInner = "")
         }
-        val isUiOnly = oldConfig.copy(connectButtonStyle = effectiveNewConfig.connectButtonStyle, appLanguage = effectiveNewConfig.appLanguage, ipInfoProvider = effectiveNewConfig.ipInfoProvider) == effectiveNewConfig
-        if (!isUiOnly && !requireDisconnected()) return
+        val isUiOnly = oldConfig.copy(
+            connectButtonStyle = effectiveNewConfig.connectButtonStyle,
+            appLanguage = effectiveNewConfig.appLanguage,
+            ipInfoProvider = effectiveNewConfig.ipInfoProvider
+        ) == effectiveNewConfig
+        val isBackgroundCustomWgSave = oldConfig.exitNodeMode != ExitNodeMode.CUSTOM_WG &&
+            effectiveNewConfig.exitNodeMode != ExitNodeMode.CUSTOM_WG &&
+            oldConfig.copy(
+                customWgConfig = effectiveNewConfig.customWgConfig,
+                customWgProfiles = effectiveNewConfig.customWgProfiles,
+                customWgAutoSelect = effectiveNewConfig.customWgAutoSelect
+            ) == effectiveNewConfig
+        if (!isUiOnly && !isBackgroundCustomWgSave && !requireDisconnected()) return
         if (oldConfig.protocol == AetherProtocol.ZERO_TRUST && effectiveNewConfig.protocol != AetherProtocol.ZERO_TRUST) {
             _scrollToZeroTrust.value = false
         }

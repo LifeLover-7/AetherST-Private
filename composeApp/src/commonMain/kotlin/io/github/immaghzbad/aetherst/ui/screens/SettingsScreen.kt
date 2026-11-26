@@ -121,6 +121,7 @@ import io.github.immaghzbad.aetherst.shared.model.AetherProtocol
 import io.github.immaghzbad.aetherst.shared.model.AetherScanMode
 import io.github.immaghzbad.aetherst.shared.model.ChainProvider
 import io.github.immaghzbad.aetherst.shared.model.ConnectionMode
+import io.github.immaghzbad.aetherst.shared.model.ConnectionStatus
 import io.github.immaghzbad.aetherst.shared.model.ExitNodeMode
 import io.github.immaghzbad.aetherst.shared.model.IpInfoProvider
 import io.github.immaghzbad.aetherst.shared.model.MasqueHttpVersion
@@ -166,6 +167,7 @@ enum class SettingsPage(val title: String) {
 @Composable
 fun SettingsScreen(
     config: AetherConfig,
+    connectionStatus: ConnectionStatus = ConnectionStatus.STOPPED,
     isBatteryOptimized: Boolean,
     onUpdateConfig: (AetherConfig) -> Unit,
     onUpdateTunnelEngine: (TunnelEngine) -> Unit,
@@ -211,6 +213,7 @@ fun SettingsScreen(
         SettingsSubPage(
             page = activePage,
             config = config,
+            connectionStatus = connectionStatus,
             isBatteryOptimized = isBatteryOptimized,
             onBack = { setPage(null) },
             onUpdateConfig = onUpdateConfig,
@@ -282,6 +285,7 @@ private fun CategoryCard(icon: ImageVector, iconBg: Color, title: String, subtit
 private fun SettingsSubPage(
     page: SettingsPage,
     config: AetherConfig,
+    connectionStatus: ConnectionStatus = ConnectionStatus.STOPPED,
     isBatteryOptimized: Boolean,
     onBack: () -> Unit,
     onUpdateConfig: (AetherConfig) -> Unit,
@@ -332,7 +336,7 @@ private fun SettingsSubPage(
         LazyColumn(modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = bottomContentPadding + 12.dp, top = 4.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             when (page) {
                 SettingsPage.PRESETS -> item { PresetPage(config, onUpdateConfig, onApplyPreset, onShowToast) }
-                SettingsPage.CONNECTION -> item { ConnectionPage(config, isAndroid, onUpdateConfig, onOpenSplitTunneling, onOpenRoutingRules, onToggleBypassIran, onOpenDnsOptimizer, onOpenPresets = { onNavigatePage(SettingsPage.PRESETS) }) }
+                SettingsPage.CONNECTION -> item { ConnectionPage(config, connectionStatus, isAndroid, onUpdateConfig, onOpenSplitTunneling, onOpenRoutingRules, onToggleBypassIran, onOpenDnsOptimizer, onShowToast = onShowToast, onOpenPresets = { onNavigatePage(SettingsPage.PRESETS) }) }
                 SettingsPage.PROTOCOL -> item { ProtocolPage(config, onUpdateConfig, onOptimizeMtu, isOptimizingMtu, onOpenZeroTrust = { onNavigatePage(SettingsPage.ZEROTRUST) }) }
                 SettingsPage.ZEROTRUST -> item { ZeroTrustPage(config, showAdvancedZt, onUpdateConfig) { showAdvancedZt = it } }
                 SettingsPage.NETWORK -> item { NetworkPage(config, onUpdateConfig, onShowToast, onOpenDnsOptimizer, includeDnsControls = true) }
@@ -444,12 +448,14 @@ private fun PresetPage(
 @Composable
 private fun ConnectionPage(
     config: AetherConfig,
+    connectionStatus: ConnectionStatus = ConnectionStatus.STOPPED,
     isAndroid: Boolean,
     onUpdateConfig: (AetherConfig) -> Unit,
     onOpenSplitTunneling: () -> Unit,
     onOpenRoutingRules: () -> Unit,
     onToggleBypassIran: (Boolean) -> Unit = {},
     onOpenDnsOptimizer: () -> Unit = {},
+    onShowToast: (String, Boolean) -> Unit = { _, _ -> },
     onOpenPresets: () -> Unit = {}
 ) {
     val strings = LocalAppStrings.current
@@ -631,10 +637,23 @@ private fun ConnectionPage(
     if (showCustomWgDialog) {
         CustomWireGuardDialog(
             initialConfig = config.customWgConfig,
+            profiles = config.customWgProfiles,
+            autoSelect = config.customWgAutoSelect,
+            connectionStatus = connectionStatus,
             onSave = { updatedWg ->
                 onUpdateConfig(config.copy(customWgConfig = updatedWg))
             },
-            onDismiss = { showCustomWgDialog = false }
+            onSaveAll = { updatedWg, updatedProfiles, updatedAutoSelect ->
+                onUpdateConfig(
+                    config.copy(
+                        customWgConfig = updatedWg,
+                        customWgProfiles = updatedProfiles,
+                        customWgAutoSelect = updatedAutoSelect
+                    )
+                )
+            },
+            onDismiss = { showCustomWgDialog = false },
+            onSuccessToast = { msg -> onShowToast(msg, false) }
         )
     }
 

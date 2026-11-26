@@ -7,11 +7,16 @@ import android.util.Base64
 import android.view.ViewGroup
 import android.webkit.*
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Shield
@@ -29,10 +34,30 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.webkit.ProxyConfig
+import androidx.webkit.ProxyController
+import androidx.webkit.WebViewFeature
+import io.github.immaghzbad.aetherst.platform.PlatformContext
+import io.github.immaghzbad.aetherst.platform.getSettings
+import io.github.immaghzbad.aetherst.shared.core.ConnectionController
+import io.github.immaghzbad.aetherst.shared.data.AetherConfigRepository
 import io.github.immaghzbad.aetherst.shared.data.LogRepository
 import io.github.immaghzbad.aetherst.shared.i18n.LocalAppStrings
+import io.github.immaghzbad.aetherst.shared.model.ConnectionStatus
+import io.github.immaghzbad.aetherst.shared.net.LocalHttpToSocks5Bridge
 import io.github.immaghzbad.aetherst.shared.ui.theme.AppPalette
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.net.URL
 import java.net.URLDecoder
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 private class ProtonJavascriptBridge(private val onExtracted: (String) -> Unit) {
@@ -69,17 +94,92 @@ private class FirefoxJavascriptBridge(
     }
 }
 
+@Composable
+private fun rememberWebViewTunnelProxyPort(tag: String): Pair<Boolean, Int?> {
+    val context = LocalContext.current
+    val status by ConnectionController.status.collectAsState()
+    val tunnelConnected = status == ConnectionStatus.RUNNING ||
+        status == ConnectionStatus.TUN_ACTIVE ||
+        status == ConnectionStatus.SOCKS_READY ||
+        status == ConnectionStatus.DATAPLANE_VALIDATED
+
+    var ready by remember { mutableStateOf(!tunnelConnected) }
+    var activeHttpBridgePort by remember { mutableStateOf<Int?>(null) }
+
+    DisposableEffect(tunnelConnected) {
+        if (!tunnelConnected) {
+            ready = true
+            activeHttpBridgePort = null
+            onDispose { }
+        } else {
+            val cfg = AetherConfigRepository.getInstance(getSettings(PlatformContext(context))).config.value
+            val upstreamSocks = LocalHttpToSocks5Bridge.resolveActiveUpstreamSocksPort(cfg)
+            val bridge = runCatching {
+                LocalHttpToSocks5Bridge("127.0.0.1", upstreamSocks).also { it.start() }
+            }.getOrNull()
+            val bridgePort = bridge?.listenPort?.takeIf { it > 0 }
+            activeHttpBridgePort = bridgePort
+
+            if (bridgePort != null && WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+                val latch = CountDownLatch(1)
+                val proxyCfg = ProxyConfig.Builder()
+                    .addProxyRule("127.0.0.1:$bridgePort")
+                    .addBypassRule("<-loopback>")
+                    .build()
+                ProxyController.getInstance().setProxyOverride(
+                    proxyCfg,
+                    Executor { it.run() },
+                    Runnable {
+                        LogRepository.i("[$tag] WebView ProxyOverride -> 127.0.0.1:$bridgePort (via SOCKS5 :$upstreamSocks)", tag)
+                        latch.countDown()
+                    }
+                )
+                runCatching { latch.await(800, TimeUnit.MILLISECONDS) }
+            } else {
+                LogRepository.w("[$tag] WebView PROXY_OVERRIDE unavailable; using system route", tag)
+            }
+            ready = true
+
+            onDispose {
+                if (WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+                    runCatching {
+                        ProxyController.getInstance().clearProxyOverride(Executor { it.run() }, Runnable { })
+                    }
+                }
+                runCatching { bridge?.close() }
+                activeHttpBridgePort = null
+            }
+        }
+    }
+    return ready to activeHttpBridgePort
+}
+
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 actual fun ProtonVpnWebView(
     url: String,
     onConfigExtracted: (String) -> Unit,
+    importedCount: Int,
+    feedbackMessage: String?,
+    feedbackIsError: Boolean,
+    feedbackSequence: Int,
     onClose: () -> Unit
 ) {
     val strings = LocalAppStrings.current
+    val coroutineScope = rememberCoroutineScope()
+    val (proxyReady, activeBridgePort) = rememberWebViewTunnelProxyPort("ProtonWebView")
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var pageProgress by remember { mutableStateOf(0) }
     var isLoading by remember { mutableStateOf(true) }
+    var showFeedbackBanner by remember { mutableStateOf(false) }
+
+    LaunchedEffect(feedbackSequence, feedbackMessage) {
+        if (!feedbackMessage.isNullOrBlank() && feedbackSequence > 0) {
+            showFeedbackBanner = true
+            delay(2400)
+            showFeedbackBanner = false
+        }
+    }
 
     PlatformBackHandler {
         if (webViewRef?.canGoBack() == true) {
@@ -160,7 +260,21 @@ actual fun ProtonVpnWebView(
                                 }
                             }
 
-                            Row(verticalAlignment = Alignment.CenterVertically) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                if (importedCount > 0) {
+                                    Surface(
+                                        color = AppPalette.statusConnected.copy(alpha = 0.16f),
+                                        shape = RoundedCornerShape(10.dp)
+                                    ) {
+                                        Text(
+                                            text = "Added: $importedCount",
+                                            color = AppPalette.statusConnected,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 11.sp,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                }
                                 IconButton(onClick = { webViewRef?.reload() }) {
                                     Icon(
                                         Icons.Default.Refresh,
@@ -329,13 +443,100 @@ actual fun ProtonVpnWebView(
                                                 } ?: onConfigExtracted(raw)
                                             }
                                         }
+                                    } else if (downloadUrl.startsWith("http://") || downloadUrl.startsWith("https://")) {
+                                        val cookieStr = CookieManager.getInstance().getCookie(downloadUrl)
+                                        val uaStr = settings.userAgentString
+                                        coroutineScope.launch(Dispatchers.IO) {
+                                            runCatching {
+                                                val proxy = if (activeBridgePort != null) {
+                                                    Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", activeBridgePort))
+                                                } else {
+                                                    Proxy.NO_PROXY
+                                                }
+                                                val conn = (URL(downloadUrl).openConnection(proxy) as HttpURLConnection).apply {
+                                                    connectTimeout = 10_000
+                                                    readTimeout = 15_000
+                                                    instanceFollowRedirects = true
+                                                    if (!cookieStr.isNullOrBlank()) setRequestProperty("Cookie", cookieStr)
+                                                    setRequestProperty("User-Agent", uaStr)
+                                                }
+                                                val raw = try {
+                                                    conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                                                } finally {
+                                                    conn.disconnect()
+                                                }
+                                                if (raw.contains("[Interface]") && raw.contains("[Peer]")) {
+                                                    withContext(Dispatchers.Main) {
+                                                        onConfigExtracted(raw)
+                                                    }
+                                                }
+                                            }.onFailure { err ->
+                                                LogRepository.w("[ProtonWebView] HTTP download fetch failed: ${err.message}")
+                                            }
+                                        }
                                     }
                                 }
 
-                                loadUrl(url)
+                                if (proxyReady) {
+                                    loadUrl(url)
+                                }
+                            }
+                        },
+                        update = { view ->
+                            if (proxyReady && view.url.isNullOrBlank()) {
+                                view.loadUrl(url)
                             }
                         }
                     )
+
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = showFeedbackBanner && !feedbackMessage.isNullOrBlank(),
+                        enter = fadeIn(),
+                        exit = fadeOut(),
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(horizontal = 16.dp, vertical = 18.dp)
+                    ) {
+                        val bannerMsg = feedbackMessage.orEmpty()
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(
+                                    if (feedbackIsError) AppPalette.statusError.copy(alpha = 0.94f)
+                                    else Color(0xFF134E2E).copy(alpha = 0.96f)
+                                )
+                                .border(
+                                    1.dp,
+                                    if (feedbackIsError) Color.White.copy(alpha = 0.25f)
+                                    else AppPalette.statusConnected.copy(alpha = 0.65f),
+                                    RoundedCornerShape(14.dp)
+                                )
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = if (feedbackIsError) Icons.Default.Error else Icons.Default.CheckCircle,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Text(
+                                text = bannerMsg,
+                                color = Color.White,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(
+                                onClick = onClose,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                            ) {
+                                Text("Done", color = Color.White, fontWeight = FontWeight.ExtraBold, fontSize = 12.sp)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -349,6 +550,7 @@ actual fun FirefoxVpnWebView(
     onTokenExtracted: (email: String, sessionOrOAuthToken: String) -> Unit,
     onClose: () -> Unit
 ) {
+    val (proxyReady, _) = rememberWebViewTunnelProxyPort("FirefoxWebView")
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var pageProgress by remember { mutableStateOf(0) }
     var isLoading by remember { mutableStateOf(true) }
@@ -712,7 +914,14 @@ actual fun FirefoxVpnWebView(
                                     }
                                 }
 
-                                loadUrl(url)
+                                if (proxyReady) {
+                                    loadUrl(url)
+                                }
+                            }
+                        },
+                        update = { view ->
+                            if (proxyReady && view.url.isNullOrBlank()) {
+                                view.loadUrl(url)
                             }
                         }
                     )

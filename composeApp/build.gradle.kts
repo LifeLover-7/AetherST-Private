@@ -56,6 +56,7 @@ kotlin {
                 implementation(libs.kotlinx.coroutines.android)
                 implementation(libs.androidx.datastore.preferences)
                 implementation(libs.androidsvg)
+                implementation("androidx.webkit:webkit:1.12.1")
             }
         }
         getByName("desktopMain").dependencies {

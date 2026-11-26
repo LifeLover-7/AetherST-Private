@@ -25,9 +25,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import io.github.immaghzbad.aetherst.shared.data.LogRepository
 import io.github.immaghzbad.aetherst.shared.i18n.LocalAppStrings
 import io.github.immaghzbad.aetherst.shared.model.ConnectionStatus
 import io.github.immaghzbad.aetherst.shared.model.CustomWireGuardConfig
+import io.github.immaghzbad.aetherst.shared.net.ProtonConfigImportPolicy
 import io.github.immaghzbad.aetherst.shared.net.WireGuardExitTunnel
 import io.github.immaghzbad.aetherst.shared.platform.Bridge
 import io.github.immaghzbad.aetherst.shared.ui.theme.AppPalette
@@ -76,18 +78,33 @@ fun CustomWireGuardDialog(
     var showProtonWebView by remember { mutableStateOf(false) }
     var showTunnelAdvisoryDialog by remember { mutableStateOf(false) }
     var showManualInput by remember { mutableStateOf(profileList.isEmpty()) }
+    var webViewImportedCount by remember { mutableStateOf(0) }
+    var webViewFeedbackMessage by remember { mutableStateOf<String?>(null) }
+    var webViewFeedbackIsError by remember { mutableStateOf(false) }
+    var webViewFeedbackSeq by remember { mutableStateOf(0) }
 
-    fun addOrUpdateProfile(newCfg: CustomWireGuardConfig) {
-        if (!newCfg.isValid()) return
-        val existingIndex = profileList.indexOfFirst { it.endpoint == newCfg.endpoint || (it.id.isNotBlank() && it.id == newCfg.id) }
-        val updated = if (existingIndex >= 0) {
-            profileList.toMutableList().apply { set(existingIndex, newCfg) }
-        } else {
-            profileList + newCfg
+    LaunchedEffect(showProtonWebView) {
+        if (showProtonWebView) {
+            webViewImportedCount = 0
+            webViewFeedbackMessage = null
+            webViewFeedbackIsError = false
         }
-        profileList = updated
-        activeConfig = newCfg
-        rawConfigText = newCfg.rawConfig
+    }
+
+    fun addOrUpdateProfile(newCfg: CustomWireGuardConfig, persistImmediately: Boolean = false): io.github.immaghzbad.aetherst.shared.net.ProfileMergeResult? {
+        val merged = ProtonConfigImportPolicy.mergeConfig(profileList, newCfg) ?: return null
+        profileList = merged.profiles
+        activeConfig = merged.activeConfig
+        rawConfigText = merged.activeConfig.rawConfig
+        LogRepository.i("[ProtonImport] ${ProtonConfigImportPolicy.sanitizeForLog(merged.activeConfig)} total=${merged.totalCount} replaced=${merged.duplicateReplaced}")
+        if (persistImmediately) {
+            if (onSaveAll != null) {
+                onSaveAll(merged.activeConfig, merged.profiles, autoSelectState)
+            } else {
+                onSave(merged.activeConfig)
+            }
+        }
+        return merged
     }
 
     fun removeProfile(cfg: CustomWireGuardConfig) {
@@ -624,22 +641,14 @@ fun CustomWireGuardDialog(
                                 } else {
                                     activeConfig
                                 }
-                                val updatedProfiles = if (profileList.isNotEmpty()) {
-                                    if (profileList.any { it.endpoint == finalCfg.endpoint }) {
-                                        profileList.map { if (it.endpoint == finalCfg.endpoint) finalCfg else it }
-                                    } else {
-                                        profileList + finalCfg
-                                    }
-                                } else if (finalCfg.isValid()) {
-                                    listOf(finalCfg)
-                                } else {
-                                    emptyList()
-                                }
+                                val merged = ProtonConfigImportPolicy.mergeConfig(profileList, finalCfg)
+                                val updatedProfiles = merged?.profiles ?: if (finalCfg.isValid()) listOf(finalCfg) else profileList
+                                val savedActive = merged?.activeConfig ?: finalCfg
 
                                 if (onSaveAll != null) {
-                                    onSaveAll(finalCfg, updatedProfiles, autoSelectState)
+                                    onSaveAll(savedActive, updatedProfiles, autoSelectState)
                                 } else {
-                                    onSave(finalCfg)
+                                    onSave(savedActive)
                                 }
                                 onDismiss()
                             },
@@ -675,22 +684,44 @@ fun CustomWireGuardDialog(
         )
     }
 
-    // In-app Proton VPN WebView with client-side blob download interceptor
+    // In-app Proton VPN WebView keeping session open across multiple config downloads
     if (showProtonWebView) {
+        val isFa = strings.PROTON_WEBVIEW_TITLE.any { it in '\u0600'..'\u06FF' }
         ProtonVpnWebView(
             url = "https://account.protonvpn.com/downloads",
             onConfigExtracted = { extractedContent ->
                 val parsed = WireGuardConfigParser.parse(extractedContent)
                 if (parsed.isValid()) {
-                    addOrUpdateProfile(parsed)
-                    showProtonWebView = false
-                    onSuccessToast?.invoke(strings.PROTON_CONFIG_SUCCESS)
+                    val result = addOrUpdateProfile(parsed, persistImmediately = true)
+                    if (result != null) {
+                        webViewImportedCount++
+                        webViewFeedbackIsError = false
+                        webViewFeedbackMessage = if (result.duplicateReplaced) {
+                            if (isFa) "کانفیگ تکراری بروزرسانی شد • ${result.activeConfig.displayName}"
+                            else "Updated existing profile • ${result.activeConfig.displayName}"
+                        } else {
+                            if (isFa) "کانفیگ اضافه شد (#${result.totalCount}) • ${result.activeConfig.displayName}"
+                            else "Config added (#${result.totalCount}) • ${result.activeConfig.displayName}"
+                        }
+                        webViewFeedbackSeq++
+                    }
                 } else {
                     rawConfigText = extractedContent
-                    showProtonWebView = false
+                    webViewFeedbackIsError = true
+                    webViewFeedbackMessage = if (isFa) "فایل دریافت‌شده فرمت معتبر WireGuard ندارد" else "Downloaded file is not a valid WireGuard config"
+                    webViewFeedbackSeq++
                 }
             },
-            onClose = { showProtonWebView = false }
+            importedCount = webViewImportedCount,
+            feedbackMessage = webViewFeedbackMessage,
+            feedbackIsError = webViewFeedbackIsError,
+            feedbackSequence = webViewFeedbackSeq,
+            onClose = {
+                showProtonWebView = false
+                if (webViewImportedCount > 0) {
+                    onSuccessToast?.invoke(strings.PROTON_CONFIG_SUCCESS)
+                }
+            }
         )
     }
 }
