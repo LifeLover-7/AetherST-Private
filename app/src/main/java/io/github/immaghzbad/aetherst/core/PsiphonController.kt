@@ -86,7 +86,15 @@ object PsiphonController {
                         null
                     }
                     "onConnecting" -> {
+                        if (connected) {
+                            connected = false
+                            LogRepository.w("[Psiphon] Active tunnel dropped; reconnecting...", "Psiphon")
+                        }
                         lastEventTime.set(System.currentTimeMillis())
+                        null
+                    }
+                    "onExiting" -> {
+                        connected = false
                         null
                     }
                     "onAvailableEgressRegions" -> {

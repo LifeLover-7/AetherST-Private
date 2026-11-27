@@ -113,7 +113,7 @@ private fun rememberWebViewTunnelProxyPort(tag: String): Pair<Boolean, Int?> {
             onDispose { }
         } else {
             val cfg = AetherConfigRepository.getInstance(getSettings(PlatformContext(context))).config.value
-            val upstreamSocks = LocalHttpToSocks5Bridge.resolveActiveUpstreamSocksPort(cfg)
+            val upstreamSocks = LocalHttpToSocks5Bridge.resolveControlPlaneSocksPort(cfg, isDesktopPlatform = false)
             val bridge = runCatching {
                 LocalHttpToSocks5Bridge("127.0.0.1", upstreamSocks).also { it.start() }
             }.getOrNull()

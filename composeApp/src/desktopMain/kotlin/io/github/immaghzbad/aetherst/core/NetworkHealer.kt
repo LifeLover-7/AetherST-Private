@@ -78,9 +78,11 @@ object NetworkHealer {
                 writeText(scripts.joinToString("\n") + "\nipconfig /flushdns | Out-Null\n", Charsets.UTF_8)
             }
             val escaped = wrapper.absolutePath.replace("'", "''")
+            val launchCmd = "Start-Process -FilePath 'powershell' -WindowStyle Hidden -Verb RunAs -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','$escaped' -Wait"
+            val encodedLaunch = java.util.Base64.getEncoder().encodeToString(launchCmd.toByteArray(Charsets.UTF_16LE))
             val proc = ProcessBuilder(
-                "powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command",
-                "Start-Process -FilePath 'powershell' -WindowStyle Hidden -Verb RunAs -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','$escaped' -Wait"
+                "powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
+                "-EncodedCommand", encodedLaunch
             ).redirectErrorStream(true).start()
             if (!proc.waitFor(18, TimeUnit.SECONDS)) proc.destroyForcibly()
         }.onFailure {
@@ -138,8 +140,11 @@ object NetworkHealer {
             |  }
             |}
         """.trimMargin()
-        val proc = ProcessBuilder("powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", script)
-            .redirectErrorStream(true).start()
+        val encoded = java.util.Base64.getEncoder().encodeToString(script.toByteArray(Charsets.UTF_16LE))
+        val proc = ProcessBuilder(
+            "powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
+            "-EncodedCommand", encoded
+        ).redirectErrorStream(true).start()
         if (!proc.waitFor(8, TimeUnit.SECONDS)) proc.destroyForcibly()
     }
 }

@@ -404,11 +404,15 @@ fun DashboardScreen(
             )
         }
         if (showCustomWgDialog) {
+            val ctrlPort = io.github.immaghzbad.aetherst.shared.net.LocalHttpToSocks5Bridge.resolveControlPlaneSocksPort(config)
             CustomWireGuardDialog(
                 initialConfig = config.customWgConfig,
                 profiles = config.customWgProfiles,
                 autoSelect = config.customWgAutoSelect,
+                initialSortOrder = config.customWgSortOrder,
+                initialFavoritesOnly = config.customWgFavoritesOnly,
                 connectionStatus = connectionStatus,
+                preferredSocksPort = ctrlPort,
                 onSave = { updatedWg ->
                     onUpdateConfig(config.copy(customWgConfig = updatedWg))
                 },
@@ -418,6 +422,17 @@ fun DashboardScreen(
                             customWgConfig = updatedWg,
                             customWgProfiles = updatedProfiles,
                             customWgAutoSelect = updatedAutoSelect
+                        )
+                    )
+                },
+                onSaveAllWithPrefs = { updatedWg, updatedProfiles, updatedAutoSelect, sortOrder, favoritesOnly ->
+                    onUpdateConfig(
+                        config.copy(
+                            customWgConfig = updatedWg,
+                            customWgProfiles = updatedProfiles,
+                            customWgAutoSelect = updatedAutoSelect,
+                            customWgSortOrder = sortOrder,
+                            customWgFavoritesOnly = favoritesOnly
                         )
                     )
                 },
@@ -450,6 +465,7 @@ fun DashboardScreen(
                 initialToken = config.firefoxVpnToken,
                 initialCountry = config.firefoxVpnCountry,
                 initialPort = config.firefoxVpnPort,
+                controlPlaneSocksPort = io.github.immaghzbad.aetherst.shared.net.LocalHttpToSocks5Bridge.resolveControlPlaneSocksPort(config),
                 onSave = { account, token, country, port ->
                     onUpdateConfig(
                         config.copy(

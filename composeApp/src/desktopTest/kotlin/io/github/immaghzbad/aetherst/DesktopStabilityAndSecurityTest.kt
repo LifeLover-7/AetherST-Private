@@ -18,6 +18,11 @@ import io.github.immaghzbad.aetherst.shared.model.ConnectionMode
 import io.github.immaghzbad.aetherst.shared.model.CustomWireGuardConfig
 import io.github.immaghzbad.aetherst.shared.model.ExitNodeMode
 import io.github.immaghzbad.aetherst.shared.model.MasqueHttpVersion
+import io.github.immaghzbad.aetherst.shared.model.ProbeStatus
+import io.github.immaghzbad.aetherst.shared.model.ProtocolDescriptor
+import io.github.immaghzbad.aetherst.shared.model.ProtocolProbeResult
+import io.github.immaghzbad.aetherst.shared.model.ProtocolProbeStage
+import io.github.immaghzbad.aetherst.shared.model.ProtocolRegistry
 import io.github.immaghzbad.aetherst.shared.model.RoutingMode
 import io.github.immaghzbad.aetherst.shared.model.RoutingRule
 import io.github.immaghzbad.aetherst.shared.net.WireGuardExitTunnel
@@ -728,6 +733,7 @@ class DesktopStabilityAndSecurityTest {
         try {
             assertTrue(bridge.start())
             assertTrue(bridge.isBridgeHealthy())
+            assertFalse("Bidirectional flag must stay false before any UDP roundtrip", bridge.hasBidirectionalTraffic())
             assertEquals(1, associateCount.get())
 
             // Verify live UDP packet roundtrip through the SOCKS5 UDP relay
@@ -740,6 +746,7 @@ class DesktopStabilityAndSecurityTest {
                 clientSock.receive(rxPkt)
                 assertEquals(payload.size, rxPkt.length)
             }
+            assertTrue("Bidirectional UDP TX+RX must be observed after echo roundtrip", bridge.hasBidirectionalTraffic())
 
             // Simulate transient Layer-1 restart by dropping first TCP control socket while server still accepts
             synchronized(activeCtrls) { activeCtrls.firstOrNull()?.close() }
@@ -780,5 +787,114 @@ class DesktopStabilityAndSecurityTest {
         assertNotNull(state.error)
         assertEquals("Proxy Refused", state.error)
         PingRepository.reset()
+    }
+
+    @Test
+    fun `routing physical interface parser rejects leaked PowerShell error expressions preventing bad sing-box bind`() {
+        val corruptedOutput = listOf(
+            "+     Write-Output \$(\$r.InterfaceAlias)|\$(\$r.NextHop)|\$(\$dns)|\$has6",
+            "+     ~",
+            "    + CategoryInfo : ParserError",
+            "BadIP|not_an_ip|8.8.8.8|0"
+        )
+        val rejected = DesktopRoutingManager.parsePhysicalInterfaceLines(corruptedOutput)
+        assertEquals("", rejected.interfaceAlias)
+        assertEquals("", rejected.gateway)
+
+        val recovered = DesktopRoutingManager.parsePhysicalInterfaceLines(
+            corruptedOutput + "Wi-Fi|192.168.1.1|192.168.1.1|1"
+        )
+        assertEquals("Wi-Fi", recovered.interfaceAlias)
+        assertEquals("192.168.1.1", recovered.gateway)
+        assertEquals("192.168.1.1", recovered.primaryDns)
+        assertTrue(recovered.hasIpv6DefaultRoute)
+    }
+
+    @Test
+    fun `tun helper emits udp associative mode and stages tun-state before blocking routes`() {
+        val hevYml = TunHelper.buildHevConfig(targetPort = 10802, mtu = 1280, udpMode = "off")
+        assertTrue("Desktop hev config must always specify `udp: udp` to avoid cmd=5 error", hevYml.contains("udp: udp"))
+        assertTrue(hevYml.contains("port: 10802"))
+
+        val fakeHev = File(tempDir, "hev-socks5-tunnel.exe").apply { writeText("stub") }.absolutePath
+        TunHelper.writeParams(
+            socksTargetPort = 10802,
+            dataDir = tempDir,
+            mtu = 1280,
+            hevExePath = fakeHev,
+            extraEndpointIps = listOf("162.159.192.7"),
+            blockIpv6 = true
+        )
+        TunHelper.writeHelperScript(tempDir)
+        TunHelper.writeCleanupScript(tempDir)
+
+        val helperFile = File(tempDir, "tun-helper.ps1")
+        val cleanupFile = File(tempDir, "tun-cleanup.ps1")
+        val helperText = helperFile.readText(Charsets.UTF_8)
+
+        val initIdx = helperText.indexOf("Write-TunState @{ ready = \$false; stage = \"starting\"")
+        val hevIdx = helperText.indexOf("stage = \"hev_started\"")
+        val addRoutesIdx = helperText.lastIndexOf("Add-TunRoutes")
+        assertTrue("Expected early Write-TunState 'starting' call", initIdx >= 0)
+        assertTrue("Expected Write-TunState 'hev_started' call after starting", hevIdx > initIdx)
+        assertTrue("Expected Add-TunRoutes call after hev_started & bypass setup", addRoutesIdx > hevIdx)
+        assertTrue("Expected chunked Add-BatchRoutes helper", helperText.contains("Add-BatchRoutes"))
+
+        if (System.getProperty("os.name").orEmpty().lowercase().contains("win")) {
+            listOf(helperFile, cleanupFile).forEach { script ->
+                val psCmd = "\$e = \$null; [void][System.Management.Automation.Language.Parser]::ParseFile('${script.absolutePath.replace("'", "''")}', [ref]\$null, [ref]\$e); if (\$e -and \$e.Count -gt 0) { \$e | ForEach-Object { Write-Error \$_.Message }; exit 2 }"
+                val encoded = java.util.Base64.getEncoder().encodeToString(psCmd.toByteArray(Charsets.UTF_16LE))
+                val proc = ProcessBuilder("powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded)
+                    .redirectErrorStream(true)
+                    .start()
+                assertTrue(proc.waitFor(10, TimeUnit.SECONDS))
+                val out = proc.inputStream.bufferedReader().readText()
+                assertEquals("PowerShell parser failed for ${script.name}: $out", 0, proc.exitValue())
+            }
+        }
+    }
+
+    @Test
+    fun `protocol registry exposes built-in capabilities and dynamically registered protocols`() {
+        try {
+            ProtocolRegistry.clearCustomRegistrations()
+            val primary = ProtocolRegistry.discoverPrimaryProtocols()
+            assertTrue(primary.any { it.protocol == AetherProtocol.MASQUE && it.supportsUdp })
+            assertTrue(primary.any { it.protocol == AetherProtocol.MIM })
+            val zt = primary.first { it.protocol == AetherProtocol.ZERO_TRUST }
+            assertFalse("Zero Trust requires manual credentials", zt.isConfigAvailable(AetherConfig()))
+            assertTrue(zt.isConfigAvailable(AetherConfig(teamName = "myteam", accessEmail = "user@team.com")))
+
+            ProtocolRegistry.registerCustomProtocol(
+                ProtocolDescriptor(
+                    id = "masque-custom-edge",
+                    protocol = AetherProtocol.MASQUE,
+                    displayName = "MASQUE Custom Edge",
+                    supportsUdp = true,
+                    requiresManualConfig = false,
+                    defaultPort = 8443,
+                    isConfigAvailable = { true }
+                )
+            )
+            val updated = ProtocolRegistry.discoverPrimaryProtocols()
+            assertTrue(updated.any { it.id == "masque-custom-edge" && it.defaultPort == 8443 })
+
+            val exitModes = ProtocolRegistry.discoverExitModes()
+            assertTrue(exitModes.any { it.mode == ExitNodeMode.CUSTOM_WG })
+            assertTrue(exitModes.any { it.mode == ExitNodeMode.FIREFOX_VPN })
+
+            val probeRes = ProtocolProbeResult(
+                protocol = AetherProtocol.WG,
+                status = ProbeStatus.FAILED,
+                latencyMs = 45L,
+                configAvailable = true,
+                reachable = true,
+                e2eVerified = false,
+                stage = ProtocolProbeStage.TRANSPORT_REACHABLE
+            )
+            assertTrue(probeRes.reachable && !probeRes.e2eVerified)
+        } finally {
+            ProtocolRegistry.clearCustomRegistrations()
+        }
     }
 }

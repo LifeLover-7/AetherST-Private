@@ -987,6 +987,7 @@ class SocksTunBridge(
                 0, 43, 60, 135 -> {
                     if (offset + 2 > len) return null
                     val extLen = ((packet[offset + 1].toInt() and 0xFF) + 1) * 8
+                    if (offset + extLen > len) return null
                     nextHeader = packet[offset].toInt() and 0xFF
                     offset += extLen
                 }

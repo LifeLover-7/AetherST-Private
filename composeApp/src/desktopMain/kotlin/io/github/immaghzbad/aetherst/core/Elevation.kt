@@ -22,9 +22,11 @@ object Elevation {
         if (!launcher.isNullOrBlank() && File(launcher).exists()) {
             return runCatching {
                 val escaped = launcher.replace("'", "''")
+                val ps = "Start-Process -FilePath '$escaped' -Verb RunAs -WindowStyle Hidden"
+                val encoded = java.util.Base64.getEncoder().encodeToString(ps.toByteArray(Charsets.UTF_16LE))
                 val command = arrayOf(
-                    "powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command",
-                    "Start-Process -FilePath '$escaped' -Verb RunAs -WindowStyle Hidden"
+                    "powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
+                    "-EncodedCommand", encoded
                 )
                 ProcessBuilder(*command).start()
                 Thread.sleep(1300)

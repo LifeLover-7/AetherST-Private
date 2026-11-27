@@ -4,6 +4,7 @@ import io.github.immaghzbad.aetherst.shared.data.ActiveProxyProvider
 import io.github.immaghzbad.aetherst.shared.model.AetherConfig
 import io.github.immaghzbad.aetherst.shared.model.CustomWireGuardConfig
 import io.github.immaghzbad.aetherst.shared.model.ExitNodeMode
+import io.github.immaghzbad.aetherst.shared.model.ProtonProfileSortOrder
 import io.github.immaghzbad.aetherst.shared.net.LocalHttpToSocks5Bridge
 import io.github.immaghzbad.aetherst.shared.net.ProtonConfigImportPolicy
 import io.github.immaghzbad.aetherst.shared.util.WireGuardConfigParser
@@ -232,5 +233,103 @@ class ProtonConfigImportTest {
             "Changing local SOCKS port along with Proton profiles must still require disconnecting first",
             ProtonConfigImportPolicy.isBackgroundProtonSaveAllowed(firefoxActiveCfg, changingPortAttempt)
         )
+    }
+
+    @Test
+    fun `sorting, favorites filtering, and manual drag reorder preserve all WireGuard cryptographic fields`() {
+        val kPriv1 = "aAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        val kPub1 = "bBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
+        val kPriv2 = "cCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC="
+        val kPub2 = "dDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD="
+        val kPriv3 = "eEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE="
+        val kPub3 = "fFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF="
+
+        // Include legacy record with createdAtMs = 0L alongside newly timestamped records
+        val oldLegacy = WireGuardConfigParser.parse(
+            sampleConf("Name: Zebra-Legacy", "185.159.157.10:51820", kPriv1, kPub1)
+        ).copy(id = "z-1", createdAtMs = 0L, manualOrder = 0, isFavorite = false)
+        val alphaNew = WireGuardConfigParser.parse(
+            sampleConf("Name: Alpha-Fast", "149.34.244.20:51820", kPriv2, kPub2)
+        ).copy(id = "a-2", createdAtMs = 1_700_000_002_000L, manualOrder = 1, isFavorite = true)
+        val midMid = WireGuardConfigParser.parse(
+            sampleConf("Name: Middle-Node", "138.199.15.30:51820", kPriv3, kPub3)
+        ).copy(id = "m-3", createdAtMs = 1_700_000_001_000L, manualOrder = 2, isFavorite = false)
+
+        val profiles = listOf(oldLegacy, alphaNew, midMid)
+
+        // NAME_ASC / NAME_DESC
+        assertEquals(
+            listOf("a-2", "m-3", "z-1"),
+            ProtonConfigImportPolicy.sortProfiles(profiles, ProtonProfileSortOrder.NAME_ASC).map { it.id }
+        )
+        assertEquals(
+            listOf("z-1", "m-3", "a-2"),
+            ProtonConfigImportPolicy.sortProfiles(profiles, ProtonProfileSortOrder.NAME_DESC).map { it.id }
+        )
+
+        // NEWEST_FIRST keeps legacy 0L after real timestamps (never fake-stamping 0L as newest)
+        assertEquals(
+            listOf("a-2", "m-3", "z-1"),
+            ProtonConfigImportPolicy.sortProfiles(profiles, ProtonProfileSortOrder.NEWEST_FIRST).map { it.id }
+        )
+
+        // FAVORITES_FIRST & favoritesOnly filter
+        assertEquals(
+            "a-2",
+            ProtonConfigImportPolicy.sortProfiles(profiles, ProtonProfileSortOrder.FAVORITES_FIRST).first().id
+        )
+        assertEquals(
+            listOf("a-2"),
+            ProtonConfigImportPolicy.sortProfiles(profiles, ProtonProfileSortOrder.MANUAL, favoritesOnly = true).map { it.id }
+        )
+
+        // Toggle favorite + Manual drag reorder preserves every WG tunnel field bit-for-bit
+        val starred = ProtonConfigImportPolicy.toggleFavorite(profiles, midMid)
+        assertTrue(starred.first { it.id == "m-3" }.isFavorite)
+
+        val reordered = ProtonConfigImportPolicy.reorderManual(
+            starred,
+            fromKey = ProtonConfigImportPolicy.identityKey(midMid),
+            toKey = ProtonConfigImportPolicy.identityKey(oldLegacy)
+        )
+        assertEquals(listOf("m-3", "z-1", "a-2"), reordered.map { it.id })
+        val movedMid = reordered.first { it.id == "m-3" }
+        assertEquals(midMid.privateKey, movedMid.privateKey)
+        assertEquals(midMid.publicKey, movedMid.publicKey)
+        assertEquals(midMid.endpoint, movedMid.endpoint)
+        assertEquals(midMid.addressV4, movedMid.addressV4)
+        assertEquals(midMid.rawConfig, movedMid.rawConfig)
+    }
+
+    @Test
+    fun `parser strips UTF-8 BOM and finds duplicates reliably while background Firefox and Proton saves stay allowed`() {
+        val kPriv = "gGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG="
+        val kPub = "hHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHH="
+        val bomConf = "\uFEFF" + sampleConf("US-BOM#9", "192.0.2.44:51820", kPriv, kPub)
+        val parsed = WireGuardConfigParser.parse(bomConf, fileName = "proton-us-9")
+        assertTrue("UTF-8 BOM .conf must parse validly", parsed.isValid())
+        assertTrue("Parsed name should keep US-BOM#9, got ${parsed.name}", parsed.name.endsWith("US-BOM#9"))
+
+        val existing = listOf(parsed)
+        assertEquals(0, ProtonConfigImportPolicy.findDuplicateIndex(existing, parsed.copy(mtu = 1280)))
+
+        // Background Firefox login/server selection while Proton WireGuard is connected
+        val wgConnected = AetherConfig(exitNodeMode = ExitNodeMode.CUSTOM_WG, customWgConfig = parsed)
+        val fxSavedWhileConnected = wgConnected.copy(
+            firefoxVpnToken = "fx-token-updated",
+            firefoxVpnAccount = "user@example.org",
+            firefoxVpnCountry = "se"
+        )
+        assertTrue(
+            "Saving Firefox credentials while Proton WG is connected must NOT require disconnect",
+            ProtonConfigImportPolicy.isBackgroundCredentialOrProfileSaveAllowed(wgConnected, fxSavedWhileConnected)
+        )
+
+        // Control-plane SOCKS resolver on Desktop uses active Layer-1 SOCKS even if Firefox is selected but not logged in yet
+        val fxSelected = AetherConfig(exitNodeMode = ExitNodeMode.FIREFOX_VPN, socksPort = "2020")
+        assertEquals(2020, LocalHttpToSocks5Bridge.resolveControlPlaneSocksPort(fxSelected, isDesktopPlatform = true))
+        assertEquals(2020, LocalHttpToSocks5Bridge.resolveControlPlaneSocksPort(fxSelected, isDesktopPlatform = false))
+        ActiveProxyProvider.firefoxVpnPort = 10811
+        assertEquals(10811, LocalHttpToSocks5Bridge.resolveControlPlaneSocksPort(fxSelected, isDesktopPlatform = false))
     }
 }

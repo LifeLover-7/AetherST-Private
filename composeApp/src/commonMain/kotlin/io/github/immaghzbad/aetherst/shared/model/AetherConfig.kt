@@ -99,6 +99,15 @@ enum class ExitNodeMode(val rawValue: String, val displayName: String) {
 }
 
 @Serializable
+enum class ProtonProfileSortOrder(val rawValue: String) {
+    MANUAL("manual"),
+    NAME_ASC("name_asc"),
+    NAME_DESC("name_desc"),
+    NEWEST_FIRST("newest_first"),
+    FAVORITES_FIRST("favorites_first")
+}
+
+@Serializable
 data class CustomWireGuardConfig(
     val id: String = "",
     val name: String = "",
@@ -114,7 +123,10 @@ data class CustomWireGuardConfig(
     val allowedIpsV4: String = "0.0.0.0/0",
     val allowedIpsV6: String = "::/0",
     val persistentKeepalive: Int = 25,
-    val lastPingMs: Long = -1L
+    val lastPingMs: Long = -1L,
+    val createdAtMs: Long = 0L,
+    val isFavorite: Boolean = false,
+    val manualOrder: Int = 0
 ) {
     fun isValid(): Boolean {
         val priv = privateKey.trim()
@@ -364,6 +376,8 @@ data class AetherConfig(
     val customWgConfig: CustomWireGuardConfig = CustomWireGuardConfig(),
     val customWgProfiles: List<CustomWireGuardConfig> = emptyList(),
     val customWgAutoSelect: Boolean = false,
+    val customWgSortOrder: ProtonProfileSortOrder = ProtonProfileSortOrder.MANUAL,
+    val customWgFavoritesOnly: Boolean = false,
     val customSocks5Host: String = "",
     val customSocks5Port: Int = 1080,
     val customSocks5Username: String = "",

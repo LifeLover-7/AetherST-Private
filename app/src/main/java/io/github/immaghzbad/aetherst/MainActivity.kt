@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.pm.ActivityInfo
 import android.os.Build
 import android.os.Bundle
+import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -13,12 +14,39 @@ import androidx.core.view.WindowCompat
 import io.github.immaghzbad.aetherst.platform.PlatformContext
 import io.github.immaghzbad.aetherst.shared.App
 import io.github.immaghzbad.aetherst.shared.platform.Bridge
+import io.github.immaghzbad.aetherst.shared.platform.PickedTextFile
 
 class MainActivity : ComponentActivity() {
 
     private var pendingSaveContent: String? = null
     private var saveCallback: ((Boolean) -> Unit)? = null
     private var pickCallback: ((String?) -> Unit)? = null
+    private var pickMultipleCallback: ((List<PickedTextFile>) -> Unit)? = null
+
+    private fun readPickedUri(uri: android.net.Uri): PickedTextFile? {
+        var displayName = uri.lastPathSegment?.substringAfterLast('/')?.trim().orEmpty()
+        runCatching {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val colIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (colIdx >= 0) {
+                        val queried = cursor.getString(colIdx)?.trim().orEmpty()
+                        if (queried.isNotEmpty()) displayName = queried
+                    }
+                }
+            }
+        }
+        val content = runCatching {
+            contentResolver.openInputStream(uri)?.use { ins ->
+                val bytes = ins.readBytes()
+                if (bytes.size > 2 * 1024 * 1024) return@use null // guard against accidental huge binaries
+                String(bytes, Charsets.UTF_8).removePrefix("\uFEFF")
+            }
+        }.onFailure { e ->
+            io.github.immaghzbad.aetherst.shared.data.LogRepository.w("readPickedUri failed ($displayName): ${e.message}")
+        }.getOrNull() ?: return null
+        return PickedTextFile(name = displayName.ifBlank { "config.conf" }, content = content)
+    }
 
     private val saveLauncher = registerForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
         if (uri != null) {
@@ -39,18 +67,15 @@ class MainActivity : ComponentActivity() {
     }
 
     private val pickLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) {
-            try {
-                val content = contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
-                pickCallback?.invoke(content)
-            } catch (e: Exception) {
-                io.github.immaghzbad.aetherst.shared.data.LogRepository.w("pickLauncher failed: ${e.message}")
-                pickCallback?.invoke(null)
-            }
-        } else {
-            pickCallback?.invoke(null)
-        }
+        val content = if (uri != null) readPickedUri(uri)?.content else null
+        pickCallback?.invoke(content)
         pickCallback = null
+    }
+
+    private val pickMultipleLauncher = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        val picked = uris.mapNotNull { readPickedUri(it) }
+        pickMultipleCallback?.invoke(picked)
+        pickMultipleCallback = null
     }
 
     @SuppressLint("SourceLockedOrientationActivity")
@@ -65,7 +90,12 @@ class MainActivity : ComponentActivity() {
         
         Bridge.pickFile = { onResult ->
             pickCallback = onResult
-            pickLauncher.launch(arrayOf("application/json", "application/octet-stream", "*/*"))
+            pickLauncher.launch(arrayOf("*/*"))
+        }
+
+        Bridge.pickFiles = { onResult ->
+            pickMultipleCallback = onResult
+            pickMultipleLauncher.launch(arrayOf("*/*"))
         }
 
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
@@ -92,6 +122,7 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         saveCallback = null
         pickCallback = null
+        pickMultipleCallback = null
         pendingSaveContent = null
         super.onDestroy()
     }

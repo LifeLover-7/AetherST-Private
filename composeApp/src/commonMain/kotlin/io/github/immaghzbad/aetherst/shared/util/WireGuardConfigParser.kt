@@ -12,6 +12,7 @@ object WireGuardConfigParser {
      * addresses, AllowedIPs, DNS, PersistentKeepalive, and Endpoint.
      */
     fun parse(rawText: String, fileName: String? = null): CustomWireGuardConfig {
+        val cleanText = rawText.removePrefix("\uFEFF")
         var privateKey = ""
         val addressV4List = mutableListOf<String>()
         val addressV6List = mutableListOf<String>()
@@ -28,7 +29,7 @@ object WireGuardConfigParser {
         var currentSection = ""
         var extractedName = ""
 
-        val lines = rawText.lines()
+        val lines = cleanText.lines()
         for (rawLine in lines) {
             val trimmed = rawLine.trim()
 

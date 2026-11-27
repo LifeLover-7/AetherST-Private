@@ -249,10 +249,11 @@ private fun hasActiveNetworkInterface(): Boolean {
         val isUiOnly = oldConfig.copy(
             connectButtonStyle = effectiveNewConfig.connectButtonStyle,
             appLanguage = effectiveNewConfig.appLanguage,
-            ipInfoProvider = effectiveNewConfig.ipInfoProvider
+            ipInfoProvider = effectiveNewConfig.ipInfoProvider,
+            appTheme = effectiveNewConfig.appTheme
         ) == effectiveNewConfig
         val isBackgroundCustomWgSave = io.github.immaghzbad.aetherst.shared.net.ProtonConfigImportPolicy
-            .isBackgroundProtonSaveAllowed(oldConfig, effectiveNewConfig)
+            .isBackgroundCredentialOrProfileSaveAllowed(oldConfig, effectiveNewConfig)
         if (!isUiOnly && !isBackgroundCustomWgSave && !requireDisconnected()) return
         if (oldConfig.protocol == AetherProtocol.ZERO_TRUST && effectiveNewConfig.protocol != AetherProtocol.ZERO_TRUST) {
             _scrollToZeroTrust.value = false

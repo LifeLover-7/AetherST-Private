@@ -42,6 +42,8 @@ fun FirefoxVpnDialog(
     initialToken: String,
     initialCountry: String,
     initialPort: Int,
+    controlPlaneSocksHost: String = "127.0.0.1",
+    controlPlaneSocksPort: Int = 2020,
     onSave: (account: String, token: String, country: String, port: Int) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -79,7 +81,9 @@ fun FirefoxVpnDialog(
                 statusMessage = "در حال تبدیل نشست فایرفاکس به توکن ProxyPass..."
                 scope.launch {
                     val result = FirefoxVpnExitTunnel.exchangeSessionOrOAuthForProxyPass(
-                        rawTokenOrJson = rawSessionOrOAuth
+                        rawTokenOrJson = rawSessionOrOAuth,
+                        socksHost = controlPlaneSocksHost,
+                        socksPort = controlPlaneSocksPort
                     )
                     isSigningIn = false
                     result.onSuccess { fetchedToken ->
@@ -206,7 +210,9 @@ fun FirefoxVpnDialog(
                         scope.launch {
                             val result = FirefoxVpnExitTunnel.signInWithFirefoxAccount(
                                 email = account,
-                                password = password
+                                password = password,
+                                socksHost = controlPlaneSocksHost,
+                                socksPort = controlPlaneSocksPort
                             )
                             isSigningIn = false
                             result.onSuccess { fetchedToken ->
@@ -270,7 +276,9 @@ fun FirefoxVpnDialog(
                                 scope.launch {
                                     val res = FirefoxVpnExitTunnel.verifySessionEmailCodeAndFetchToken(
                                         sessionTokenHex = sess,
-                                        code = emailVerifyCode
+                                        code = emailVerifyCode,
+                                        socksHost = controlPlaneSocksHost,
+                                        socksPort = controlPlaneSocksPort
                                     )
                                     isSigningIn = false
                                     res.onSuccess { fetchedToken ->
@@ -330,7 +338,10 @@ fun FirefoxVpnDialog(
                             if (isFetchingServers) return@TextButton
                             isFetchingServers = true
                             scope.launch {
-                                val fetched = FirefoxVpnExitTunnel.fetchLiveServerOptions()
+                                val fetched = FirefoxVpnExitTunnel.fetchLiveServerOptions(
+                                    socksHost = controlPlaneSocksHost,
+                                    socksPort = controlPlaneSocksPort
+                                )
                                 serverOptions = fetched
                                 isFetchingServers = false
                                 val liveCount = (fetched.size - FirefoxVpnExitTunnel.BUILTIN_SERVER_OPTIONS.size).coerceAtLeast(0)

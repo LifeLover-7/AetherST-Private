@@ -168,7 +168,9 @@ class AetherVpnService : VpnService() {
         createNotificationChannel()
 
         val pm = getSystemService(POWER_SERVICE) as PowerManager
-        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AetherST:VpnWakeLock")
+        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AetherST:VpnWakeLock").apply {
+            setReferenceCounted(false)
+        }
 
         scope.launch {
             ConnectionController.status.collect { status ->
@@ -398,7 +400,7 @@ class AetherVpnService : VpnService() {
                 id
             }
 
-            runCatching { wakeLock?.acquire(4 * 60 * 60 * 1000L) }
+            runCatching { if (wakeLock?.isHeld != true) wakeLock?.acquire(4 * 60 * 60 * 1000L) }
 
             try {
                 val config = AetherConfigRepository.getInstance(getSettings(PlatformContext(this@AetherVpnService))).config.value
@@ -500,9 +502,9 @@ class AetherVpnService : VpnService() {
                         settings = hevSettings,
                         udpMode = if (
                             ActiveProxyProvider.psiphonProxyUrl != null ||
-                            config.chainProvider == ChainProvider.PSIPHON ||
-                            config.exitNodeMode == ExitNodeMode.PSIPHON_POOL ||
-                            config.chainProvider == ChainProvider.TOR
+                            ActiveProxyProvider.torProxyUrl != null ||
+                            config.isPsiphonActive() ||
+                            config.isTorActive()
                         ) "off" else "udp"
                     ) == true
                     if (!ok) throw IllegalStateException("HEV engine failed to start mtu=$effectiveMtu")
@@ -915,9 +917,9 @@ class AetherVpnService : VpnService() {
                                     settings = hevSettings,
                                     udpMode = if (
                                         ActiveProxyProvider.psiphonProxyUrl != null ||
-                                        cfg.chainProvider == ChainProvider.PSIPHON ||
-                                        cfg.exitNodeMode == ExitNodeMode.PSIPHON_POOL ||
-                                        cfg.chainProvider == ChainProvider.TOR
+                                        ActiveProxyProvider.torProxyUrl != null ||
+                                        cfg.isPsiphonActive() ||
+                                        cfg.isTorActive()
                                     ) "off" else "udp"
                                 )
                                 stateMutex.withLock {

@@ -2,6 +2,7 @@
 package io.github.immaghzbad.aetherst.shared.data
 
 import io.github.immaghzbad.aetherst.platform.PlatformContext
+import io.github.immaghzbad.aetherst.platform.getSettings
 import io.github.immaghzbad.aetherst.platform.getSystemUtils
 import io.github.immaghzbad.aetherst.shared.core.NetworkClient
 import io.github.immaghzbad.aetherst.shared.model.*
@@ -415,21 +416,58 @@ object AutoDetectRepository {
     }
 
     private suspend fun probeAllProtocols(context: PlatformContext): List<ProtocolProbeResult> {
-        val protocols = listOf(AetherProtocol.MASQUE, AetherProtocol.WG, AetherProtocol.GOOL)
+        val currentConfig = runCatching {
+            AetherConfigRepository.getInstance(getSettings(context)).config.value
+        }.getOrDefault(AetherConfig())
+        val descriptors = ProtocolRegistry.discoverPrimaryProtocols()
         val results = mutableListOf<ProtocolProbeResult>()
-        for ((index, protocol) in protocols.withIndex()) {
+        val totalCount = descriptors.size.coerceAtLeast(1)
+        for ((index, descriptor) in descriptors.withIndex()) {
+            val protocol = descriptor.protocol
+            val startPct = 20 + ((index * 30) / totalCount)
+            val endPct = 20 + (((index + 1) * 30) / totalCount)
             updateState(
                 _state.value.copy(
-                    protocolResults = results + ProtocolProbeResult(protocol, ProbeStatus.RUNNING),
-                    currentStep = "Measuring ${protocol.displayName} latency...",
-                    progressPercent = 20 + (index * 10)
+                    protocolResults = results + ProtocolProbeResult(
+                        protocol = protocol,
+                        status = ProbeStatus.RUNNING,
+                        stage = ProtocolProbeStage.UNREACHABLE
+                    ),
+                    currentStep = "Measuring ${descriptor.displayName} latency...",
+                    progressPercent = startPct
                 )
             )
-            val result = withTimeoutOrNull(12000.milliseconds) { probeProtocol(protocol, context) }
-                ?: ProtocolProbeResult(protocol, ProbeStatus.FAILED, -1, "Timeout on weak network")
+            val result = if (!descriptor.isConfigAvailable(currentConfig)) {
+                ProtocolProbeResult(
+                    protocol = protocol,
+                    status = ProbeStatus.SKIPPED,
+                    latencyMs = -1L,
+                    error = if (descriptor.requiresManualConfig) {
+                        "${descriptor.displayName} requires manual configuration"
+                    } else {
+                        "${descriptor.displayName} configuration unavailable"
+                    },
+                    configAvailable = false,
+                    reachable = false,
+                    e2eVerified = false,
+                    stage = ProtocolProbeStage.UNAVAILABLE_CONFIG
+                )
+            } else {
+                withTimeoutOrNull(12000.milliseconds) { probeProtocol(protocol, context) }
+                    ?: ProtocolProbeResult(
+                        protocol = protocol,
+                        status = ProbeStatus.FAILED,
+                        latencyMs = -1L,
+                        error = "Timeout on weak network",
+                        configAvailable = true,
+                        reachable = false,
+                        e2eVerified = false,
+                        stage = ProtocolProbeStage.UNREACHABLE
+                    )
+            }
             results.add(result)
-            updateState(_state.value.copy(protocolResults = results.toList(), progressPercent = 20 + (index + 1) * 10))
-            delay(120.milliseconds)
+            updateState(_state.value.copy(protocolResults = results.toList(), progressPercent = endPct))
+            delay(100.milliseconds)
         }
         return results
     }
@@ -441,12 +479,21 @@ object AutoDetectRepository {
                     AetherProtocol.MASQUE -> probeMasque(context)
                     AetherProtocol.WG -> probeWireGuard(context)
                     AetherProtocol.GOOL -> probeGool(context)
-                    AetherProtocol.MIM -> probeMasque(context)
-                    AetherProtocol.ZERO_TRUST -> ProtocolProbeResult(protocol, ProbeStatus.SKIPPED, -1, "Zero Trust requires manual configuration")
+                    AetherProtocol.MIM -> probeMim(context)
+                    AetherProtocol.ZERO_TRUST -> probeZeroTrust(context)
                 }
             } catch (e: CancellationException) { throw e } catch (e: Exception) {
                 LogRepository.w("Protocol probe failed for ${protocol.name}: ${e.message}", "AutoDetect")
-                ProtocolProbeResult(protocol, ProbeStatus.FAILED, -1, e.message)
+                ProtocolProbeResult(
+                    protocol = protocol,
+                    status = ProbeStatus.FAILED,
+                    latencyMs = -1L,
+                    error = e.message,
+                    configAvailable = true,
+                    reachable = false,
+                    e2eVerified = false,
+                    stage = ProtocolProbeStage.UNREACHABLE
+                )
             }
         }
     }
@@ -459,22 +506,147 @@ object AutoDetectRepository {
             val tcpFallback = if (tcpMedianCc < 0) measureTcpLatency(TCP_TARGET_HOST, 443, 1) else emptyList()
             val tcpMedian = if (tcpMedianCc > 0) tcpMedianCc else medianLatency(tcpFallback)
             val icmp = if (tcpMedian < 0) measureIcmpLatency(context) else -1L
-            if (tcpMedian < 0 && icmp < 0) {
-                updateState(_state.value.copy(currentStep = "MASQUE: HTTPS probe..."))
-                val httpsSamples = measureHttpsLatency(1)
-                val httpsMedian = medianLatency(httpsSamples)
-                return@withContext if (httpsMedian > 0) ProtocolProbeResult(AetherProtocol.MASQUE, ProbeStatus.SUCCESS, httpsMedian) else ProtocolProbeResult(AetherProtocol.MASQUE, ProbeStatus.FAILED, -1, "Network unreachable")
-            }
             updateState(_state.value.copy(currentStep = "MASQUE: HTTPS latency..."))
             val httpsSamples = measureHttpsLatency(1)
             val httpsMedian = medianLatency(httpsSamples)
-            if (httpsMedian > 0) {
-                val best = if (tcpMedian > 0) minOf(tcpMedian, httpsMedian) else httpsMedian
-                ProtocolProbeResult(AetherProtocol.MASQUE, ProbeStatus.SUCCESS, best)
-            } else if (tcpMedian > 0) {
-                ProtocolProbeResult(AetherProtocol.MASQUE, ProbeStatus.SUCCESS, tcpMedian)
-            } else {
-                ProtocolProbeResult(AetherProtocol.MASQUE, ProbeStatus.FAILED, -1, "TCP reachable but no internet access (captive portal or restricted network)")
+            when {
+                httpsMedian > 0 -> {
+                    val best = if (tcpMedian > 0) minOf(tcpMedian, httpsMedian) else httpsMedian
+                    ProtocolProbeResult(
+                        protocol = AetherProtocol.MASQUE,
+                        status = ProbeStatus.SUCCESS,
+                        latencyMs = best,
+                        configAvailable = true,
+                        reachable = true,
+                        e2eVerified = true,
+                        stage = ProtocolProbeStage.E2E_VERIFIED
+                    )
+                }
+                tcpMedian > 0 || icmp > 0 -> ProtocolProbeResult(
+                    protocol = AetherProtocol.MASQUE,
+                    status = ProbeStatus.FAILED,
+                    latencyMs = if (tcpMedian > 0) tcpMedian else icmp,
+                    error = "Transport reachable only (HTTPS check failed)",
+                    configAvailable = true,
+                    reachable = true,
+                    e2eVerified = false,
+                    stage = ProtocolProbeStage.TRANSPORT_REACHABLE
+                )
+                else -> ProtocolProbeResult(
+                    protocol = AetherProtocol.MASQUE,
+                    status = ProbeStatus.FAILED,
+                    latencyMs = -1L,
+                    error = "Network unreachable",
+                    configAvailable = true,
+                    reachable = false,
+                    e2eVerified = false,
+                    stage = ProtocolProbeStage.UNREACHABLE
+                )
+            }
+        }
+    }
+
+    private suspend fun probeMim(context: PlatformContext): ProtocolProbeResult {
+        return withContext(Dispatchers.Default) {
+            updateState(_state.value.copy(currentStep = "MIM: TCP/QUIC probe..."))
+            val udpSamples = measureUdpDnsLatency(UDP_TARGET_HOST, UDP_TARGET_PORT, 1)
+            val tcpSamplesCc = measureTcpLatency(CONNECTIVITY_CHECK_HOST, CONNECTIVITY_CHECK_PORT, 1)
+            val tcpMedian = medianLatency(tcpSamplesCc).let { if (it < 0) medianLatency(measureTcpLatency(TCP_TARGET_HOST, 443, 1)) else it }
+            updateState(_state.value.copy(currentStep = "MIM: HTTPS probe..."))
+            val httpsSamples = measureHttpsLatency(1)
+            val httpsMedian = medianLatency(httpsSamples)
+            val udpOk = udpSamples.isNotEmpty()
+            when {
+                httpsMedian > 0 && udpOk -> ProtocolProbeResult(
+                    protocol = AetherProtocol.MIM,
+                    status = ProbeStatus.SUCCESS,
+                    latencyMs = minOf(httpsMedian, medianLatency(udpSamples)),
+                    configAvailable = true,
+                    reachable = true,
+                    e2eVerified = true,
+                    stage = ProtocolProbeStage.E2E_VERIFIED
+                )
+                httpsMedian > 0 -> ProtocolProbeResult(
+                    protocol = AetherProtocol.MIM,
+                    status = ProbeStatus.SUCCESS,
+                    latencyMs = httpsMedian + 25L,
+                    configAvailable = true,
+                    reachable = true,
+                    e2eVerified = true,
+                    stage = ProtocolProbeStage.E2E_VERIFIED
+                )
+                tcpMedian > 0 -> ProtocolProbeResult(
+                    protocol = AetherProtocol.MIM,
+                    status = ProbeStatus.FAILED,
+                    latencyMs = tcpMedian,
+                    error = "Transport reachable only (HTTPS check failed)",
+                    configAvailable = true,
+                    reachable = true,
+                    e2eVerified = false,
+                    stage = ProtocolProbeStage.TRANSPORT_REACHABLE
+                )
+                else -> ProtocolProbeResult(
+                    protocol = AetherProtocol.MIM,
+                    status = ProbeStatus.FAILED,
+                    latencyMs = -1L,
+                    error = "Network unreachable",
+                    configAvailable = true,
+                    reachable = false,
+                    e2eVerified = false,
+                    stage = ProtocolProbeStage.UNREACHABLE
+                )
+            }
+        }
+    }
+
+    private suspend fun probeZeroTrust(context: PlatformContext): ProtocolProbeResult {
+        return withContext(Dispatchers.Default) {
+            updateState(_state.value.copy(currentStep = "Zero Trust: Endpoint probe..."))
+            val udpSamples = measureUdpDnsLatency(UDP_TARGET_HOST, UDP_TARGET_PORT, 1)
+            val tcpSamplesCc = measureTcpLatency(CONNECTIVITY_CHECK_HOST, CONNECTIVITY_CHECK_PORT, 1)
+            val tcpMedian = medianLatency(tcpSamplesCc).let { if (it < 0) medianLatency(measureTcpLatency(TCP_TARGET_HOST, 443, 1)) else it }
+            val httpsSamples = measureHttpsLatency(1)
+            val httpsMedian = medianLatency(httpsSamples)
+            val udpOk = udpSamples.isNotEmpty()
+            when {
+                httpsMedian > 0 && udpOk -> ProtocolProbeResult(
+                    protocol = AetherProtocol.ZERO_TRUST,
+                    status = ProbeStatus.SUCCESS,
+                    latencyMs = minOf(httpsMedian, medianLatency(udpSamples)),
+                    configAvailable = true,
+                    reachable = true,
+                    e2eVerified = true,
+                    stage = ProtocolProbeStage.E2E_VERIFIED
+                )
+                httpsMedian > 0 -> ProtocolProbeResult(
+                    protocol = AetherProtocol.ZERO_TRUST,
+                    status = ProbeStatus.SUCCESS,
+                    latencyMs = httpsMedian + 20L,
+                    configAvailable = true,
+                    reachable = true,
+                    e2eVerified = true,
+                    stage = ProtocolProbeStage.E2E_VERIFIED
+                )
+                tcpMedian > 0 -> ProtocolProbeResult(
+                    protocol = AetherProtocol.ZERO_TRUST,
+                    status = ProbeStatus.FAILED,
+                    latencyMs = tcpMedian,
+                    error = "Transport reachable only (HTTPS check failed)",
+                    configAvailable = true,
+                    reachable = true,
+                    e2eVerified = false,
+                    stage = ProtocolProbeStage.TRANSPORT_REACHABLE
+                )
+                else -> ProtocolProbeResult(
+                    protocol = AetherProtocol.ZERO_TRUST,
+                    status = ProbeStatus.FAILED,
+                    latencyMs = -1L,
+                    error = "Network unreachable",
+                    configAvailable = true,
+                    reachable = false,
+                    e2eVerified = false,
+                    stage = ProtocolProbeStage.UNREACHABLE
+                )
             }
         }
     }
@@ -490,10 +662,35 @@ object AutoDetectRepository {
             val httpsMedian = medianLatency(httpsSamples)
             val udpOk = udpSamples.isNotEmpty()
             when {
-                httpsMedian > 0 && udpOk -> ProtocolProbeResult(AetherProtocol.WG, ProbeStatus.SUCCESS, minOf(httpsMedian, medianLatency(udpSamples)))
-                httpsMedian > 0 && !udpOk -> ProtocolProbeResult(AetherProtocol.WG, ProbeStatus.SUCCESS, httpsMedian + 40)
-                tcpMedian > 0 -> ProtocolProbeResult(AetherProtocol.WG, ProbeStatus.FAILED, -1, "UDP blocked - WireGuard requires UDP")
-                else -> ProtocolProbeResult(AetherProtocol.WG, ProbeStatus.FAILED, -1, "Network unreachable")
+                httpsMedian > 0 && udpOk -> ProtocolProbeResult(
+                    protocol = AetherProtocol.WG,
+                    status = ProbeStatus.SUCCESS,
+                    latencyMs = minOf(httpsMedian, medianLatency(udpSamples)),
+                    configAvailable = true,
+                    reachable = true,
+                    e2eVerified = true,
+                    stage = ProtocolProbeStage.E2E_VERIFIED
+                )
+                httpsMedian > 0 || tcpMedian > 0 -> ProtocolProbeResult(
+                    protocol = AetherProtocol.WG,
+                    status = ProbeStatus.FAILED,
+                    latencyMs = if (tcpMedian > 0) tcpMedian else httpsMedian,
+                    error = "UDP blocked - WireGuard requires UDP",
+                    configAvailable = true,
+                    reachable = true,
+                    e2eVerified = false,
+                    stage = ProtocolProbeStage.TRANSPORT_REACHABLE
+                )
+                else -> ProtocolProbeResult(
+                    protocol = AetherProtocol.WG,
+                    status = ProbeStatus.FAILED,
+                    latencyMs = -1L,
+                    error = "Network unreachable",
+                    configAvailable = true,
+                    reachable = false,
+                    e2eVerified = false,
+                    stage = ProtocolProbeStage.UNREACHABLE
+                )
             }
         }
     }
@@ -509,10 +706,35 @@ object AutoDetectRepository {
             val httpsMedian = medianLatency(httpsSamples)
             val udpOk = udpSamples.isNotEmpty()
             when {
-                httpsMedian > 0 && udpOk -> ProtocolProbeResult(AetherProtocol.GOOL, ProbeStatus.SUCCESS, (minOf(httpsMedian, medianLatency(udpSamples)) * 1.12).toLong())
-                httpsMedian > 0 && !udpOk -> ProtocolProbeResult(AetherProtocol.GOOL, ProbeStatus.FAILED, -1, "UDP blocked - Gool requires UDP")
-                tcpMedian > 0 -> ProtocolProbeResult(AetherProtocol.GOOL, ProbeStatus.FAILED, -1, "UDP blocked - Gool requires UDP")
-                else -> ProtocolProbeResult(AetherProtocol.GOOL, ProbeStatus.FAILED, -1, "Network unreachable")
+                httpsMedian > 0 && udpOk -> ProtocolProbeResult(
+                    protocol = AetherProtocol.GOOL,
+                    status = ProbeStatus.SUCCESS,
+                    latencyMs = (minOf(httpsMedian, medianLatency(udpSamples)) * 1.12).toLong(),
+                    configAvailable = true,
+                    reachable = true,
+                    e2eVerified = true,
+                    stage = ProtocolProbeStage.E2E_VERIFIED
+                )
+                httpsMedian > 0 || tcpMedian > 0 -> ProtocolProbeResult(
+                    protocol = AetherProtocol.GOOL,
+                    status = ProbeStatus.FAILED,
+                    latencyMs = if (tcpMedian > 0) tcpMedian else httpsMedian,
+                    error = "UDP blocked - Gool requires UDP",
+                    configAvailable = true,
+                    reachable = true,
+                    e2eVerified = false,
+                    stage = ProtocolProbeStage.TRANSPORT_REACHABLE
+                )
+                else -> ProtocolProbeResult(
+                    protocol = AetherProtocol.GOOL,
+                    status = ProbeStatus.FAILED,
+                    latencyMs = -1L,
+                    error = "Network unreachable",
+                    configAvailable = true,
+                    reachable = false,
+                    e2eVerified = false,
+                    stage = ProtocolProbeStage.UNREACHABLE
+                )
             }
         }
     }
@@ -609,10 +831,13 @@ object AutoDetectRepository {
         scanModeResults: List<ScanModeProbeResult>,
         fingerprint: NetworkFingerprint
     ): AutoDetectResult {
-        val successfulProtocols = protocolResults.filter { it.status == ProbeStatus.SUCCESS }
+        val e2eProtocols = protocolResults.filter { it.status == ProbeStatus.SUCCESS && it.e2eVerified }
+        val successfulProtocols = e2eProtocols.ifEmpty { protocolResults.filter { it.status == ProbeStatus.SUCCESS } }
         val recommendedProtocol = if (successfulProtocols.isNotEmpty()) {
             if (fingerprint.supportsDPI) {
-                successfulProtocols.filter { it.protocol == AetherProtocol.MASQUE || it.protocol == AetherProtocol.GOOL }.minByOrNull { it.latencyMs }?.protocol ?: successfulProtocols.minByOrNull { it.latencyMs }!!.protocol
+                successfulProtocols.filter {
+                    it.protocol == AetherProtocol.MASQUE || it.protocol == AetherProtocol.MIM || it.protocol == AetherProtocol.GOOL
+                }.minByOrNull { it.latencyMs }?.protocol ?: successfulProtocols.minByOrNull { it.latencyMs }!!.protocol
             } else {
                 successfulProtocols.minByOrNull { it.latencyMs }!!.protocol
             }

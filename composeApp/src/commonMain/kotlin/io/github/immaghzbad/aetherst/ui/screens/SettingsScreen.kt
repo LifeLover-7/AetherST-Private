@@ -53,6 +53,7 @@ import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.VpnKey
 import androidx.compose.material.icons.filled.NetworkCheck
 import androidx.compose.material.icons.filled.Numbers
 import androidx.compose.material.icons.filled.Palette
@@ -249,13 +250,15 @@ fun SettingsScreen(
                 Text(strings.SETTINGS_SUBTITLE, color = IosSecondaryLabel, fontSize = 12.sp)
             }
         }
-        item(key = "tools") {
+        item(key = "tools_top") {
             IosGroupCard {
-                Column {
-                    IosActionRow(icon = Icons.Default.Speed, iconBg = AppPalette.statusScanning, title = strings.SPEED_TEST_TITLE, subtitle = strings.SPEED_TEST_SUBTITLE, onClick = onOpenSpeedTest)
-                    HorizontalDivider(color = IosDividerColor, thickness = 0.5.dp)
-                    IosActionRow(icon = Icons.Default.Radar, iconBg = AppPalette.accent, title = strings.AUTO_DETECT_TITLE, subtitle = strings.AUTO_DETECT_SUBTITLE, onClick = onOpenAutoDetect)
-                }
+                IosActionRow(
+                    icon = Icons.Default.Radar,
+                    iconBg = AppPalette.accent,
+                    title = strings.AUTO_DETECT_TITLE,
+                    subtitle = strings.AUTO_DETECT_SUBTITLE,
+                    onClick = onOpenAutoDetect
+                )
             }
         }
         item(key = "connection") { CategoryCard(icon = Icons.Default.VpnLock, iconBg = AppPalette.statusConnected, title = strings.CAT_CONNECTION_TUNNELING, subtitle = strings.CAT_CONNECTION_TUNNELING_SUB, onClick = { setPage(SettingsPage.CONNECTION) }) }
@@ -266,6 +269,28 @@ fun SettingsScreen(
         item(key = "security") { CategoryCard(icon = Icons.Default.Lock, iconBg = AppPalette.statusError, title = strings.CAT_SECURITY_RELIABILITY, subtitle = strings.CAT_SECURITY_RELIABILITY_SUB, onClick = { setPage(SettingsPage.SECURITY) }) }
         item(key = "system") { CategoryCard(icon = Icons.Default.PhoneAndroid, iconBg = AppPalette.accentVariant, title = strings.CAT_GENERAL_BACKUP, subtitle = strings.CAT_GENERAL_BACKUP_SUB, onClick = { setPage(SettingsPage.SYSTEM) }) }
         item(key = "advanced") { CategoryCard(icon = Icons.Default.Tune, iconBg = AppPalette.textSecondary, title = strings.CAT_ADVANCED_CORE, subtitle = strings.CAT_ADVANCED_CORE_SUB, onClick = { setPage(SettingsPage.ADVANCED) }) }
+        item(key = "speed_tools") {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = strings.CAT_NETWORK_TOOLS,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = IosSecondaryLabel,
+                    fontSize = 11.sp,
+                    letterSpacing = 0.5.sp,
+                    modifier = Modifier.padding(start = 8.dp, top = 4.dp)
+                )
+                IosGroupCard {
+                    IosActionRow(
+                        icon = Icons.Default.Speed,
+                        iconBg = AppPalette.statusScanning,
+                        title = strings.SPEED_TEST_TITLE,
+                        subtitle = strings.SPEED_TEST_SUBTITLE,
+                        onClick = onOpenSpeedTest
+                    )
+                }
+            }
+        }
         item(key = "footer") { Spacer(modifier = Modifier.height(16.dp)) }
     }
 }
@@ -642,6 +667,22 @@ private fun ConnectionPage(
                     )
                 }
 
+                if (config.exitNodeMode != ExitNodeMode.FIREFOX_VPN) {
+                    AppDivider()
+                    val ffStatusSub = if (config.firefoxVpnToken.isNotBlank()) {
+                        "${config.firefoxVpnCountry.ifBlank { "de" }.uppercase()} • ${strings.FIREFOX_MANAGE_SUBTITLE}"
+                    } else {
+                        strings.FIREFOX_MANAGE_SUBTITLE
+                    }
+                    IosActionRow(
+                        icon = Icons.Default.VpnKey,
+                        iconBg = Color(0xFFFF944D),
+                        title = strings.FIREFOX_MANAGE_TITLE,
+                        subtitle = ffStatusSub,
+                        onClick = { showFirefoxVpnDialog = true }
+                    )
+                }
+
                 if (isAndroid) {
                     AppDivider()
                     IosSwitchRow(icon = Icons.Default.Share, iconBg = AppPalette.accentVariantAlt, title = strings.SHARE_HOTSPOT, subtitle = strings.SHARE_HOTSPOT_SUB, checked = config.shareHotspot, onCheckedChange = { onUpdateConfig(config.copy(shareHotspot = it)) }, testTag = "switch_share_hotspot")
@@ -651,13 +692,19 @@ private fun ConnectionPage(
         }
     }
 
+    val controlPlaneSocksPort = remember(config, connectionStatus) {
+        io.github.immaghzbad.aetherst.shared.net.LocalHttpToSocks5Bridge.resolveControlPlaneSocksPort(config)
+    }
+
     if (showCustomWgDialog) {
         CustomWireGuardDialog(
             initialConfig = config.customWgConfig,
             profiles = config.customWgProfiles,
             autoSelect = config.customWgAutoSelect,
+            initialSortOrder = config.customWgSortOrder,
+            initialFavoritesOnly = config.customWgFavoritesOnly,
             connectionStatus = connectionStatus,
-            preferredSocksPort = config.socksPort.toIntOrNull() ?: 2020,
+            preferredSocksPort = controlPlaneSocksPort,
             onSave = { updatedWg ->
                 onUpdateConfig(config.copy(customWgConfig = updatedWg))
             },
@@ -667,6 +714,17 @@ private fun ConnectionPage(
                         customWgConfig = updatedWg,
                         customWgProfiles = updatedProfiles,
                         customWgAutoSelect = updatedAutoSelect
+                    )
+                )
+            },
+            onSaveAllWithPrefs = { updatedWg, updatedProfiles, updatedAutoSelect, sortOrder, favoritesOnly ->
+                onUpdateConfig(
+                    config.copy(
+                        customWgConfig = updatedWg,
+                        customWgProfiles = updatedProfiles,
+                        customWgAutoSelect = updatedAutoSelect,
+                        customWgSortOrder = sortOrder,
+                        customWgFavoritesOnly = favoritesOnly
                     )
                 )
             },
@@ -701,6 +759,7 @@ private fun ConnectionPage(
             initialToken = config.firefoxVpnToken,
             initialCountry = config.firefoxVpnCountry,
             initialPort = config.firefoxVpnPort,
+            controlPlaneSocksPort = controlPlaneSocksPort,
             onSave = { account, token, country, port ->
                 onUpdateConfig(
                     config.copy(

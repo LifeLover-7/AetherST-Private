@@ -9,6 +9,7 @@ import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.Socket
 import java.util.concurrent.TimeUnit
+import io.github.immaghzbad.aetherst.shared.core.NetworkClient
 import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -35,7 +36,7 @@ object PingRepository {
                 runCatching { existing.dispatcher.executorService.shutdown() }
             }
             val proxy = if (useProxy) Proxy(Proxy.Type.SOCKS, InetSocketAddress(socksHost, socksPort)) else Proxy.NO_PROXY
-            val created = OkHttpClient.Builder()
+            val created = NetworkClient.instance.newBuilder()
                 .proxy(proxy)
                 .connectTimeout(HTTP_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
                 .readTimeout(HTTP_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
@@ -43,7 +44,6 @@ object PingRepository {
                 .retryOnConnectionFailure(false)
                 .followRedirects(false)
                 .followSslRedirects(false)
-                .connectionPool(ConnectionPool(2, 45, TimeUnit.SECONDS))
                 .build()
             cachedClient = created
             cachedClientKey = key

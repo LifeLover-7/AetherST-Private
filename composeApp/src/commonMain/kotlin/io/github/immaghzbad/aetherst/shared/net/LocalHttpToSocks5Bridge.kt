@@ -261,6 +261,32 @@ class LocalHttpToSocks5Bridge(
             }.coerceIn(1, 65535)
         }
 
+        /**
+         * Resolves a control-plane SOCKS5 proxy port for account login, server-list fetch, and WebView portals.
+         * Prefers the active local unified/exit SOCKS5 listener when running; falls back to primary Layer-1 port
+         * when a secondary exit node is unauthenticated or not yet started.
+         */
+        fun resolveControlPlaneSocksPort(
+            config: io.github.immaghzbad.aetherst.shared.model.AetherConfig,
+            isDesktopPlatform: Boolean = io.github.immaghzbad.aetherst.platform.isDesktop
+        ): Int {
+            val primaryPort = config.socksPort.toIntOrNull()?.takeIf { it in 1..65535 } ?: 2020
+            if (isDesktopPlatform) {
+                return primaryPort
+            }
+            return when (config.exitNodeMode) {
+                ExitNodeMode.FIREFOX_VPN -> ActiveProxyProvider.firefoxVpnPort ?: primaryPort
+                ExitNodeMode.CUSTOM_WG -> ActiveProxyProvider.customWgPort ?: primaryPort
+                ExitNodeMode.CUSTOM_SOCKS5 -> 10806
+                ExitNodeMode.PSIPHON_POOL -> parseUrlPort(ActiveProxyProvider.psiphonProxyUrl) ?: primaryPort
+                ExitNodeMode.DIRECT -> {
+                    parseUrlPort(ActiveProxyProvider.psiphonProxyUrl)
+                        ?: parseUrlPort(ActiveProxyProvider.torProxyUrl)
+                        ?: primaryPort
+                }
+            }.coerceIn(1, 65535)
+        }
+
         private fun parseUrlPort(url: String?): Int? {
             val clean = url?.trim()?.takeIf { it.isNotEmpty() } ?: return null
             val body = clean.substringAfter("://")

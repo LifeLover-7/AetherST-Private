@@ -86,6 +86,7 @@ import io.github.immaghzbad.aetherst.shared.model.MtuProbeResult
 import io.github.immaghzbad.aetherst.shared.model.NoiseProbeResult
 import io.github.immaghzbad.aetherst.shared.model.ProbeStatus
 import io.github.immaghzbad.aetherst.shared.model.ProtocolProbeResult
+import io.github.immaghzbad.aetherst.shared.model.ProtocolProbeStage
 import io.github.immaghzbad.aetherst.shared.model.ScanModeProbeResult
 import io.github.immaghzbad.aetherst.shared.ui.theme.AppPalette
 
@@ -557,15 +558,50 @@ private fun ProtocolProbeRow(result: ProtocolProbeResult, scaleFactor: Float) {
                 )
                 Spacer(modifier = Modifier.width((12 * scaleFactor).dp))
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = result.protocol.displayName,
-                        color = Color.White,
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = (14 * scaleFactor).sp,
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy((6 * scaleFactor).dp)
+                    ) {
+                        Text(
+                            text = result.protocol.displayName,
+                            color = Color.White,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = (14 * scaleFactor).sp,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                        )
+                        if (result.status != ProbeStatus.IDLE && result.status != ProbeStatus.RUNNING) {
+                            val stageText = when (result.stage) {
+                                ProtocolProbeStage.E2E_VERIFIED -> strings.AD_STAGE_E2E_VERIFIED
+                                ProtocolProbeStage.TUNNEL_READY -> strings.AD_STAGE_TUNNEL_READY
+                                ProtocolProbeStage.HANDSHAKE_OK -> strings.AD_STAGE_HANDSHAKE_OK
+                                ProtocolProbeStage.TRANSPORT_REACHABLE -> strings.AD_STAGE_REACHABLE_ONLY
+                                ProtocolProbeStage.UNAVAILABLE_CONFIG -> strings.AD_STAGE_CONFIG_NEEDED
+                                ProtocolProbeStage.UNREACHABLE -> strings.AD_STAGE_UNREACHABLE
+                            }
+                            val stageColor = when (result.stage) {
+                                ProtocolProbeStage.E2E_VERIFIED -> IosActiveGreen
+                                ProtocolProbeStage.TUNNEL_READY,
+                                ProtocolProbeStage.HANDSHAKE_OK,
+                                ProtocolProbeStage.TRANSPORT_REACHABLE -> IosAmber
+                                ProtocolProbeStage.UNAVAILABLE_CONFIG -> IosSecondaryLabel
+                                ProtocolProbeStage.UNREACHABLE -> IosErrorRed
+                            }
+                            Text(
+                                text = stageText,
+                                color = stageColor,
+                                fontSize = (10 * scaleFactor).sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(stageColor.copy(alpha = 0.14f))
+                                    .padding(horizontal = (6 * scaleFactor).dp, vertical = (2 * scaleFactor).dp),
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
                     when (result.status) {
                         ProbeStatus.SUCCESS -> Text(
                             text = strings.AUTODETECT_RTT.format(result.latencyMs, result.latencyMs),

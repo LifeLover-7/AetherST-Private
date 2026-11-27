@@ -252,6 +252,32 @@ fun main(args: Array<String> = emptyArray()) {
         }
     } catch (_: Throwable) {}
 
+    io.github.immaghzbad.aetherst.shared.platform.Bridge.pickFiles = { onResult ->
+        SwingUtilities.invokeLater {
+            val picked = mutableListOf<io.github.immaghzbad.aetherst.shared.platform.PickedTextFile>()
+            try {
+                val chooser = javax.swing.JFileChooser().apply {
+                    isMultiSelectionEnabled = true
+                    dialogTitle = "Select WireGuard Config (.conf)"
+                    isAcceptAllFileFilterUsed = true
+                    fileFilter = javax.swing.filechooser.FileNameExtensionFilter("WireGuard Config (*.conf, *.wg, *.txt)", "conf", "wg", "txt")
+                }
+                if (chooser.showOpenDialog(null) == javax.swing.JFileChooser.APPROVE_OPTION) {
+                    val files = chooser.selectedFiles.takeIf { it.isNotEmpty() }
+                        ?: chooser.selectedFile?.let { arrayOf(it) }
+                        ?: emptyArray()
+                    for (selectedFile in files) {
+                        if (selectedFile.exists() && selectedFile.canRead() && selectedFile.length() <= 2 * 1024 * 1024) {
+                            val txt = selectedFile.readText(Charsets.UTF_8).removePrefix("\uFEFF")
+                            picked.add(io.github.immaghzbad.aetherst.shared.platform.PickedTextFile(selectedFile.name, txt))
+                        }
+                    }
+                }
+            } catch (_: Throwable) {}
+            onResult(picked)
+        }
+    }
+
     io.github.immaghzbad.aetherst.shared.platform.Bridge.pickFile = { onResult ->
         SwingUtilities.invokeLater {
             var handled = false

@@ -90,6 +90,13 @@ actual object ConnectionController {
         private var statusJob: Job? = null
         private var watchdogJob: Job? = null
         private var reconnectJob: Job? = null
+        private val activeAttemptId = java.util.concurrent.atomic.AtomicLong(0L)
+
+        private fun ensureAttemptActive(attemptId: Long) {
+            if (isUserInitiatedStop || activeAttemptId.get() != attemptId) {
+                throw CancellationException("Obsolete connection attempt cancelled")
+            }
+        }
 
         init {
             scope.launch {
@@ -120,6 +127,7 @@ actual object ConnectionController {
 
                     isUserInitiatedStop = false
                     _lastError.value = null
+                    val attemptId = activeAttemptId.incrementAndGet()
                     watchdogJob?.cancel()
                     watchdogJob = null
                     reconnectJob?.cancel()
@@ -129,23 +137,25 @@ actual object ConnectionController {
 
                     connectJob = scope.launch {
                         try {
-                            doStart()
+                            doStart(attemptId)
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Throwable) {
-                            val msg = e.message ?: e.javaClass.simpleName
-                            _lastError.value = msg
-                            LogRepository.e("[Controller] Connection error: $msg")
-                            doStop(clearKillSwitch = true)
-                            _status.value = ConnectionStatus.ERROR
+                            if (activeAttemptId.get() == attemptId && !isUserInitiatedStop) {
+                                val msg = e.message ?: e.javaClass.simpleName
+                                _lastError.value = msg
+                                LogRepository.e("[Controller] Connection error: $msg")
+                                doStop(clearKillSwitch = true)
+                                _status.value = ConnectionStatus.ERROR
+                            }
                         }
                     }
                 }
             }
         }
 
-        private suspend fun doStart() {
-            LogRepository.i("[Controller] Initializing Aether Layer-1 core connection process...", "AetherSystem")
+        private suspend fun doStart(attemptId: Long) {
+            LogRepository.i("[Controller] Initializing Aether Layer-1 core connection process (attempt=$attemptId)...", "AetherSystem")
             activeTargetPort = -1
             IpInfoRepository.reset()
             val rawConfig = AetherConfigRepository.getInstance(getSettings(context)).config.value.effectiveZeroTrustConfig()
@@ -178,11 +188,30 @@ actual object ConnectionController {
                 }
             }
 
-            if (!canReachGatewayOrInternet()) {
+            // Execute safe, independent pre-flight checks & preparation concurrently
+            val (hasInternet, physicalInfo, prewarmedCoreExes) = coroutineScope {
+                val netDef = async { canReachGatewayOrInternet() }
+                val physDef = async(Dispatchers.IO) { DesktopRoutingManager.detectPhysicalInterface() }
+                val srsWarmDef = async(Dispatchers.IO) { runCatching { DesktopRoutingManager.resolveSrsBundle(workDir) } }
+                val binsDef = async(Dispatchers.IO) {
+                    if (rawConfig.killSwitch || rawConfig.connectionMode == ConnectionMode.TUNNEL || rawConfig.exitNodeMode == ExitNodeMode.CUSTOM_WG || rawConfig.exitNodeMode == ExitNodeMode.FIREFOX_VPN) {
+                        listOf("aether", "sing-box", "hev-socks5-tunnel", "psiphon-tunnel-core", "cloak")
+                            .mapNotNull { name ->
+                                runCatching { io.github.immaghzbad.aetherst.shared.core.getBinaryManager(context).prepareBinary(name) }.getOrNull()
+                            }
+                            .toSet()
+                    } else {
+                        emptySet()
+                    }
+                }
+                srsWarmDef.await()
+                Triple(netDef.await(), physDef.await(), binsDef.await())
+            }
+            ensureAttemptActive(attemptId)
+
+            if (!hasInternet) {
                 throw IllegalStateException("No internet connection detected")
             }
-
-            val physicalInfo = DesktopRoutingManager.detectPhysicalInterface()
 
             // Prevent AUTO perfProfile from enabling aether.exe server-tier "High (scan concurrency cap=unlimited)"
             var effectiveConfig = rawConfig.let { cfg ->
@@ -225,15 +254,7 @@ actual object ConnectionController {
                 patched
             }
 
-            val coreExesForSecurity = if (effectiveConfig.killSwitch || effectiveConfig.connectionMode == ConnectionMode.TUNNEL) {
-                listOf("aether", "sing-box", "hev-socks5-tunnel", "psiphon-tunnel-core", "cloak")
-                    .mapNotNull { name ->
-                        runCatching { io.github.immaghzbad.aetherst.shared.core.getBinaryManager(context).prepareBinary(name) }.getOrNull()
-                    }
-                    .toSet()
-            } else {
-                emptySet()
-            }
+            val coreExesForSecurity = precomputedCoreExesOrFallback(effectiveConfig, prewarmedCoreExes)
 
             if (effectiveConfig.killSwitch) {
                 val ksBypassExes = when {
@@ -279,23 +300,26 @@ actual object ConnectionController {
             statusJob?.cancel()
             statusJob = scope.launch {
                 runner.connectionStatus.collect { s ->
-                    if (!isUserInitiatedStop) {
+                    if (!isUserInitiatedStop && activeAttemptId.get() == attemptId) {
                         if (s == ConnectionStatus.ERROR || s == ConnectionStatus.FAILED) {
                             if (_status.value == ConnectionStatus.RUNNING && effectiveConfig.smartReconnect) {
                                 LogRepository.w("[Controller] Aether Layer-1 core reported $s during active session. Starting auto-reconnect...", "Watchdog")
-                                triggerPersistentReconnect(effectiveConfig, internalCoreSocks, internalCoreHttp, configuredUserSocks, configuredUserHttp)
+                                triggerPersistentReconnect(attemptId, effectiveConfig, internalCoreSocks, internalCoreHttp, configuredUserSocks, configuredUserHttp)
                                 return@collect
                             }
                         }
                         if (_status.value != ConnectionStatus.STOPPED && s != ConnectionStatus.STOPPED) {
+                            val current = _status.value
                             if (s == ConnectionStatus.RUNNING || s == ConnectionStatus.SOCKS_READY || s == ConnectionStatus.DATAPLANE_VALIDATED) {
-                                if (DesktopRoutingManager.isActive() &&
+                                // Only promote via statusJob if setup already passed E2E check or isn't in staged startup/reconnecting
+                                if (current == ConnectionStatus.RECONNECTING &&
+                                    DesktopRoutingManager.isActive() &&
                                     (!needsExitNode || activeTargetPort != internalCoreSocks) &&
                                     (effectiveConfig.connectionMode != ConnectionMode.TUNNEL || TunHelper.isActive())
                                 ) {
-                                    _status.value = ConnectionStatus.RUNNING
+                                    // Do not bypass triggerPersistentReconnect E2E check
                                 }
-                            } else if (_status.value != ConnectionStatus.RECONNECTING) {
+                            } else if (current == ConnectionStatus.STARTING || current == ConnectionStatus.VALIDATING) {
                                 _status.value = s
                             }
                         }
@@ -308,14 +332,15 @@ actual object ConnectionController {
                 clearGoolMimLastconn(workDir)
             }
 
-            var coreReady = runLayer1Attempt(effectiveConfig, internalCoreSocks, internalCoreHttp)
-            if (!coreReady && !isUserInitiatedStop) {
+            var coreReady = runLayer1Attempt(effectiveConfig, internalCoreSocks, internalCoreHttp, attemptId)
+            if (!coreReady && !isUserInitiatedStop && activeAttemptId.get() == attemptId) {
                 when {
                     effectiveConfig.protocol == AetherProtocol.MIM || effectiveConfig.mimEnabled -> {
                         LogRepository.w("[MIM] Dual-MASQUE Layer-1 failed/stalled; falling back to MASQUE-carried Gool...", "AetherSystem")
                         runCatching { runner.stop() }
                         clearGoolMimLastconn(workDir)
                         delay(450.milliseconds)
+                        ensureAttemptActive(attemptId)
                         effectiveConfig = effectiveConfig.copy(
                             protocol = AetherProtocol.GOOL,
                             mimEnabled = false,
@@ -323,15 +348,16 @@ actual object ConnectionController {
                             noise = if (effectiveConfig.noise == AetherNoise.FIREWALL) AetherNoise.BALANCED else effectiveConfig.noise
                         )
                         _status.value = ConnectionStatus.STARTING
-                        coreReady = runLayer1Attempt(effectiveConfig, internalCoreSocks, internalCoreHttp)
-                        if (!coreReady && !isUserInitiatedStop) {
+                        coreReady = runLayer1Attempt(effectiveConfig, internalCoreSocks, internalCoreHttp, attemptId)
+                        if (!coreReady && !isUserInitiatedStop && activeAttemptId.get() == attemptId) {
                             LogRepository.w("[GOOL] MASQUE-carried Gool failed; falling back to Classic Gool (WireGuard-in-WireGuard)...", "AetherSystem")
                             runCatching { runner.stop() }
                             clearGoolMimLastconn(workDir)
                             delay(450.milliseconds)
+                            ensureAttemptActive(attemptId)
                             effectiveConfig = effectiveConfig.copy(goolClassic = true)
                             _status.value = ConnectionStatus.STARTING
-                            coreReady = runLayer1Attempt(effectiveConfig, internalCoreSocks, internalCoreHttp)
+                            coreReady = runLayer1Attempt(effectiveConfig, internalCoreSocks, internalCoreHttp, attemptId)
                         }
                     }
                     effectiveConfig.protocol == AetherProtocol.GOOL && !effectiveConfig.goolClassic -> {
@@ -339,14 +365,17 @@ actual object ConnectionController {
                         runCatching { runner.stop() }
                         clearGoolMimLastconn(workDir)
                         delay(450.milliseconds)
+                        ensureAttemptActive(attemptId)
                         effectiveConfig = effectiveConfig.copy(goolClassic = true)
                         _status.value = ConnectionStatus.STARTING
-                        coreReady = runLayer1Attempt(effectiveConfig, internalCoreSocks, internalCoreHttp)
+                        coreReady = runLayer1Attempt(effectiveConfig, internalCoreSocks, internalCoreHttp, attemptId)
                     }
                 }
             }
 
             if (!coreReady) {
+                ensureAttemptActive(attemptId)
+                clearStaleEndpointCache(workDir)
                 val procErr = PlatformProcess.lastFailureSummary
                 val errMsg = if (!procErr.isNullOrBlank()) {
                     "Aether Layer-1 core failed: $procErr"
@@ -359,6 +388,9 @@ actual object ConnectionController {
                 _status.value = ConnectionStatus.ERROR
                 return
             }
+
+            ensureAttemptActive(attemptId)
+            _status.value = ConnectionStatus.DATAPLANE_VALIDATED
 
             var effectiveUpstreamPort = internalCoreSocks
             isPsiphonActive = false
@@ -505,7 +537,7 @@ actual object ConnectionController {
                 }
             }
 
-            currentCoroutineContext().ensureActive()
+            ensureAttemptActive(attemptId)
 
             val singBoxBin = io.github.immaghzbad.aetherst.shared.core.getBinaryManager(context).prepareBinary("sing-box")
             val routerStarted = DesktopRoutingManager.start(
@@ -522,24 +554,46 @@ actual object ConnectionController {
             }
 
             activeTargetPort = configuredUserSocks
+            _status.value = ConnectionStatus.SOCKS_READY
+            LogRepository.i("[Controller] Stage 3/5: Unified router SOCKS5/HTTP ready on 127.0.0.1:$configuredUserSocks/$configuredUserHttp", "Controller")
 
             if (effectiveConfig.connectionMode == ConnectionMode.TUNNEL) {
                 _status.value = ConnectionStatus.VALIDATING
                 startTunnelMode(effectiveConfig, configuredUserSocks, coreExesForSecurity)
+                ensureAttemptActive(attemptId)
+                _status.value = ConnectionStatus.TUN_ACTIVE
+                LogRepository.i("[Controller] Stage 4/5: Wintun TUN routes & DNS active", "Controller")
             } else if (effectiveConfig.connectionMode == ConnectionMode.SYSTEM_PROXY) {
                 getSystemUtils(context).setSystemProxy("127.0.0.1", httpPort = configuredUserHttp, socksPort = configuredUserSocks)
                 if (!effectiveConfig.tunnelAllApps || effectiveConfig.excludedPackages.isNotEmpty() || effectiveConfig.blockedPackages.isNotEmpty()) {
                     LogRepository.i("[Controller] System Proxy mode uses system-wide routing; switch to TUNNEL mode for per-app split tunneling.", "SplitTunnel")
                 }
+                _status.value = ConnectionStatus.TUN_ACTIVE
             }
 
+            ensureAttemptActive(attemptId)
+            val e2eOk = verifyEndToEndConnectivity("127.0.0.1", configuredUserSocks, timeoutMs = 4500L)
+            if (!e2eOk) {
+                val componentHint = when {
+                    isPsiphonActive && !PsiphonController.isConnected() -> "Psiphon tunnel count dropped to 0"
+                    effectiveConfig.exitNodeMode == ExitNodeMode.CUSTOM_WG -> wgExitTunnel?.lastErrorMessage ?: "Proton WireGuard exit did not pass E2E traffic"
+                    effectiveConfig.exitNodeMode == ExitNodeMode.FIREFOX_VPN -> firefoxVpnTunnel?.lastErrorMessage ?: "Firefox VPN exit did not pass E2E traffic"
+                    else -> "Upstream tunnel did not pass end-to-end HTTP verification"
+                }
+                throw IllegalStateException("End-to-end traffic verification failed ($componentHint)")
+            }
+            LogRepository.i("[Controller] Stage 5/5: End-to-end traffic verified through 127.0.0.1:$configuredUserSocks", "Controller")
+
+            ensureAttemptActive(attemptId)
             _status.value = ConnectionStatus.RUNNING
             startTimer()
-            startWatchdog(effectiveConfig, internalCoreSocks, internalCoreHttp, configuredUserSocks, configuredUserHttp)
+            startWatchdog(attemptId, effectiveConfig, internalCoreSocks, internalCoreHttp, configuredUserSocks, configuredUserHttp)
             DesktopRoutingManager.scheduleSafeSrsUpdateIfNeeded(singBoxBin, workDir, effectiveUpstreamPort)
             scope.launch {
                 delay(400.milliseconds)
+                if (activeAttemptId.get() != attemptId || isUserInitiatedStop) return@launch
                 IpInfoRepository.fetchIpInfo("127.0.0.1", effectiveUpstreamPort, useProxy = true, provider = effectiveConfig.ipInfoProvider)
+                if (activeAttemptId.get() != attemptId || isUserInitiatedStop) return@launch
                 val resolved = IpInfoRepository.ipInfo.value
                 if (effectiveConfig.exitNodeMode == ExitNodeMode.DIRECT && resolved.countryCode.equals("IR", ignoreCase = true)) {
                     LogRepository.w(
@@ -553,7 +607,8 @@ actual object ConnectionController {
         private suspend fun runLayer1Attempt(
             attemptConfig: AetherConfig,
             internalCoreSocks: Int,
-            internalCoreHttp: Int
+            internalCoreHttp: Int,
+            attemptId: Long
         ): Boolean {
             val runnerConfig = attemptConfig.copy(
                 socksPort = internalCoreSocks.toString(),
@@ -563,30 +618,60 @@ actual object ConnectionController {
             runner.start(
                 config = runnerConfig,
                 bindAddress = "127.0.0.1:$internalCoreSocks",
-                onCodeRequired = { _isWaitingForCode.value = true },
+                onCodeRequired = {
+                    if (activeAttemptId.get() == attemptId) _isWaitingForCode.value = true
+                },
                 inputProvider = { loginCodeChannel.receive() }
             )
             val isNestedHop = attemptConfig.protocol == AetherProtocol.GOOL ||
                 attemptConfig.protocol == AetherProtocol.MIM ||
                 attemptConfig.mimEnabled
-            val maxIterations = if (isNestedHop) 400 else 360
+            val maxIterations = if (isNestedHop) 900 else 750
             for (i in 0..maxIterations) {
-                currentCoroutineContext().ensureActive()
+                ensureAttemptActive(attemptId)
                 val currentRunnerStatus = runner.connectionStatus.value
-                val portOpen = probePort("127.0.0.1", internalCoreSocks)
                 if (currentRunnerStatus == ConnectionStatus.RUNNING ||
                     currentRunnerStatus == ConnectionStatus.DATAPLANE_VALIDATED ||
-                    currentRunnerStatus == ConnectionStatus.SOCKS_READY ||
-                    (i > 20 && portOpen && !isNestedHop)
+                    currentRunnerStatus == ConnectionStatus.SOCKS_READY
                 ) {
+                    if (probePort("127.0.0.1", internalCoreSocks)) return true
+                }
+                if (attemptConfig.noDataCheck && i > 15 && !isNestedHop && probePort("127.0.0.1", internalCoreSocks)) {
                     return true
                 }
-                if (i > 10 && currentRunnerStatus == ConnectionStatus.ERROR) {
+                if (i > 12 && currentRunnerStatus == ConnectionStatus.ERROR) {
                     return false
                 }
-                delay(250.milliseconds)
+                delay(100.milliseconds)
             }
             return false
+        }
+
+        private suspend fun precomputedCoreExesOrFallback(
+            config: AetherConfig,
+            precomputed: Set<String>
+        ): Set<String> {
+            if (precomputed.isNotEmpty()) return precomputed
+            if (!config.killSwitch && config.connectionMode != ConnectionMode.TUNNEL) return emptySet()
+            return withContext(Dispatchers.IO) {
+                listOf("aether", "sing-box", "hev-socks5-tunnel", "psiphon-tunnel-core", "cloak")
+                    .mapNotNull { name ->
+                        runCatching { io.github.immaghzbad.aetherst.shared.core.getBinaryManager(context).prepareBinary(name) }.getOrNull()
+                    }
+                    .toSet()
+            }
+        }
+
+        private fun clearStaleEndpointCache(workDir: File) {
+            clearGoolMimLastconn(workDir)
+            runCatching { File(workDir, "aether-active-endpoint.txt").delete() }
+            runCatching {
+                workDir.listFiles()?.forEach { f ->
+                    if (f.isFile && (f.name.endsWith(".lastconn") || f.name.endsWith("-lastconn.toml"))) {
+                        runCatching { f.delete() }
+                    }
+                }
+            }
         }
 
         private fun clearGoolMimLastconn(workDir: File) {
@@ -602,6 +687,7 @@ actual object ConnectionController {
         }
 
         private fun startWatchdog(
+            attemptId: Long,
             effectiveConfig: AetherConfig,
             internalCoreSocks: Int,
             internalCoreHttp: Int,
@@ -611,16 +697,57 @@ actual object ConnectionController {
             watchdogJob?.cancel()
             watchdogJob = scope.launch {
                 var consecutiveFailures = 0
-                while (isActive && !isUserInitiatedStop) {
-                    delay(5000.milliseconds)
-                    if (_status.value == ConnectionStatus.RUNNING && !isUserInitiatedStop) {
-                        val portOk = probePort("127.0.0.1", internalCoreSocks) && probePort("127.0.0.1", userSocksPort)
-                        if (!portOk) {
+                var tick = 0
+                var lastObservedRx = _sessionTraffic.value.downloadedBytes
+                while (isActive && !isUserInitiatedStop && activeAttemptId.get() == attemptId) {
+                    delay(4000.milliseconds)
+                    tick++
+                    if (_status.value == ConnectionStatus.RUNNING && !isUserInitiatedStop && activeAttemptId.get() == attemptId) {
+                        val coreStatus = runner.connectionStatus.value
+                        val coreAlive = coreStatus != ConnectionStatus.ERROR &&
+                            coreStatus != ConnectionStatus.FAILED &&
+                            coreStatus != ConnectionStatus.STOPPED &&
+                            probePort("127.0.0.1", internalCoreSocks)
+                        val routerAlive = DesktopRoutingManager.isActive() && probePort("127.0.0.1", userSocksPort)
+                        val tunAlive = effectiveConfig.connectionMode != ConnectionMode.TUNNEL || TunHelper.isActive()
+                        val exitAlive = when {
+                            effectiveConfig.exitNodeMode == ExitNodeMode.PSIPHON_POOL || isPsiphonActive ->
+                                PsiphonController.isConnected() && probePort("127.0.0.1", PsiphonController.getPort())
+                            effectiveConfig.exitNodeMode == ExitNodeMode.CUSTOM_WG ->
+                                wgExitTunnel?.isHealthy() == true
+                            effectiveConfig.exitNodeMode == ExitNodeMode.FIREFOX_VPN ->
+                                firefoxVpnTunnel?.isHealthy() == true
+                            effectiveConfig.exitNodeMode == ExitNodeMode.CUSTOM_SOCKS5 ->
+                                customSocksRelay?.isRunning() == true
+                            else -> true
+                        }
+                        val currentRx = _sessionTraffic.value.downloadedBytes
+                        val trafficAdvanced = currentRx > lastObservedRx
+                        lastObservedRx = currentRx
+
+                        val e2eOk = if (coreAlive && routerAlive && tunAlive && exitAlive) {
+                            if (!trafficAdvanced && tick % 5 == 0) {
+                                verifyEndToEndConnectivity("127.0.0.1", userSocksPort, timeoutMs = 3500L)
+                            } else {
+                                true
+                            }
+                        } else {
+                            false
+                        }
+
+                        if (!coreAlive || !routerAlive || !tunAlive || !exitAlive || !e2eOk) {
                             consecutiveFailures++
-                            LogRepository.w("[Controller] Core/Router health check failed ($consecutiveFailures/3)", "Watchdog")
-                            if (consecutiveFailures >= 3) {
-                                if (effectiveConfig.smartReconnect && !isUserInitiatedStop) {
-                                    triggerPersistentReconnect(effectiveConfig, internalCoreSocks, internalCoreHttp, userSocksPort, userHttpPort)
+                            val reason = "core=$coreAlive router=$routerAlive tun=$tunAlive exit=$exitAlive e2e=$e2eOk"
+                            LogRepository.w("[Controller] Health check failed ($consecutiveFailures/2): $reason", "Watchdog")
+                            val fastFail = !tunAlive || !routerAlive || (effectiveConfig.exitNodeMode == ExitNodeMode.PSIPHON_POOL && !exitAlive)
+                            if (consecutiveFailures >= 2 || (fastFail && consecutiveFailures >= 1 && !exitAlive)) {
+                                if (effectiveConfig.smartReconnect && !isUserInitiatedStop && activeAttemptId.get() == attemptId) {
+                                    triggerPersistentReconnect(attemptId, effectiveConfig, internalCoreSocks, internalCoreHttp, userSocksPort, userHttpPort)
+                                } else if (activeAttemptId.get() == attemptId && !isUserInitiatedStop) {
+                                    _lastError.value = "Connection dropped ($reason)"
+                                    _status.value = ConnectionStatus.ERROR
+                                    doStop(clearKillSwitch = !(effectiveConfig.killSwitch && effectiveConfig.strictKillSwitch))
+                                    break
                                 }
                             }
                         } else {
@@ -634,23 +761,25 @@ actual object ConnectionController {
         }
 
         private fun triggerPersistentReconnect(
+            attemptId: Long,
             effectiveConfig: AetherConfig,
             internalCoreSocks: Int,
             internalCoreHttp: Int,
             userSocksPort: Int,
             userHttpPort: Int
         ) {
-            if (reconnectJob?.isActive == true || isUserInitiatedStop) return
+            if (reconnectJob?.isActive == true || isUserInitiatedStop || activeAttemptId.get() != attemptId) return
             _status.value = ConnectionStatus.RECONNECTING
 
             reconnectJob = scope.launch {
                 var attempt = 0
                 val maxAttempts = effectiveConfig.reconnectRetryLimit.coerceIn(5, 60)
-                while (isActive && !isUserInitiatedStop && attempt < maxAttempts) {
+                while (isActive && !isUserInitiatedStop && activeAttemptId.get() == attemptId && attempt < maxAttempts) {
                     attempt++
                     LogRepository.i("[Controller] Aether Layer-1 Reconnect attempt $attempt of $maxAttempts...", "Watchdog")
 
                     try { DesktopRoutingManager.stop() } catch (_: Throwable) {}
+                    try { PsiphonController.stop() } catch (_: Throwable) {}
                     try { wgExitTunnel?.stop() } catch (_: Throwable) {}
                     wgExitTunnel = null
                     try { firefoxVpnTunnel?.stop() } catch (_: Throwable) {}
@@ -658,9 +787,13 @@ actual object ConnectionController {
                     try { customSocksRelay?.stop() } catch (_: Throwable) {}
                     customSocksRelay = null
                     try { runner.stop() } catch (_: Throwable) {}
-                    delay(1500.milliseconds)
+                    ActiveProxyProvider.psiphonProxyUrl = null
+                    ActiveProxyProvider.customWgPort = null
+                    ActiveProxyProvider.firefoxVpnPort = null
+                    isPsiphonActive = false
+                    delay(1200.milliseconds)
 
-                    if (isUserInitiatedStop) break
+                    if (isUserInitiatedStop || activeAttemptId.get() != attemptId) break
 
                     if (!canReachGatewayOrInternet()) {
                         delay(2500.milliseconds)
@@ -669,6 +802,7 @@ actual object ConnectionController {
 
                     try {
                         val workDir = File(getSystemUtils(context).getFilesDir()).apply { mkdirs() }
+                        clearStaleEndpointCache(workDir)
                         val physicalInfo = DesktopRoutingManager.detectPhysicalInterface()
                         runner.start(
                             config = effectiveConfig.copy(
@@ -677,30 +811,33 @@ actual object ConnectionController {
                                 httpPort = internalCoreHttp.toString()
                             ),
                             bindAddress = "127.0.0.1:$internalCoreSocks",
-                            onCodeRequired = { _isWaitingForCode.value = true },
+                            onCodeRequired = {
+                                if (activeAttemptId.get() == attemptId) _isWaitingForCode.value = true
+                            },
                             inputProvider = { loginCodeChannel.receive() }
                         )
 
                         val isNestedReconnect = effectiveConfig.protocol == AetherProtocol.GOOL ||
                             effectiveConfig.protocol == AetherProtocol.MIM ||
                             effectiveConfig.mimEnabled
-                        val maxWaitLoops = if (isNestedReconnect) 140 else 45
+                        val maxWaitLoops = if (isNestedReconnect) 200 else 100
                         var ready = false
                         for (w in 0..maxWaitLoops) {
-                            if (isUserInitiatedStop) break
+                            if (isUserInitiatedStop || activeAttemptId.get() != attemptId) break
                             val rStatus = runner.connectionStatus.value
                             if (rStatus == ConnectionStatus.RUNNING ||
                                 rStatus == ConnectionStatus.DATAPLANE_VALIDATED ||
-                                rStatus == ConnectionStatus.SOCKS_READY ||
-                                (w > 15 && !isNestedReconnect && probePort("127.0.0.1", internalCoreSocks))
+                                rStatus == ConnectionStatus.SOCKS_READY
                             ) {
-                                ready = true
-                                break
+                                if (probePort("127.0.0.1", internalCoreSocks)) {
+                                    ready = true
+                                    break
+                                }
                             }
                             if (w > 10 && rStatus == ConnectionStatus.ERROR) {
                                 break
                             }
-                            delay(400.milliseconds)
+                            delay(250.milliseconds)
                         }
 
                         if (ready) {
@@ -789,9 +926,23 @@ actual object ConnectionController {
                                 physicalInfo = physicalInfo
                             )
                             if (routerOk) {
-                                _status.value = ConnectionStatus.RUNNING
-                                LogRepository.i("[Controller] Aether Layer-1 + Router reconnect SUCCESSFUL (upstream=$reconnectUpstream)!", "Watchdog")
-                                return@launch
+                                if (effectiveConfig.connectionMode == ConnectionMode.TUNNEL && !TunHelper.isActive()) {
+                                    tunnelModeStarted = false
+                                    startTunnelMode(effectiveConfig, userSocksPort)
+                                }
+                                if (verifyEndToEndConnectivity("127.0.0.1", userSocksPort, timeoutMs = 4500L)) {
+                                    if (activeAttemptId.get() == attemptId && !isUserInitiatedStop) {
+                                        _status.value = ConnectionStatus.RUNNING
+                                        LogRepository.i("[Controller] Aether Layer-1 + Router + E2E reconnect SUCCESSFUL (upstream=$reconnectUpstream)!", "Watchdog")
+                                        scope.launch {
+                                            delay(300.milliseconds)
+                                            if (activeAttemptId.get() == attemptId && !isUserInitiatedStop) {
+                                                IpInfoRepository.fetchIpInfo("127.0.0.1", reconnectUpstream, useProxy = true, provider = effectiveConfig.ipInfoProvider)
+                                            }
+                                        }
+                                        return@launch
+                                    }
+                                }
                             }
                         }
                     } catch (e: Exception) {
@@ -801,12 +952,108 @@ actual object ConnectionController {
                     delay(2000.milliseconds)
                 }
 
-                if (!isUserInitiatedStop && _status.value == ConnectionStatus.RECONNECTING) {
+                if (!isUserInitiatedStop && activeAttemptId.get() == attemptId && _status.value == ConnectionStatus.RECONNECTING) {
                     _lastError.value = PlatformProcess.lastFailureSummary ?: DesktopRoutingManager.lastErrorMessage ?: "Reconnect attempts exhausted"
                     _status.value = ConnectionStatus.ERROR
                     doStop(clearKillSwitch = !(effectiveConfig.killSwitch && effectiveConfig.strictKillSwitch))
                 }
             }
+        }
+
+        private suspend fun verifyEndToEndConnectivity(
+            socksHost: String,
+            socksPort: Int,
+            timeoutMs: Long = 4500L
+        ): Boolean = withContext(Dispatchers.IO) {
+            val targets = listOf(
+                "cp.cloudflare.com" to "/generate_204",
+                "www.gstatic.com" to "/generate_204"
+            )
+            coroutineScope {
+                val jobs = targets.map { (host, path) ->
+                    async {
+                        probeHttpViaSocks5(socksHost, socksPort, host, 80, path, timeoutMs.toInt())
+                    }
+                }
+                for (job in jobs) {
+                    if (runCatching { job.await() }.getOrDefault(false)) {
+                        jobs.forEach { it.cancel() }
+                        return@coroutineScope true
+                    }
+                }
+                false
+            }
+        }
+
+        private fun probeHttpViaSocks5(
+            socksHost: String,
+            socksPort: Int,
+            targetHost: String,
+            targetPort: Int,
+            path: String,
+            timeoutMs: Int
+        ): Boolean {
+            return runCatching {
+                Socket().use { sock ->
+                    sock.soTimeout = timeoutMs
+                    sock.connect(InetSocketAddress(socksHost, socksPort), timeoutMs.coerceAtMost(2500))
+                    val out = sock.getOutputStream()
+                    val ins = sock.getInputStream()
+
+                    // SOCKS5 No-Auth
+                    out.write(byteArrayOf(0x05, 0x01, 0x00))
+                    out.flush()
+                    val greet = ByteArray(2)
+                    var read = 0
+                    while (read < 2) {
+                        val n = ins.read(greet, read, 2 - read)
+                        if (n <= 0) return@runCatching false
+                        read += n
+                    }
+                    if (greet[0] != 0x05.toByte() || greet[1] != 0x00.toByte()) return@runCatching false
+
+                    // SOCKS5 CONNECT domain
+                    val hostBytes = targetHost.toByteArray(Charsets.US_ASCII)
+                    val req = ByteArray(7 + hostBytes.size)
+                    req[0] = 0x05
+                    req[1] = 0x01
+                    req[2] = 0x00
+                    req[3] = 0x03
+                    req[4] = hostBytes.size.toByte()
+                    System.arraycopy(hostBytes, 0, req, 5, hostBytes.size)
+                    req[5 + hostBytes.size] = ((targetPort ushr 8) and 0xFF).toByte()
+                    req[6 + hostBytes.size] = (targetPort and 0xFF).toByte()
+                    out.write(req)
+                    out.flush()
+
+                    val hdr = ByteArray(4)
+                    read = 0
+                    while (read < 4) {
+                        val n = ins.read(hdr, read, 4 - read)
+                        if (n <= 0) return@runCatching false
+                        read += n
+                    }
+                    if (hdr[0] != 0x05.toByte() || hdr[1] != 0x00.toByte()) return@runCatching false
+                    when (hdr[3].toInt() and 0xFF) {
+                        0x01 -> ins.readNBytes(6)
+                        0x04 -> ins.readNBytes(18)
+                        0x03 -> {
+                            val dLen = ins.read()
+                            if (dLen > 0) ins.readNBytes(dLen + 2) else ins.readNBytes(2)
+                        }
+                    }
+
+                    val httpReq = "HEAD $path HTTP/1.1\r\nHost: $targetHost\r\nConnection: close\r\n\r\n"
+                    out.write(httpReq.toByteArray(Charsets.US_ASCII))
+                    out.flush()
+
+                    val respBuf = ByteArray(64)
+                    val respRead = ins.read(respBuf)
+                    if (respRead <= 0) return@runCatching false
+                    val statusLine = String(respBuf, 0, respRead, Charsets.US_ASCII)
+                    statusLine.startsWith("HTTP/1.") && (statusLine.contains(" 204") || statusLine.contains(" 200") || statusLine.contains(" 301") || statusLine.contains(" 302"))
+                }
+            }.getOrDefault(false)
         }
 
         private suspend fun canReachGatewayOrInternet(): Boolean = withContext(Dispatchers.IO) {
@@ -866,11 +1113,9 @@ actual object ConnectionController {
             } else {
                 emptyList()
             }
-            // Match Android behavior: TCP-only exit nodes (Psiphon, Firefox H2 CONNECT) cannot relay generic UDP
-            val udpMode = if (isPsiphonActive ||
-                config.exitNodeMode == ExitNodeMode.PSIPHON_POOL ||
-                config.exitNodeMode == ExitNodeMode.FIREFOX_VPN
-            ) "off" else "udp"
+            // Desktop hev-socks5-tunnel always talks to sing-box (DesktopRoutingManager), which expects RFC 1928 UDP ASSOCIATE (`udp`)
+            // and rejects hev's non-standard cmd=5 emitted when `udp:` is omitted; sing-box handles DNS hijack & UDP filtering internally.
+            val udpMode = "udp"
 
             val coreExes = if (precomputedCoreExes.isNotEmpty()) {
                 precomputedCoreExes
@@ -952,6 +1197,7 @@ actual object ConnectionController {
                 withTimeoutOrNull(timeoutMs) {
                     actionMutex.withLock {
                         isUserInitiatedStop = true
+                        activeAttemptId.incrementAndGet()
                         watchdogJob?.cancel()
                         watchdogJob = null
                         reconnectJob?.cancel()
@@ -974,6 +1220,7 @@ actual object ConnectionController {
             scope.launch {
                 actionMutex.withLock {
                     isUserInitiatedStop = true
+                    activeAttemptId.incrementAndGet()
                     watchdogJob?.cancel()
                     watchdogJob = null
                     reconnectJob?.cancel()

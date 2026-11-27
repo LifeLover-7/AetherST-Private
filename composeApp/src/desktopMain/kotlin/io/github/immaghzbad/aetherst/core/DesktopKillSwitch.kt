@@ -483,9 +483,11 @@ object DesktopKillSwitch {
         }
         // Defensive sweep only if orphaned AetherST_KS_* rules remain without state file
         runCatching {
+            val probeScript = "if (Get-NetFirewallRule -DisplayName '${RULE_PREFIX}*' -ErrorAction SilentlyContinue) { Write-Output 'ORPHAN_KS' }"
+            val encodedProbe = java.util.Base64.getEncoder().encodeToString(probeScript.toByteArray(Charsets.UTF_16LE))
             val probe = ProcessBuilder(
-                "powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command",
-                "if (Get-NetFirewallRule -DisplayName '${RULE_PREFIX}*' -ErrorAction SilentlyContinue) { Write-Output 'ORPHAN_KS' }"
+                "powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
+                "-EncodedCommand", encodedProbe
             ).redirectErrorStream(true).start()
             if (probe.waitFor(5, TimeUnit.SECONDS)) {
                 val out = probe.inputStream.bufferedReader().use { it.readText() }

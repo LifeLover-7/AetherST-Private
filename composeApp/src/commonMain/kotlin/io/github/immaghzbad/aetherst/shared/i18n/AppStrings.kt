@@ -903,6 +903,33 @@ interface AppStrings {
     val CAT_ADVANCED_CORE_SUB: String
     val PROTOCOL_ADVANCED_TUNING: String
     val IR_DIRECT_BADGE: String
+
+    val PROTON_SORT_LABEL: String
+    val PROTON_SORT_MANUAL: String
+    val PROTON_SORT_NAME_ASC: String
+    val PROTON_SORT_NAME_DESC: String
+    val PROTON_SORT_NEWEST: String
+    val PROTON_SORT_FAVORITES: String
+    val PROTON_FAVORITES_FILTER: String
+    val PROTON_FAVORITES_EMPTY: String
+    val PROTON_ADD_MENU_WEB: String
+    val PROTON_ADD_MENU_FILE: String
+    val PROTON_ADD_MENU_PASTE: String
+    val PROTON_PASTE_DIALOG_TITLE: String
+    val PROTON_PASTE_DIALOG_HINT: String
+    val PROTON_PASTE_DUPLICATE_NOTE: String
+    val PROTON_PASTE_CLIPBOARD_BTN: String
+    val PROTON_IMPORT_INVALID: String
+    val PROTON_DRAG_REORDER_HINT: String
+    val FIREFOX_MANAGE_TITLE: String
+    val FIREFOX_MANAGE_SUBTITLE: String
+    val CAT_NETWORK_TOOLS: String
+    val AD_STAGE_E2E_VERIFIED: String
+    val AD_STAGE_TUNNEL_READY: String
+    val AD_STAGE_HANDSHAKE_OK: String
+    val AD_STAGE_REACHABLE_ONLY: String
+    val AD_STAGE_CONFIG_NEEDED: String
+    val AD_STAGE_UNREACHABLE: String
 }
 
 val LocalAppStrings = compositionLocalOf<AppStrings> { StringsEn }

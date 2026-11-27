@@ -238,7 +238,8 @@ class CustomSocks5Relay(
 
             t1.start()
             t2.start()
-            doneLatch.await(60, TimeUnit.SECONDS)
+            t1.join()
+            t2.join()
         } catch (_: Exception) {
         } finally {
             runCatching { primarySocket?.close() }

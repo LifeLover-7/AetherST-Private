@@ -481,8 +481,8 @@ class AetherProcessRunner(private val context: Context) {
             }
 
             env["AETHER_WG_KEEPALIVE"] = if (config.keepaliveEnabled) config.keepalive.toString() else "0"
-            if (config.exitNodeMode == ExitNodeMode.CUSTOM_WG) {
-                // Allow modest handshake/handoff headroom on nested Proton WireGuard before declaring Layer-1 WG stale.
+            if (config.exitNodeMode != ExitNodeMode.DIRECT || config.protocol == AetherProtocol.WG || config.protocol == AetherProtocol.GOOL) {
+                // Allow modest handshake/handoff/jitter headroom before declaring Layer-1 WG peer stale.
                 env["AETHER_WG_STALE_SECS"] = "20"
             }
             env["AETHER_WG_ENDPOINT_COOLDOWN_SECS"] = config.wgEndpointCooldownSecs.toString()

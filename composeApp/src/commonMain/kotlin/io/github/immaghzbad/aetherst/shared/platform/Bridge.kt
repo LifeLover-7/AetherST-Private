@@ -11,6 +11,11 @@ interface BridgeContract {
     val isWaitingForCode: MutableStateFlow<Boolean?>
 }
 
+data class PickedTextFile(
+    val name: String,
+    val content: String
+)
+
 object Bridge : BridgeContract {
     var submitLoginCode: ((String) -> Unit)? = null
 
@@ -23,5 +28,6 @@ object Bridge : BridgeContract {
     override val isWaitingForCode = MutableStateFlow<Boolean?>(null)
 
     var pickFile: ((onResult: (String?) -> Unit) -> Unit)? = null
+    var pickFiles: ((onResult: (List<PickedTextFile>) -> Unit) -> Unit)? = null
     var saveFile: ((fileName: String, content: String, onResult: (Boolean) -> Unit) -> Unit)? = null
 }

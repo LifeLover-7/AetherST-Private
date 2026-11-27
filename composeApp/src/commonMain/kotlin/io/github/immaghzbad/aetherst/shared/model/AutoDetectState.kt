@@ -12,11 +12,26 @@ enum class ProbeStatus {
 }
 
 @Serializable
+enum class ProtocolProbeStage {
+    UNAVAILABLE_CONFIG,
+    UNREACHABLE,
+    TRANSPORT_REACHABLE,
+    HANDSHAKE_OK,
+    TUNNEL_READY,
+    E2E_VERIFIED
+}
+
+@Serializable
 data class ProtocolProbeResult(
     val protocol: AetherProtocol,
     val status: ProbeStatus = ProbeStatus.IDLE,
     val latencyMs: Long = -1,
-    val error: String? = null
+    val error: String? = null,
+    val configAvailable: Boolean = true,
+    val reachable: Boolean = false,
+    val e2eVerified: Boolean = false,
+    val throughputKbps: Long = -1L,
+    val stage: ProtocolProbeStage = ProtocolProbeStage.UNREACHABLE
 )
 
 @Serializable

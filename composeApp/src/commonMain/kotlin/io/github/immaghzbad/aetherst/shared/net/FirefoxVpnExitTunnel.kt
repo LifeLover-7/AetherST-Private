@@ -2830,7 +2830,9 @@ class FirefoxVpnExitTunnel(
         }
 
         private fun buildClient(socksHost: String, socksPort: Int, timeoutSec: Long): OkHttpClient {
-            val builder = OkHttpClient.Builder()
+            val builder = io.github.immaghzbad.aetherst.shared.core.NetworkClient.instance.newBuilder()
+                .followRedirects(true)
+                .followSslRedirects(true)
                 .connectTimeout(timeoutSec, TimeUnit.SECONDS)
                 .readTimeout(timeoutSec, TimeUnit.SECONDS)
                 .writeTimeout(timeoutSec, TimeUnit.SECONDS)

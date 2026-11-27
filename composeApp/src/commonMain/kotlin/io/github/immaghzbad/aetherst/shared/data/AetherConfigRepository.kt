@@ -251,6 +251,8 @@ class AetherConfigRepository private constructor(private val settings: Settings)
             customWgConfig = loadCustomWgConfig(prefix),
             customWgProfiles = loadCustomWgProfiles(prefix),
             customWgAutoSelect = settings.getBoolean("${prefix}custom_wg_auto_select", false),
+            customWgSortOrder = sanitizeProtonSortOrder(settings.getString("${prefix}custom_wg_sort_order", ProtonProfileSortOrder.MANUAL.name)),
+            customWgFavoritesOnly = settings.getBoolean("${prefix}custom_wg_favorites_only", false),
             customSocks5Host = settings.getString("${prefix}custom_socks5_host", ""),
             customSocks5Port = settings.getInt("${prefix}custom_socks5_port", 1080),
             customSocks5Username = settings.getString("${prefix}custom_socks5_username", ""),
@@ -278,6 +280,15 @@ class AetherConfigRepository private constructor(private val settings: Settings)
 
     private fun sanitizeExitNodeMode(value: String): ExitNodeMode {
         return try { ExitNodeMode.valueOf(value.uppercase()) } catch (_: Exception) { ExitNodeMode.DIRECT }
+    }
+
+    private fun sanitizeProtonSortOrder(value: String): ProtonProfileSortOrder {
+        return try {
+            ProtonProfileSortOrder.valueOf(value.uppercase())
+        } catch (_: Exception) {
+            ProtonProfileSortOrder.entries.firstOrNull { it.rawValue.equals(value, ignoreCase = true) }
+                ?: ProtonProfileSortOrder.MANUAL
+        }
     }
 
     private fun loadCustomWgConfig(prefix: String): CustomWireGuardConfig {
@@ -589,6 +600,8 @@ class AetherConfigRepository private constructor(private val settings: Settings)
         saveCustomWgConfig(prefix, cfg.customWgConfig)
         saveCustomWgProfiles(prefix, cfg.customWgProfiles)
         settings.putBoolean("${prefix}custom_wg_auto_select", cfg.customWgAutoSelect)
+        settings.putString("${prefix}custom_wg_sort_order", cfg.customWgSortOrder.name)
+        settings.putBoolean("${prefix}custom_wg_favorites_only", cfg.customWgFavoritesOnly)
         settings.putString("${prefix}custom_socks5_host", cfg.customSocks5Host)
         settings.putInt("${prefix}custom_socks5_port", cfg.customSocks5Port)
         settings.putString("${prefix}custom_socks5_username", cfg.customSocks5Username)

@@ -29,6 +29,25 @@ import kotlin.system.exitProcess
 
 actual class PlatformContext
 
+private fun runEncodedPowerShell(script: String, timeoutSec: Long = 8): Pair<Int, List<String>> {
+    return try {
+        val encoded = java.util.Base64.getEncoder().encodeToString(script.toByteArray(Charsets.UTF_16LE))
+        val proc = ProcessBuilder(
+            "powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
+            "-EncodedCommand", encoded
+        ).redirectErrorStream(true).start()
+        val lines = proc.inputStream.bufferedReader().readLines()
+        if (!proc.waitFor(timeoutSec, java.util.concurrent.TimeUnit.SECONDS)) {
+            proc.destroyForcibly()
+            -1 to emptyList()
+        } else {
+            proc.exitValue() to lines
+        }
+    } catch (_: Exception) {
+        -1 to emptyList()
+    }
+}
+
 class DesktopVpnController(private val context: PlatformContext) : VpnController {
     private val connectionController get() = ConnectionController.getImpl(context)
     override fun startVpn() = connectionController.start()
@@ -236,9 +255,7 @@ class DesktopAppInfoProvider : AppInfoProvider {
                     ${'$'}keys = @('HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*','HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*')
                     Get-ItemProperty ${'$'}keys -ErrorAction SilentlyContinue | Where-Object { ${'$'}_.DisplayName -and ${'$'}_.SystemComponent -ne 1 -and -not ${'$'}_.ParentKeyName -and ${'$'}_.DisplayName -notmatch 'Update|Redistributable|Help' } | ForEach-Object { "${'$'}(${'$'}_.DisplayName)|${'$'}(${'$'}_.DisplayIcon)|${'$'}(${'$'}_.InstallLocation)|${'$'}(${'$'}_.Publisher)" }
                 """.trimIndent()
-                val proc = ProcessBuilder("powershell", "-NoProfile", "-Command", psScript).start()
-                val lines = proc.inputStream.bufferedReader().readLines()
-                proc.waitFor(8, java.util.concurrent.TimeUnit.SECONDS)
+                val (_, lines) = runEncodedPowerShell(psScript, timeoutSec = 8)
                 for (line in lines) {
                     if (line.isBlank()) continue
                     val parts = line.split("|", limit = 4)
@@ -375,7 +392,7 @@ class DesktopSystemUtils : SystemUtils {
             ProcessBuilder("reg", "add", regPath, "/v", "ProxyServer", "/t", "REG_SZ", "/d", proxyStr, "/f").start().waitFor(5, java.util.concurrent.TimeUnit.SECONDS)
             ProcessBuilder("reg", "add", regPath, "/v", "ProxyOverride", "/t", "REG_SZ", "/d", bypass, "/f").start().waitFor(5, java.util.concurrent.TimeUnit.SECONDS)
             val psCommand = "Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class WinInet { [DllImport(\"wininet.dll\")] public static extern bool InternetSetOption(IntPtr hInternet, int dwOption, IntPtr lpBuffer, int dwBufferLength); }'; [WinInet]::InternetSetOption([IntPtr]::Zero, 39, [IntPtr]::Zero, 0) | Out-Null; [WinInet]::InternetSetOption([IntPtr]::Zero, 37, [IntPtr]::Zero, 0) | Out-Null"
-            ProcessBuilder("powershell", "-WindowStyle", "Hidden", "-Command", psCommand).start().waitFor(8, java.util.concurrent.TimeUnit.SECONDS)
+            runEncodedPowerShell(psCommand, timeoutSec = 8)
         } catch (_: Exception) {}
     }
 
@@ -386,7 +403,7 @@ class DesktopSystemUtils : SystemUtils {
             val regPath = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"
             ProcessBuilder("reg", "add", regPath, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "0", "/f").start().waitFor(5, java.util.concurrent.TimeUnit.SECONDS)
             val psCommand = "Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class WinInet { [DllImport(\"wininet.dll\")] public static extern bool InternetSetOption(IntPtr hInternet, int dwOption, IntPtr lpBuffer, int dwBufferLength); }'; [WinInet]::InternetSetOption([IntPtr]::Zero, 39, [IntPtr]::Zero, 0) | Out-Null; [WinInet]::InternetSetOption([IntPtr]::Zero, 37, [IntPtr]::Zero, 0) | Out-Null"
-            ProcessBuilder("powershell", "-WindowStyle", "Hidden", "-Command", psCommand).start().waitFor(8, java.util.concurrent.TimeUnit.SECONDS)
+            runEncodedPowerShell(psCommand, timeoutSec = 8)
         } catch (_: Exception) {}
     }
 
@@ -396,14 +413,15 @@ class DesktopSystemUtils : SystemUtils {
             if (!isWindows) return
             val servers = dnsList.split(",").map { it.trim() }.filter { it.isNotEmpty() }
             if (servers.isEmpty()) return
-            val serverArray = servers.joinToString(",") { "'$it'" }
+            val serverArray = servers.joinToString(",") { "'${it.replace("'", "")}'" }
             val backupFile = File(getFilesDir(), "dns_backup.txt")
+            val escapedBackupPath = backupFile.absolutePath.replace("\\", "/").replace("'", "''")
             try {
-                val psBackup = "Get-NetAdapter | Where-Object Status -eq 'Up' | ForEach-Object { \$idx=\$_.InterfaceIndex; \$dns=(Get-DnsClientServerAddress -InterfaceIndex \$idx -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses -join ','; \"\$idx=\$dns\" } | Out-File -Encoding utf8 \"${backupFile.absolutePath.replace("\\", "/")}\""
-                ProcessBuilder("powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", psBackup).start().waitFor(5, java.util.concurrent.TimeUnit.SECONDS)
+                val psBackup = "Get-NetAdapter | Where-Object Status -eq 'Up' | ForEach-Object { \$idx=\$_.InterfaceIndex; \$dns=(Get-DnsClientServerAddress -InterfaceIndex \$idx -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses -join ','; \"\$idx=\$dns\" } | Out-File -Encoding utf8 '$escapedBackupPath'"
+                runEncodedPowerShell(psBackup, timeoutSec = 5)
             } catch (_: Throwable) {}
             val psSet = "Get-NetAdapter | Where-Object Status -eq 'Up' | ForEach-Object { try { Set-DnsClientServerAddress -InterfaceIndex \$_.InterfaceIndex -ServerAddresses @($serverArray) -ErrorAction SilentlyContinue } catch {} }; Clear-DnsClientCache -ErrorAction SilentlyContinue"
-            ProcessBuilder("powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", psSet).start().waitFor(8, java.util.concurrent.TimeUnit.SECONDS)
+            runEncodedPowerShell(psSet, timeoutSec = 8)
         } catch (_: Exception) {}
     }
 
@@ -412,12 +430,13 @@ class DesktopSystemUtils : SystemUtils {
             val isWindows = System.getProperty("os.name").lowercase().contains("win")
             if (!isWindows) return
             val backupFile = File(getFilesDir(), "dns_backup.txt")
+            val escapedBackupPath = backupFile.absolutePath.replace("\\", "/").replace("'", "''")
             if (backupFile.exists()) {
-                val psRestore = "\$map=@{}; Get-Content \"${backupFile.absolutePath.replace("\\", "/")}\" -ErrorAction SilentlyContinue | ForEach-Object { if(\$_ -match '^(\\d+)=(.*)'){ \$map[\$matches[1]]=\$matches[2] } }; Get-NetAdapter | Where-Object Status -eq 'Up' | ForEach-Object { \$idx=\"\$(\$_.InterfaceIndex)\"; if(\$map.ContainsKey(\$idx) -and \$map[\$idx]){ try{ Set-DnsClientServerAddress -InterfaceIndex \$_.InterfaceIndex -ServerAddresses @(\$map[\$idx].Split(',')) -ErrorAction SilentlyContinue }catch{} } else { try{ Set-DnsClientServerAddress -InterfaceIndex \$_.InterfaceIndex -ResetServerAddresses -ErrorAction SilentlyContinue }catch{} } }; Clear-DnsClientCache -ErrorAction SilentlyContinue; Remove-Item \"${backupFile.absolutePath.replace("\\", "/")}\" -ErrorAction SilentlyContinue"
-                ProcessBuilder("powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", psRestore).start().waitFor(8, java.util.concurrent.TimeUnit.SECONDS)
+                val psRestore = "\$map=@{}; Get-Content '$escapedBackupPath' -ErrorAction SilentlyContinue | ForEach-Object { if(\$_ -match '^(\\d+)=(.*)'){ \$map[\$matches[1]]=\$matches[2] } }; Get-NetAdapter | Where-Object Status -eq 'Up' | ForEach-Object { \$idx=\"\$(\$_.InterfaceIndex)\"; if(\$map.ContainsKey(\$idx) -and \$map[\$idx]){ try{ Set-DnsClientServerAddress -InterfaceIndex \$_.InterfaceIndex -ServerAddresses @(\$map[\$idx].Split(',')) -ErrorAction SilentlyContinue }catch{} } else { try{ Set-DnsClientServerAddress -InterfaceIndex \$_.InterfaceIndex -ResetServerAddresses -ErrorAction SilentlyContinue }catch{} } }; Clear-DnsClientCache -ErrorAction SilentlyContinue; Remove-Item '$escapedBackupPath' -ErrorAction SilentlyContinue"
+                runEncodedPowerShell(psRestore, timeoutSec = 8)
             } else {
                 val psReset = "Get-NetAdapter | Where-Object Status -eq 'Up' | ForEach-Object { try { Set-DnsClientServerAddress -InterfaceIndex \$_.InterfaceIndex -ResetServerAddresses -ErrorAction SilentlyContinue } catch {} }; Clear-DnsClientCache -ErrorAction SilentlyContinue"
-                ProcessBuilder("powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", psReset).start().waitFor(8, java.util.concurrent.TimeUnit.SECONDS)
+                runEncodedPowerShell(psReset, timeoutSec = 8)
             }
         } catch (_: Exception) {}
     }

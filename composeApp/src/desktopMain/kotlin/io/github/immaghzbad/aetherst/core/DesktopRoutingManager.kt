@@ -87,6 +87,53 @@ object DesktopRoutingManager {
         return ServerSocket(0).use { it.localPort }
     }
 
+    private fun isValidIpv4(ip: String): Boolean {
+        val parts = ip.trim().split(".")
+        if (parts.size != 4) return false
+        return parts.all { part ->
+            val num = part.toIntOrNull() ?: return@all false
+            num in 0..255 && part == num.toString()
+        }
+    }
+
+    private fun isSaneInterfaceAlias(alias: String): Boolean {
+        val trimmed = alias.trim()
+        if (trimmed.isEmpty() || trimmed.length > 128) return false
+        // Reject PowerShell error lines or script expressions that leaked into stdout/stderr
+        if (trimmed.startsWith("+") || trimmed.contains("$(") || trimmed.contains("Write-Output") ||
+            trimmed.contains("CategoryInfo") || trimmed.contains("FullyQualifiedErrorId") ||
+            trimmed.contains("|")
+        ) {
+            return false
+        }
+        return true
+    }
+
+    internal fun parsePhysicalInterfaceLines(lines: List<String>): PhysicalInterfaceInfo {
+        val parsed = lines.asSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !it.startsWith("+") && !it.contains("Write-Output") }
+            .mapNotNull { line ->
+                val parts = line.split("|", limit = 4)
+                if (parts.size < 4) return@mapNotNull null
+                val alias = parts[0].trim()
+                val gw = parts[1].trim()
+                val dnsRaw = parts[2].trim()
+                val has6 = parts[3].trim() == "1"
+                if (!isSaneInterfaceAlias(alias)) return@mapNotNull null
+                if (gw.isNotEmpty() && !isValidIpv4(gw)) return@mapNotNull null
+                val validDns = if (isValidIpv4(dnsRaw)) dnsRaw else ""
+                PhysicalInterfaceInfo(
+                    interfaceAlias = alias,
+                    gateway = gw,
+                    primaryDns = validDns,
+                    hasIpv6DefaultRoute = has6
+                )
+            }
+            .firstOrNull()
+        return parsed ?: PhysicalInterfaceInfo()
+    }
+
     fun detectPhysicalInterface(): PhysicalInterfaceInfo {
         if (!System.getProperty("os.name").orEmpty().lowercase().contains("win")) {
             return PhysicalInterfaceInfo()
@@ -108,24 +155,23 @@ object DesktopRoutingManager {
                   Write-Output "${'$'}(${'$'}r.InterfaceAlias)|${'$'}(${'$'}r.NextHop)|${'$'}(${'$'}dns)|${'$'}has6"
                 }
             """.trimIndent()
-            val proc = ProcessBuilder("powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps)
+            val encoded = java.util.Base64.getEncoder().encodeToString(ps.toByteArray(Charsets.UTF_16LE))
+            val proc = ProcessBuilder(
+                "powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
+                "-EncodedCommand", encoded
+            )
                 .redirectErrorStream(true)
                 .start()
             if (!proc.waitFor(6, TimeUnit.SECONDS)) {
                 proc.destroyForcibly()
                 return@runCatching PhysicalInterfaceInfo()
             }
-            val line = proc.inputStream.bufferedReader().use { it.readLines() }
-                .firstOrNull { it.contains("|") }
-                ?.trim()
-                .orEmpty()
-            val parts = line.split("|", limit = 4)
-            PhysicalInterfaceInfo(
-                interfaceAlias = parts.getOrElse(0) { "" }.trim(),
-                gateway = parts.getOrElse(1) { "" }.trim(),
-                primaryDns = parts.getOrElse(2) { "" }.trim(),
-                hasIpv6DefaultRoute = parts.getOrElse(3) { "0" }.trim() == "1"
-            )
+            val lines = proc.inputStream.bufferedReader().use { it.readLines() }
+            if (proc.exitValue() != 0) {
+                LogRepository.w("[$TAG] detectPhysicalInterface PS exited ${proc.exitValue()}: ${lines.take(3).joinToString(" ")}", TAG)
+                return@runCatching PhysicalInterfaceInfo()
+            }
+            parsePhysicalInterfaceLines(lines)
         }.getOrDefault(PhysicalInterfaceInfo())
     }
 
@@ -317,9 +363,9 @@ object DesktopRoutingManager {
                     stop()
                     return false
                 }
-                if (isPortListening("127.0.0.1", routerSocksPort) &&
-                    (routerHttpPort <= 0 || isPortListening("127.0.0.1", routerHttpPort))
-                ) {
+                // Wait for socks-in and confirm sing-box stayed alive (sing-box exits immediately if http-in fails to bind;
+                // avoids raw TCP connect-and-close on http-in which logs "read http request: EOF").
+                if (isPortListening("127.0.0.1", routerSocksPort) && proc.isProcessAlive()) {
                     ready = true
                     break
                 }
