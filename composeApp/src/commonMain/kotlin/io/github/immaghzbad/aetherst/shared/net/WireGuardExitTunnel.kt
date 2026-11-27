@@ -348,9 +348,9 @@ class WireGuardExitTunnel(
                             wgClientAddr = InetSocketAddress(pkt.address, pkt.port)
                             val target = currentRelayTarget ?: continue
                             System.arraycopy(inBuf, 0, outBuf, hdrSize, len)
-                            relayUdpSock.send(DatagramPacket(outBuf, 0, hdrSize + len, target))
                             txPackets.incrementAndGet()
                             lastTxAtMs.set(System.currentTimeMillis())
+                            relayUdpSock.send(DatagramPacket(outBuf, 0, hdrSize + len, target))
                             ioErrorCount.set(0)
                         } catch (_: Exception) {
                             if (!active.get() || localWgSock.isClosed || relayUdpSock.isClosed) break
@@ -380,9 +380,9 @@ class WireGuardExitTunnel(
                             }
                             if (totalLen <= rxHdrLen) continue
                             val payloadLen = totalLen - rxHdrLen
-                            localWgSock.send(DatagramPacket(inBuf, rxHdrLen, payloadLen, dstClient))
                             rxPackets.incrementAndGet()
                             lastRxAtMs.set(System.currentTimeMillis())
+                            localWgSock.send(DatagramPacket(inBuf, rxHdrLen, payloadLen, dstClient))
                         } catch (_: Exception) {
                             if (!active.get() || localWgSock.isClosed || relayUdpSock.isClosed) break
                         }
