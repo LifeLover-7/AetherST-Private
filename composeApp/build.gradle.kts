@@ -182,7 +182,7 @@ compose.desktop {
         nativeDistributions {
             targetFormats(org.jetbrains.compose.desktop.application.dsl.TargetFormat.Msi, org.jetbrains.compose.desktop.application.dsl.TargetFormat.Exe)
             packageName = "AetherST-Tunnel"
-            packageVersion = "2.5.0"
+            packageVersion = "2.5.1"
             vendor = "ImMaghzBad"
             description = "AetherST High-Performance Proxy Tunnel"
 

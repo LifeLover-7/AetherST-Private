@@ -1886,7 +1886,7 @@ ${spec.dnsServersJson}
 
                     val requestText = "GET /cdn-cgi/trace HTTP/1.1\r\n" +
                         "Host: $host\r\n" +
-                        "User-Agent: AetherST/2.5.0 (exit-check)\r\n" +
+                        "User-Agent: AetherST/2.5.1 (exit-check)\r\n" +
                         "Accept: text/plain\r\n" +
                         "Connection: close\r\n\r\n"
                     ssl.outputStream.write(requestText.toByteArray(Charsets.US_ASCII))
