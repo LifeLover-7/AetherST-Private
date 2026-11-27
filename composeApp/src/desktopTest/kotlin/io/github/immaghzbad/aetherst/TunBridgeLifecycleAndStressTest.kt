@@ -177,4 +177,50 @@ class TunBridgeLifecycleAndStressTest {
         nowMs.addAndGet(3_500L)
         assertFalse(tracker.isInCooldown())
     }
+
+    @Test
+    fun `dns coalesce suppresses thundering herd retries during upstream outage and recovers after backoff`() {
+        val nowMs = AtomicLong(50_000L)
+        val cache = DnsQueryCache(clockMs = { nowMs.get() })
+        val upstreamCalls = AtomicInteger(0)
+        val firstEntered = CountDownLatch(1)
+        val allowFinish = CountDownLatch(1)
+        val pool = Executors.newFixedThreadPool(32)
+
+        val futures = (0 until 32).map { idx ->
+            pool.submit<ByteArray?> {
+                val q = buildDnsQuery(0x3000 + idx, "stalled-ipv6.example", qtype = 28)
+                cache.resolveCoalesced(q, inFlightWaitMs = 2_000L, failureBackoffMs = 1_500L) {
+                    upstreamCalls.incrementAndGet()
+                    firstEntered.countDown()
+                    allowFinish.await(2, TimeUnit.SECONDS)
+                    null
+                }
+            }
+        }
+        assertTrue(firstEntered.await(2, TimeUnit.SECONDS))
+        Thread.sleep(40)
+        allowFinish.countDown()
+        futures.forEach { assertNull(it.get(4, TimeUnit.SECONDS)) }
+        pool.shutdown()
+
+        assertEquals("Failing 32-way burst must not trigger retry storm", 1, upstreamCalls.get())
+
+        // Immediate retry within failure backoff window is suppressed cleanly
+        val immediate = cache.resolveCoalesced(buildDnsQuery(0x3999, "stalled-ipv6.example", qtype = 28), failureBackoffMs = 1_500L) {
+            upstreamCalls.incrementAndGet()
+            buildDnsResponse(it, ttlSec = 60)
+        }
+        assertNull(immediate)
+        assertEquals(1, upstreamCalls.get())
+
+        // After backoff expires, next query reaches upstream and caches success
+        nowMs.addAndGet(1_600L)
+        val recovered = cache.resolveCoalesced(buildDnsQuery(0x3AAA, "stalled-ipv6.example", qtype = 28), failureBackoffMs = 1_500L) {
+            upstreamCalls.incrementAndGet()
+            buildDnsResponse(it, ttlSec = 60)
+        }
+        assertNotNull(recovered)
+        assertEquals(2, upstreamCalls.get())
+    }
 }

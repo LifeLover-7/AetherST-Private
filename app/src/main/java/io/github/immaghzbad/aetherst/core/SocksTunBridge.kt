@@ -89,7 +89,8 @@ class SocksTunBridge(
     @Volatile private var socksPort: Int = 2020,
     private val mtu: Int = 1280,
     private val blockedPackagesProvider: () -> Set<String>,
-    private val routingEngine: RoutingEngine
+    private val routingEngine: RoutingEngine,
+    private val onUpstreamUnhealthy: ((String) -> Unit)? = null
 ) : TunBridgeControl {
     data class Stats(val txBytes: Long = 0, val rxBytes: Long = 0, val txDropped: Long = 0, val rxDropped: Long = 0, val tcpActive: Int = 0, val udpActive: Int = 0, val rejected: Long = 0)
 
@@ -280,6 +281,8 @@ class SocksTunBridge(
     private val rxBytes = AtomicLong(0)
     private val dnsQueryCounter = AtomicLong(0)
     private val dnsResponseCounter = AtomicLong(0)
+    private val consecutiveUpstreamFailures = AtomicInteger(0)
+    private val lastUnhealthyNotifyMs = AtomicLong(0L)
 
     @Volatile
     private var cachedBlockedPackages: Set<String> = emptySet()
@@ -366,9 +369,26 @@ class SocksTunBridge(
     override fun updateUpstream(host: String, port: Int) {
         socksHost = host
         socksPort = port
+        consecutiveUpstreamFailures.set(0)
         runCatching { dnsResolver.updateUpstream(host, port) }
         associatePool.onUpstreamChanged()
         LogRepository.i("[TunBridge] Upstream switched to $host:$port mtu=$mtu gate=${SocksGate.readiness.value} activeTcp=${tcpSessions.size} activeUdp=${udpSessions.size}")
+    }
+
+    private fun recordUpstreamAttempt(success: Boolean, reason: String) {
+        if (success) {
+            consecutiveUpstreamFailures.set(0)
+            return
+        }
+        if (!isRunning.get() || !isLoopbackUpstream()) return
+        val fails = consecutiveUpstreamFailures.incrementAndGet()
+        if (fails >= 6) {
+            val now = SystemClock.elapsedRealtime()
+            val prev = lastUnhealthyNotifyMs.get()
+            if (now - prev >= 8_000L && lastUnhealthyNotifyMs.compareAndSet(prev, now)) {
+                onUpstreamUnhealthy?.invoke("$reason (failures=$fails)")
+            }
+        }
     }
 
     private fun enqueueTun(data: ByteArray, critical: Boolean = false) {
@@ -1311,6 +1331,7 @@ class SocksTunBridge(
                     } catch (e: Exception) {
                         val gate = SocksGate.readiness.value
                         LogRepository.w("[TunBridge] upstream connect failed target=$targetIpStr:$serverPort gate=$gate err=${e.message}")
+                        recordUpstreamAttempt(false, "TCP upstream connect failed ($socksHost:$socksPort): ${e.message}")
                         sendRstOnce()
                         return
                     }
@@ -1318,6 +1339,7 @@ class SocksTunBridge(
                     out = BufferedOutputStream(s.getOutputStream(), 131072)
                     if (!socksHandshake(ins, out)) {
                         LogRepository.w("[TunBridge] SOCKS5 handshake failed for target=$targetIpStr:$serverPort mtu=$mtu gate=${SocksGate.readiness.value}")
+                        recordUpstreamAttempt(false, "TCP SOCKS5 handshake failed ($socksHost:$socksPort)")
                         sendRstOnce()
                         return
                     }
@@ -1328,6 +1350,7 @@ class SocksTunBridge(
                         sendRstOnce()
                         return
                     }
+                    recordUpstreamAttempt(true, "")
                     s.soTimeout = TCP_READ_SO_TIMEOUT_MS
                 }
                 connected.set(true)
@@ -1601,6 +1624,7 @@ class SocksTunBridge(
                             ctrl.soTimeout = SOCKS_HANDSHAKE_SO_TIMEOUT_MS
                         } catch (e: Exception) {
                             LogRepository.w("[TunBridge] UDP upstream connect failed target=$targetIpStr:$serverPort gate=${SocksGate.readiness.value} err=${e.message}")
+                            recordUpstreamAttempt(false, "UDP upstream connect failed ($socksHost:$socksPort): ${e.message}")
                             close()
                             return
                         }
@@ -1608,6 +1632,7 @@ class SocksTunBridge(
                         val out = ctrl.getOutputStream()
                         if (!socksHandshake(ins, out)) {
                             LogRepository.w("[TunBridge] UDP: SOCKS5 handshake failed for target=$targetIpStr:$serverPort mtu=$mtu gate=${SocksGate.readiness.value}")
+                            recordUpstreamAttempt(false, "UDP SOCKS5 handshake failed ($socksHost:$socksPort)")
                             close()
                             return
                         }
@@ -1620,6 +1645,7 @@ class SocksTunBridge(
                             close()
                             return
                         }
+                        recordUpstreamAttempt(true, "")
                         ctrl.soTimeout = 0
                         relayHost = if (relay.address.isAnyLocalAddress) InetAddress.getByName(socksHost) else relay.address
                         relayPort = relay.port

@@ -42,10 +42,12 @@ class DnsQueryCache(
 ) {
     private val entries = ConcurrentHashMap<DnsQuestionKey, CachedDnsEntry>()
     private val inFlight = ConcurrentHashMap<DnsQuestionKey, CompletableFuture<ByteArray?>>()
+    private val recentFailures = ConcurrentHashMap<DnsQuestionKey, Long>()
 
     val cacheHits = AtomicLong(0)
     val cacheMisses = AtomicLong(0)
     val coalescedHits = AtomicLong(0)
+    val failureBackoffHits = AtomicLong(0)
 
     fun getCached(query: ByteArray): ByteArray? {
         val key = extractQuestionKey(query) ?: return null
@@ -61,16 +63,27 @@ class DnsQueryCache(
 
     /**
      * Resolves a DNS query via cache or coalesced single-flight [upstreamLookup].
-     * Any concurrent callers asking the exact same question share a single upstream call.
+     * Any concurrent callers asking the exact same question share a single upstream call,
+     * including bounded negative backoff when the leader fails so bursts do not retry-storm.
      */
     fun resolveCoalesced(
         query: ByteArray,
-        inFlightWaitMs: Long = 5500L,
+        inFlightWaitMs: Long = 3800L,
+        failureBackoffMs: Long = 1500L,
         upstreamLookup: (ByteArray) -> ByteArray?
     ): ByteArray? {
         val key = extractQuestionKey(query) ?: return upstreamLookup(query)
         val cached = getCached(query)
         if (cached != null) return cached
+
+        val failUntil = recentFailures[key]
+        if (failUntil != null) {
+            if (clockMs() < failUntil) {
+                failureBackoffHits.incrementAndGet()
+                return null
+            }
+            recentFailures.remove(key, failUntil)
+        }
 
         cacheMisses.incrementAndGet()
         val created = CompletableFuture<ByteArray?>()
@@ -81,17 +94,26 @@ class DnsQueryCache(
                 coalescedHits.incrementAndGet()
                 return patchTxId(shared, query)
             }
-            return upstreamLookup(query)?.also { put(query, it) }
+            // Leader failed or timed out: avoid a thundering herd of duplicate upstream queries.
+            return null
         }
 
         return try {
             val fresh = upstreamLookup(query)
             if (fresh != null) {
+                recentFailures.remove(key)
                 put(query, fresh)
+            } else if (failureBackoffMs > 0L) {
+                if (recentFailures.size >= 512) recentFailures.clear()
+                recentFailures[key] = clockMs() + failureBackoffMs
             }
             created.complete(fresh)
             fresh
         } catch (t: Throwable) {
+            if (failureBackoffMs > 0L) {
+                if (recentFailures.size >= 512) recentFailures.clear()
+                recentFailures[key] = clockMs() + failureBackoffMs
+            }
             created.complete(null)
             throw t
         } finally {
@@ -133,6 +155,7 @@ class DnsQueryCache(
 
     fun clear() {
         entries.clear()
+        recentFailures.clear()
         inFlight.values.forEach { it.cancel(false) }
         inFlight.clear()
     }

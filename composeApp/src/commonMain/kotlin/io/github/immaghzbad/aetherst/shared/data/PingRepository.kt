@@ -19,8 +19,43 @@ object PingRepository {
 
     private val mutex = kotlinx.coroutines.sync.Mutex()
 
-    private const val TCP_TIMEOUT_MS = 3000
-    private const val HTTP_TIMEOUT_MS = 5000
+    private const val TCP_TIMEOUT_MS = 4000
+    private const val HTTP_TIMEOUT_MS = 7000
+
+    @Volatile private var cachedClientKey: String? = null
+    @Volatile private var cachedClient: OkHttpClient? = null
+    private val clientLock = Any()
+
+    private fun getOrCreateClient(socksHost: String, socksPort: Int, useProxy: Boolean): OkHttpClient {
+        val key = "$useProxy|$socksHost:$socksPort"
+        synchronized(clientLock) {
+            cachedClient?.let { existing ->
+                if (cachedClientKey == key) return existing
+                runCatching { existing.connectionPool.evictAll() }
+                runCatching { existing.dispatcher.executorService.shutdown() }
+            }
+            val proxy = if (useProxy) Proxy(Proxy.Type.SOCKS, InetSocketAddress(socksHost, socksPort)) else Proxy.NO_PROXY
+            val created = OkHttpClient.Builder()
+                .proxy(proxy)
+                .connectTimeout(HTTP_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
+                .readTimeout(HTTP_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
+                .writeTimeout(HTTP_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
+                .retryOnConnectionFailure(false)
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .connectionPool(ConnectionPool(2, 45, TimeUnit.SECONDS))
+                .build()
+            cachedClient = created
+            cachedClientKey = key
+            return created
+        }
+    }
+
+    private fun evictPooledConnections() {
+        synchronized(clientLock) {
+            runCatching { cachedClient?.connectionPool?.evictAll() }
+        }
+    }
 
     suspend fun runPing(
         socksHost: String,
@@ -36,22 +71,25 @@ object PingRepository {
                 val resolvedHost = socksHost.trim().ifEmpty { "127.0.0.1" }
                 val resolvedPort = if (socksPort in 1..65535) socksPort else 2020
                 val target = parseTarget(url)
-                val tcpMs = measureTcpConnect(target.host, target.port, resolvedHost, resolvedPort, useProxy)
+                val (tcpMs, tcpErr) = measureTcpConnect(target.host, target.port, resolvedHost, resolvedPort, useProxy)
                 if (tcpMs < 0) {
-                    return@withContext -1L to "Tcping failed"
+                    evictPooledConnections()
+                    return@withContext -1L to (tcpErr ?: "TCP failed")
                 }
-                val httpMs = measureHttpWarm(url, resolvedHost, resolvedPort, useProxy)
+                val (httpMs, httpErr) = measureHttpWarm(url, resolvedHost, resolvedPort, useProxy)
                 if (httpMs < 0) {
-                    return@withContext -1L to "HTTP 204 failed"
+                    evictPooledConnections()
+                    return@withContext -1L to (httpErr ?: "HTTP failed")
                 }
                 httpMs to null
             }
             if (result.first >= 0) {
                 _pingState.value = PingState(ms = result.first, isPinging = false)
-                LogRepository.i("Ping: ${result.first}ms via $pingUrl (tcp ${result.first}ms)", "Ping")
+                LogRepository.i("Ping: ${result.first}ms via $pingUrl", "Ping")
             } else {
-                _pingState.value = PingState(ms = -1, isPinging = false, error = "Timeout")
-                LogRepository.w("Ping failed: ${result.second}", "Ping")
+                val reason = result.second ?: "Timeout"
+                _pingState.value = PingState(ms = -1, isPinging = false, error = reason)
+                LogRepository.w("Ping failed: $reason", "Ping")
             }
         } finally {
             mutex.unlock()
@@ -79,7 +117,7 @@ object PingRepository {
         socksHost: String,
         socksPort: Int,
         useProxy: Boolean
-    ): Long {
+    ): Pair<Long, String?> {
         return try {
             val proxy = if (useProxy) Proxy(Proxy.Type.SOCKS, InetSocketAddress(socksHost, socksPort)) else Proxy.NO_PROXY
             val socket = if (useProxy) Socket(proxy) else Socket()
@@ -87,10 +125,10 @@ object PingRepository {
                 s.soTimeout = TCP_TIMEOUT_MS
                 val start = System.nanoTime()
                 s.connect(InetSocketAddress.createUnresolved(host, port), TCP_TIMEOUT_MS)
-                (System.nanoTime() - start) / 1_000_000
+                ((System.nanoTime() - start) / 1_000_000) to null
             }
-        } catch (_: Exception) {
-            -1
+        } catch (e: Exception) {
+            -1L to classifyPingFailure("TCP", e)
         }
     }
 
@@ -99,26 +137,9 @@ object PingRepository {
         socksHost: String,
         socksPort: Int,
         useProxy: Boolean
-    ): Long {
-        val proxy = if (useProxy) Proxy(Proxy.Type.SOCKS, InetSocketAddress(socksHost, socksPort)) else Proxy.NO_PROXY
-        val client = OkHttpClient.Builder()
-            .proxy(proxy)
-            .connectTimeout(HTTP_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
-            .readTimeout(HTTP_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
-            .writeTimeout(HTTP_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
-            .retryOnConnectionFailure(false)
-            .followRedirects(false)
-            .followSslRedirects(false)
-            .connectionPool(ConnectionPool(5, 5, TimeUnit.MINUTES))
-            .build()
+    ): Pair<Long, String?> {
+        val client = getOrCreateClient(socksHost, socksPort, useProxy)
         return try {
-            val warmReq = Request.Builder().url(urlString).get().header("Connection", "keep-alive").build()
-            try {
-                client.newCall(warmReq).execute().use { resp ->
-                    resp.body?.close()
-                }
-            } catch (_: Exception) {
-            }
             val req = Request.Builder().url(urlString).get().header("Connection", "keep-alive").build()
             val start = System.nanoTime()
             val code = client.newCall(req).execute().use { resp ->
@@ -126,16 +147,26 @@ object PingRepository {
                 resp.code
             }
             val elapsed = (System.nanoTime() - start) / 1_000_000
-            if (code == 204 || code == 200) elapsed else -1
-        } catch (_: Exception) {
-            -1
-        } finally {
-            client.connectionPool.evictAll()
-            client.dispatcher.executorService.shutdown()
+            if (code == 204 || code == 200) elapsed to null else -1L to "HTTP $code"
+        } catch (e: Exception) {
+            -1L to classifyPingFailure("HTTP", e)
+        }
+    }
+
+    private fun classifyPingFailure(stage: String, e: Exception): String {
+        val msg = e.message.orEmpty().lowercase()
+        return when {
+            e is java.net.SocketTimeoutException || msg.contains("timed out") -> "$stage Timeout"
+            msg.contains("connection refused") || msg.contains("econnrefused") -> "Proxy Refused"
+            msg.contains("socks") -> "SOCKS5 Error"
+            e is javax.net.ssl.SSLException || msg.contains("ssl") || msg.contains("tls") -> "TLS Error"
+            msg.contains("unknownhost") -> "DNS Error"
+            else -> "$stage Error (${e.javaClass.simpleName})"
         }
     }
 
     fun reset() {
+        evictPooledConnections()
         _pingState.value = PingState()
     }
 

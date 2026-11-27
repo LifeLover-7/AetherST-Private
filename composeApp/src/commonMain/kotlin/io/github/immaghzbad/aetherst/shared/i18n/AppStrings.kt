@@ -876,6 +876,9 @@ interface AppStrings {
     val EXIT_NODE_FIREFOX_ACCOUNT: String
 
     val PROTON_IMPORT_BUTTON: String
+    val PROTON_MANAGE_TITLE: String
+    val PROTON_MANAGE_SUBTITLE: String
+    val PROTON_MANAGE_SAVED_PREFIX: String
     val PROTON_CONNECT_PRIMARY_FIRST_TITLE: String
     val PROTON_CONNECT_PRIMARY_FIRST_DESC: String
     val PROTON_OPEN_ANYWAY: String

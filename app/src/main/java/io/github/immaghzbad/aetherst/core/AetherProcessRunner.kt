@@ -227,7 +227,7 @@ class AetherProcessRunner(private val context: Context) {
             val forceHttpProxy = config.httpProxyEnabled || config.exitNodeMode != ExitNodeMode.DIRECT
             if (forceHttpProxy) {
                 val httpBindHost = bindAddress.substringBefore(':')
-                val safeHttpPort = config.httpPort.ifBlank { "1820" }
+                val safeHttpPort = config.httpPort.ifBlank { "2021" }
                 commandList.add("--http-proxy")
                 commandList.add("$httpBindHost:$safeHttpPort")
             }
@@ -444,7 +444,7 @@ class AetherProcessRunner(private val context: Context) {
 
             if (forceHttpProxy) {
                 val httpBindHost = bindAddress.substringBefore(':')
-                val safeHttpPort = config.httpPort.ifBlank { "1820" }
+                val safeHttpPort = config.httpPort.ifBlank { "2021" }
                 env["AETHER_HTTP_PROXY"] = "$httpBindHost:$safeHttpPort"
             }
 
@@ -481,6 +481,10 @@ class AetherProcessRunner(private val context: Context) {
             }
 
             env["AETHER_WG_KEEPALIVE"] = if (config.keepaliveEnabled) config.keepalive.toString() else "0"
+            if (config.exitNodeMode == ExitNodeMode.CUSTOM_WG) {
+                // Allow modest handshake/handoff headroom on nested Proton WireGuard before declaring Layer-1 WG stale.
+                env["AETHER_WG_STALE_SECS"] = "20"
+            }
             env["AETHER_WG_ENDPOINT_COOLDOWN_SECS"] = config.wgEndpointCooldownSecs.toString()
             env["AETHER_MASQUE_VALIDATE_SECS"] = config.validateSecs.toString()
             env["AETHER_WG_VALIDATE_SECS"] = config.validateSecs.toString()
@@ -731,7 +735,6 @@ class AetherProcessRunner(private val context: Context) {
                     lower.contains("wiw ready") ||
                     lower.contains("warp-in-warp ready") ||
                     (goolOuterValidated && lower.contains("serving socks5") && !lower.contains("[outer]")) ||
-                    (lower.contains("socks") && lower.contains("listening") && lower.contains("1819")) ||
                     (lower.contains("socks") && lower.contains("listening") && (lower.contains("2020") || (lastBindAddress.isNotEmpty() && lower.contains(lastBindAddress.lowercase())))) ||
                     (lower.contains("exit location") && lower.contains("accepted")) -> {
                         quickRetryPending.set(false)
@@ -760,7 +763,7 @@ class AetherProcessRunner(private val context: Context) {
                     lower.contains("mim exit:") ||
                     (lower.contains("inner") && lower.contains("tunnel validated")) ||
                     (mimOuterValidated && !lower.contains("[outer]") && lower.contains("could not read the exit of")) ||
-                    (lower.contains("socks") && lower.contains("listening") && (lower.contains("1819") || lower.contains("2020") || (lastBindAddress.isNotEmpty() && lower.contains(lastBindAddress.lowercase())))) ||
+                    (lower.contains("socks") && lower.contains("listening") && (lower.contains("2020") || (lastBindAddress.isNotEmpty() && lower.contains(lastBindAddress.lowercase())))) ||
                     (lower.contains("exit location") && lower.contains("accepted")) -> {
                         quickRetryPending.set(false)
                         dataPlaneOk = true
@@ -797,7 +800,6 @@ class AetherProcessRunner(private val context: Context) {
                 SocksGate.setReady(SocksReadiness.PROBED_OK)
                 updateState(ConnectionStatus.DATAPLANE_VALIDATED, attemptId)
                 if (lower.contains("serving socks5") ||
-                    (lower.contains("socks") && lower.contains("listening") && lower.contains("1819")) ||
                     (lower.contains("socks") && lower.contains("listening") && (lower.contains("2020") || (lastBindAddress.isNotEmpty() && lower.contains(lastBindAddress.lowercase())))) ||
                     lower.contains("exposing socks5")) {
                     updateState(ConnectionStatus.SOCKS_READY, attemptId)
@@ -922,7 +924,7 @@ class AetherProcessRunner(private val context: Context) {
 
     /**
      * Cleans up any legacy custom-wg-inner TOML or lastconn files so Layer-1 `libaether.so`
-     * always establishes a pure, clean Cloudflare WARP/MASQUE internal proxy on 127.0.0.1:1819,
+     * always establishes a pure, clean Cloudflare WARP/MASQUE internal proxy on 127.0.0.1:2020,
      * while Layer-2 `libsing-box.so` (`WireGuardExitTunnel`) handles ProtonVPN on 127.0.0.1:10805.
      */
     private fun cleanupCustomWireGuardArtifacts(

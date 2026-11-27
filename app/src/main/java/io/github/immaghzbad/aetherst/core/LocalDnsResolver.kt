@@ -57,13 +57,12 @@ class LocalDnsResolver(
     private fun resolveViaSocksWithRetry(query: ByteArray, serverIp: String): ByteArray? {
         resolveViaSocks(query, serverIp)?.let { return it }
         if (closed.get()) return null
-        try {
-            Thread.sleep(40L)
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
-            return null
+        // When an IPv6 DNS address (e.g. 2606:4700:4700::1111) fails through an IPv4-only exit tunnel,
+        // fall back immediately to IPv4 DNS rather than repeating the same dead IPv6 attempt.
+        if (serverIp.contains(':')) {
+            return resolveViaSocks(query, "1.1.1.1")
         }
-        return resolveViaSocks(query, serverIp)
+        return null
     }
 
     private fun isUsableQuery(data: ByteArray): Boolean {
@@ -80,8 +79,8 @@ class LocalDnsResolver(
         runCatching { vpnService.protect(socket) }
         return try {
             socket.tcpNoDelay = true
-            socket.connect(InetSocketAddress(socksHost, socksPort), 3000)
-            socket.soTimeout = 4000
+            socket.connect(InetSocketAddress(socksHost, socksPort), 2500)
+            socket.soTimeout = 3000
             val ins = socket.getInputStream()
             val out = socket.getOutputStream()
             out.write(byteArrayOf(5, 1, 0))

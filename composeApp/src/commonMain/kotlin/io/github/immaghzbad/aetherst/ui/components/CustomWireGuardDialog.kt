@@ -44,6 +44,7 @@ fun CustomWireGuardDialog(
     profiles: List<CustomWireGuardConfig> = emptyList(),
     autoSelect: Boolean = false,
     connectionStatus: ConnectionStatus = ConnectionStatus.STOPPED,
+    preferredSocksPort: Int = 2020,
     onSave: (CustomWireGuardConfig) -> Unit = {},
     onSaveAll: ((CustomWireGuardConfig, List<CustomWireGuardConfig>, Boolean) -> Unit)? = null,
     onDismiss: () -> Unit,
@@ -121,7 +122,7 @@ fun CustomWireGuardDialog(
         isProbingPing = true
         coroutineScope.launch {
             val probed = withContext(Dispatchers.Default) {
-                WireGuardExitTunnel.probeProfilesFast(profileList, timeoutMs = 1200)
+                WireGuardExitTunnel.probeProfilesFast(profileList, timeoutMs = 1200, preferredSocksPort = preferredSocksPort)
             }
             profileList = probed
             val updatedActive = probed.firstOrNull { it.id == activeConfig.id || it.endpoint == activeConfig.endpoint }
@@ -396,6 +397,79 @@ fun CustomWireGuardDialog(
                             Spacer(modifier = Modifier.height(12.dp))
                         }
 
+                        // Proton Auto-Import Primary Action Banner — always visible so users can download new
+                        // configs over another active protocol (e.g. Firefox VPN) even when profiles exist.
+                        Card(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable {
+                                    val isPrimaryConnected = connectionStatus == ConnectionStatus.RUNNING || connectionStatus == ConnectionStatus.TUN_ACTIVE
+                                    if (!isPrimaryConnected) {
+                                        showTunnelAdvisoryDialog = true
+                                    } else {
+                                        showProtonWebView = true
+                                    }
+                                },
+                            colors = CardDefaults.cardColors(containerColor = Color(0xFF6D4AFF).copy(alpha = 0.18f)),
+                            border = BorderStroke(1.dp, Color(0xFF6D4AFF).copy(alpha = 0.5f))
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(30.dp)
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(Color(0xFF6D4AFF)),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(Icons.Default.Shield, null, tint = Color.White, modifier = Modifier.size(16.dp))
+                                    }
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Column {
+                                        Text(
+                                            text = strings.PROTON_IMPORT_BUTTON,
+                                            fontWeight = FontWeight.Bold,
+                                            color = Color.White,
+                                            fontSize = 12.sp
+                                        )
+                                        Text(
+                                            text = strings.PROTON_WEBVIEW_SUBTITLE,
+                                            color = AppPalette.textSecondary,
+                                            fontSize = 10.sp,
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+                                Button(
+                                    onClick = {
+                                        val isPrimaryConnected = connectionStatus == ConnectionStatus.RUNNING || connectionStatus == ConnectionStatus.TUN_ACTIVE
+                                        if (!isPrimaryConnected) {
+                                            showTunnelAdvisoryDialog = true
+                                        } else {
+                                            showProtonWebView = true
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(8.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF6D4AFF)),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                ) {
+                                    Text("Proton", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(10.dp))
+
                         // Add / Manual Input Box (Collapsible)
                         if (showManualInput || profileList.isEmpty()) {
                             Card(
@@ -405,78 +479,6 @@ fun CustomWireGuardDialog(
                                 border = BorderStroke(1.dp, Color(0xFF262C3D))
                             ) {
                                 Column(modifier = Modifier.padding(12.dp)) {
-                                    // Proton Auto-Import Primary Action Banner
-                                    Card(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(12.dp))
-                                            .clickable {
-                                                val isPrimaryConnected = connectionStatus == ConnectionStatus.RUNNING || connectionStatus == ConnectionStatus.TUN_ACTIVE
-                                                if (!isPrimaryConnected) {
-                                                    showTunnelAdvisoryDialog = true
-                                                } else {
-                                                    showProtonWebView = true
-                                                }
-                                            },
-                                        colors = CardDefaults.cardColors(containerColor = Color(0xFF6D4AFF).copy(alpha = 0.18f)),
-                                        border = BorderStroke(1.dp, Color(0xFF6D4AFF).copy(alpha = 0.5f))
-                                    ) {
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.SpaceBetween
-                                        ) {
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                modifier = Modifier.weight(1f)
-                                            ) {
-                                                Box(
-                                                    modifier = Modifier
-                                                        .size(30.dp)
-                                                        .clip(RoundedCornerShape(8.dp))
-                                                        .background(Color(0xFF6D4AFF)),
-                                                    contentAlignment = Alignment.Center
-                                                ) {
-                                                    Icon(Icons.Default.Shield, null, tint = Color.White, modifier = Modifier.size(16.dp))
-                                                }
-                                                Spacer(modifier = Modifier.width(10.dp))
-                                                Column {
-                                                    Text(
-                                                        text = strings.PROTON_IMPORT_BUTTON,
-                                                        fontWeight = FontWeight.Bold,
-                                                        color = Color.White,
-                                                        fontSize = 12.sp
-                                                    )
-                                                    Text(
-                                                        text = strings.PROTON_WEBVIEW_SUBTITLE,
-                                                        color = AppPalette.textSecondary,
-                                                        fontSize = 10.sp,
-                                                        maxLines = 1
-                                                    )
-                                                }
-                                            }
-                                            Button(
-                                                onClick = {
-                                                    val isPrimaryConnected = connectionStatus == ConnectionStatus.RUNNING || connectionStatus == ConnectionStatus.TUN_ACTIVE
-                                                    if (!isPrimaryConnected) {
-                                                        showTunnelAdvisoryDialog = true
-                                                    } else {
-                                                        showProtonWebView = true
-                                                    }
-                                                },
-                                                shape = RoundedCornerShape(8.dp),
-                                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF6D4AFF)),
-                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                                            ) {
-                                                Text("Proton", fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                                            }
-                                        }
-                                    }
-
-                                    Spacer(modifier = Modifier.height(10.dp))
-
                                     // Secondary action buttons: Import .conf file & Paste from clipboard
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),

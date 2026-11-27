@@ -137,4 +137,38 @@ class PortAlignmentConfigTest {
         val secondLaunch = AetherConfigRepository.createForTest(freshStrict)
         assertFalse(secondLaunch.config.value.bypassIran)
     }
+
+    @Test
+    fun migratesLegacy1819And1820DefaultsTo2020And2021WhilePreservingCustomPorts() {
+        val legacyDefaultSettings = InMemorySettings(
+            mapOf(
+                "socks_port" to "1819",
+                "http_port" to "1820",
+                "manual_socks_port" to "1819",
+                "manual_http_port" to "1820"
+            )
+        )
+        val migratedRepo = AetherConfigRepository.createForTest(legacyDefaultSettings)
+        assertEquals("2020", migratedRepo.config.value.socksPort)
+        assertEquals("2021", migratedRepo.config.value.httpPort)
+        assertEquals("2020", legacyDefaultSettings.getString("manual_socks_port", ""))
+        assertEquals("2021", legacyDefaultSettings.getString("manual_http_port", ""))
+
+        // Re-running if user subsequently sets a custom port 1819 after migration stays untouched
+        migratedRepo.updateConfig(migratedRepo.config.value.copy(socksPort = "1819", httpPort = "1820"))
+        val relaunched = AetherConfigRepository.createForTest(legacyDefaultSettings)
+        assertEquals("1819", relaunched.config.value.socksPort)
+        assertEquals("1820", relaunched.config.value.httpPort)
+
+        // Custom user ports before migration must never be overwritten
+        val customSettings = InMemorySettings(
+            mapOf(
+                "socks_port" to "9050",
+                "http_port" to "9051"
+            )
+        )
+        val customRepo = AetherConfigRepository.createForTest(customSettings)
+        assertEquals("9050", customRepo.config.value.socksPort)
+        assertEquals("9051", customRepo.config.value.httpPort)
+    }
 }

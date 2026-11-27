@@ -363,6 +363,9 @@ class AetherProcessRunner(private val context: PlatformContext) {
         }
 
         env["AETHER_WG_KEEPALIVE"] = if (config.keepaliveEnabled) config.keepalive.toString() else "0"
+        if (config.exitNodeMode == ExitNodeMode.CUSTOM_WG) {
+            env["AETHER_WG_STALE_SECS"] = "20"
+        }
         env["AETHER_WG_ENDPOINT_COOLDOWN_SECS"] = config.wgEndpointCooldownSecs.toString()
         env["AETHER_MASQUE_VALIDATE_SECS"] = config.validateSecs.toString()
         env["AETHER_WG_VALIDATE_SECS"] = config.validateSecs.toString()
@@ -510,7 +513,7 @@ class AetherProcessRunner(private val context: PlatformContext) {
                     lower.contains("mim exit:") ||
                     (lower.contains("inner") && lower.contains("tunnel validated")) ||
                     (mimOuterValidated && !lower.contains("[outer]") && lower.contains("could not read the exit of")) ||
-                    (lower.contains("socks") && lower.contains("listening") && (lower.contains("1819") || lower.contains("2020") || (lastBindAddress.isNotEmpty() && lower.contains(lastBindAddress.lowercase())))) ||
+                    (lower.contains("socks") && lower.contains("listening") && (lower.contains("2020") || (lastBindAddress.isNotEmpty() && lower.contains(lastBindAddress.lowercase())))) ||
                     (lower.contains("exit location") && lower.contains("accepted"))
                 ) {
                     updateState(ConnectionStatus.RUNNING, attemptId)
@@ -535,7 +538,6 @@ class AetherProcessRunner(private val context: PlatformContext) {
                     lower.contains("gool exit:") ||
                     lower.contains("warp-in-warp exit:") ||
                     (goolOuterValidated && lower.contains("serving socks5") && !lower.contains("[outer]")) ||
-                    (lower.contains("socks") && lower.contains("listening") && lower.contains("1819")) ||
                     (lower.contains("socks") && lower.contains("listening") && (lower.contains("2020") || (lastBindAddress.isNotEmpty() && lower.contains(lastBindAddress.lowercase())))) ||
                     (lower.contains("exit location") && lower.contains("accepted"))
                 ) {

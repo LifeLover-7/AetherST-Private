@@ -9,6 +9,7 @@ import io.github.immaghzbad.aetherst.shared.core.DesktopKillSwitch
 import io.github.immaghzbad.aetherst.shared.core.DesktopRoutingManager
 import io.github.immaghzbad.aetherst.shared.core.TunHelper
 import io.github.immaghzbad.aetherst.shared.data.LogRepository
+import io.github.immaghzbad.aetherst.shared.data.PingRepository
 import io.github.immaghzbad.aetherst.shared.model.AetherConfig
 import io.github.immaghzbad.aetherst.shared.model.AetherIpMode
 import io.github.immaghzbad.aetherst.shared.model.AetherProtocol
@@ -33,12 +34,19 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import java.io.File
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.ServerSocket
+import java.net.Socket
 import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.runBlocking
 
 /**
  * Security, Kill Switch hardening, Android regression parity, and routing/QUIC/MTU audit tests.
@@ -402,7 +410,7 @@ class DesktopStabilityAndSecurityTest {
 
         val desktopIpv4 = WireGuardExitTunnel(
             config = dualWg,
-            primarySocksPort = 1819,
+            primarySocksPort = 2020,
             localListenPort = reservePort(),
             forceIpv4ExitDns = true
         )
@@ -413,7 +421,7 @@ class DesktopStabilityAndSecurityTest {
             mtu = WireGuardExitTunnel.INNER_WG_SAFE_MTU
         )
         val method1b = desktopIpv4.buildSingBoxSocksDetourConfig(
-            listenPort = reservePort(), primarySocksHost = "127.0.0.1", primarySocksPort = 1819,
+            listenPort = reservePort(), primarySocksHost = "127.0.0.1", primarySocksPort = 2020,
             endpointHost = "149.34.244.142", endpointPort = 51820, v4 = dualWg.addressV4, v6 = dualWg.addressV6,
             privateKey = privKey, publicKey = pubKey, presharedKey = psk,
             allowedIpsV4 = dualWg.allowedIpsV4, allowedIpsV6 = dualWg.allowedIpsV6,
@@ -437,7 +445,7 @@ class DesktopStabilityAndSecurityTest {
         // Regression test for Android: forceIpv4ExitDns=false MUST keep identical dual-stack config even at mtu=1120
         val androidParity = WireGuardExitTunnel(
             config = dualWg,
-            primarySocksPort = 1819,
+            primarySocksPort = 2020,
             localListenPort = reservePort(),
             forceIpv4ExitDns = false
         )
@@ -533,5 +541,244 @@ class DesktopStabilityAndSecurityTest {
         assertFalse("Manual MIM hops must not be wiped by --mim-scan", mimCmd.contains("--mim-scan"))
         assertFalse("Layer-2 exit mode must not apply DIRECT --exit-loc !IR", mimCmd.contains("--exit-loc"))
         assertEquals("mim", mimEnv["AETHER_PROTOCOL"])
+        assertEquals("20", mimEnv["AETHER_WG_STALE_SECS"])
+    }
+
+    @Test
+    fun `proton wireguard tunnel refuses silent direct fallback when layer-1 socks proxy is unreachable`() {
+        val deadSocksPort = reservePort()
+        val wgCfg = CustomWireGuardConfig(
+            id = "wg-no-bypass",
+            name = "Proton-NoBypass",
+            privateKey = "aAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            publicKey = "bBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
+            addressV4 = "10.2.0.2/32",
+            dns = "10.2.0.1",
+            endpoint = "149.34.244.142:51820",
+            allowedIpsV4 = "0.0.0.0/0"
+        )
+        val tunnel = WireGuardExitTunnel(
+            config = wgCfg,
+            workingDir = tempDir.absolutePath,
+            primarySocksHost = "127.0.0.1",
+            primarySocksPort = deadSocksPort,
+            localListenPort = reservePort(),
+            allowDirectWarpFallback = false
+        )
+        val started = tunnel.start()
+        assertFalse("Chained WireGuard MUST fail cleanly instead of bypassing Layer-1", started)
+        assertTrue(
+            "Expected explicit Layer-1 readiness error, got: ${tunnel.lastErrorMessage}",
+            tunnel.lastErrorMessage?.contains("Layer-1 Aether proxy") == true
+        )
+        assertFalse("Method 3 direct-WARP config must never be written when fallback disabled", File(tempDir, "singbox-wg-w2w.json").exists())
+    }
+
+    @Test
+    fun `proton wireguard sing-box configs honor internal dns 10_2_0_1 set 6s connect_timeout and validate`() {
+        val singBox = DesktopBinaryManager().prepareBinary("sing-box")
+        assertTrue("Expected sing-box.exe at $singBox", File(singBox).isFile)
+
+        val ipv4OnlyProton = CustomWireGuardConfig(
+            id = "wg-v4-proton",
+            name = "Proton-V4",
+            privateKey = "aAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            publicKey = "bBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
+            addressV4 = "10.2.0.2/32",
+            dns = "10.2.0.1",
+            mtu = WireGuardExitTunnel.INNER_WG_SAFE_MTU,
+            endpoint = "149.34.244.142:51820",
+            allowedIpsV4 = "0.0.0.0/0"
+        )
+        val tunnel = WireGuardExitTunnel(
+            config = ipv4OnlyProton,
+            primarySocksHost = "127.0.0.1",
+            primarySocksPort = 2020,
+            localListenPort = reservePort(),
+            forceIpv4ExitDns = false
+        )
+
+        val m1a = tunnel.buildSingBoxBridgedProtonConfig(
+            listenPort = reservePort(),
+            bridgeHost = "127.0.0.1",
+            bridgePort = reservePort(),
+            v4 = ipv4OnlyProton.addressV4,
+            v6 = "",
+            privateKey = ipv4OnlyProton.privateKey,
+            publicKey = ipv4OnlyProton.publicKey,
+            allowedIpsV4 = ipv4OnlyProton.allowedIpsV4,
+            allowedIpsV6 = "",
+            mtu = WireGuardExitTunnel.INNER_WG_SAFE_MTU,
+            dnsServers = ipv4OnlyProton.dns
+        )
+        val m1b = tunnel.buildSingBoxSocksDetourConfig(
+            listenPort = reservePort(),
+            primarySocksHost = "127.0.0.1",
+            primarySocksPort = 2020,
+            endpointHost = "149.34.244.142",
+            endpointPort = 51820,
+            v4 = ipv4OnlyProton.addressV4,
+            v6 = "",
+            privateKey = ipv4OnlyProton.privateKey,
+            publicKey = ipv4OnlyProton.publicKey,
+            allowedIpsV4 = ipv4OnlyProton.allowedIpsV4,
+            allowedIpsV6 = "",
+            mtu = WireGuardExitTunnel.INNER_WG_SAFE_MTU,
+            dnsServers = ipv4OnlyProton.dns
+        )
+
+        for ((name, cfg) in listOf("proton-m1a" to m1a, "proton-m1b" to m1b)) {
+            val root = json.parseToJsonElement(cfg).jsonObject
+            val dns = root["dns"]!!.jsonObject
+            assertEquals("ipv4_only", dns["strategy"]?.jsonPrimitive?.content)
+            val tags = dns["servers"]!!.jsonArray.map { it.jsonObject["tag"]!!.jsonPrimitive.content }
+            assertTrue("$name must include Proton UDP DNS server", tags.contains("dns-wg-udp-0"))
+            assertTrue("$name must include Proton TCP DNS server", tags.contains("dns-wg-tcp-0"))
+            assertTrue("$name must set bounded connect_timeout on endpoints", cfg.contains("\"connect_timeout\": \"6s\""))
+            assertEquals("dns-wg-udp-0", root["route"]!!.jsonObject["default_domain_resolver"]?.jsonPrimitive?.content)
+            assertValidSingBoxConfig(singBox, "$name.json", cfg)
+        }
+    }
+
+    @Test
+    fun `socks5 udp bridge detects control EOF reassociates transparently and fires unhealthy callback when upstream gone`() {
+        val running = AtomicBoolean(true)
+        val udpRelay = DatagramSocket(InetSocketAddress("127.0.0.1", 0))
+        val udpPort = udpRelay.localPort
+        val udpEchoThread = Thread {
+            val buf = ByteArray(1024)
+            while (running.get() && !udpRelay.isClosed) {
+                val pkt = try { DatagramPacket(buf, buf.size) .also { udpRelay.receive(it) } } catch (_: Exception) { break }
+                // Echo back identically (header + payload already shaped as valid SOCKS5 UDP reply for test)
+                runCatching { udpRelay.send(DatagramPacket(pkt.data, pkt.offset, pkt.length, pkt.address, pkt.port)) }
+            }
+        }.apply { isDaemon = true; start() }
+
+        val activeCtrls = java.util.Collections.synchronizedList(mutableListOf<Socket>())
+        val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+        val socksPort = server.localPort
+        val associateCount = AtomicInteger(0)
+
+        val acceptThread = Thread {
+            while (running.get() && !server.isClosed) {
+                val sock = try { server.accept() } catch (_: Exception) { break }
+                activeCtrls.add(sock)
+                Thread {
+                    runCatching {
+                        val ins = sock.getInputStream()
+                        val out = sock.getOutputStream()
+                        val greet = ByteArray(3)
+                        if (ins.readNBytes(greet, 0, 3) < 3) return@runCatching
+                        out.write(byteArrayOf(0x05, 0x00))
+                        out.flush()
+                        val req = ByteArray(10)
+                        if (ins.readNBytes(req, 0, 10) < 10) return@runCatching
+                        assertEquals("Must request RFC1928 0.0.0.0:0 UDP ASSOCIATE", 3, req[1].toInt())
+                        assertEquals("DST.PORT must be 0", 0, req[8].toInt() or req[9].toInt())
+                        associateCount.incrementAndGet()
+                        out.write(
+                            byteArrayOf(
+                                0x05, 0x00, 0x00, 0x01,
+                                127, 0, 0, 1,
+                                ((udpPort ushr 8) and 0xFF).toByte(),
+                                (udpPort and 0xFF).toByte()
+                            )
+                        )
+                        out.flush()
+                        while (running.get() && !sock.isClosed) {
+                            if (ins.read() < 0) break
+                        }
+                    }
+                }.apply { isDaemon = true; start() }
+            }
+        }.apply { isDaemon = true; start() }
+
+        val unhealthyLatch = CountDownLatch(1)
+        val unhealthyReasons = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val wgCfg = CustomWireGuardConfig(
+            id = "wg-bridge-test",
+            name = "BridgeTest",
+            privateKey = "aAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            publicKey = "bBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
+            addressV4 = "10.2.0.2/32",
+            endpoint = "127.0.0.1:51820"
+        )
+        // Use a reflection-free inner instance via WireGuardExitTunnel helper
+        val tunnel = WireGuardExitTunnel(
+            config = wgCfg,
+            workingDir = tempDir.absolutePath,
+            primarySocksHost = "127.0.0.1",
+            primarySocksPort = socksPort,
+            localListenPort = reservePort(),
+            onUnhealthy = { r ->
+                unhealthyReasons.add(r)
+                unhealthyLatch.countDown()
+            }
+        )
+        val isRunningField = WireGuardExitTunnel::class.java.getDeclaredField("isRunning").apply { isAccessible = true }
+        (isRunningField.get(tunnel) as AtomicBoolean).set(true)
+
+        val bridge = tunnel.LocalSocks5UdpBridge(
+            socksHost = "127.0.0.1",
+            socksPort = socksPort,
+            remoteHost = "127.0.0.1",
+            remotePort = 51820,
+            retryDelaysMs = longArrayOf(30L, 40L)
+        )
+        try {
+            assertTrue(bridge.start())
+            assertTrue(bridge.isBridgeHealthy())
+            assertEquals(1, associateCount.get())
+
+            // Verify live UDP packet roundtrip through the SOCKS5 UDP relay
+            DatagramSocket(InetSocketAddress("127.0.0.1", 0)).use { clientSock ->
+                clientSock.soTimeout = 2000
+                val payload = byteArrayOf(1, 2, 3, 4, 5)
+                clientSock.send(DatagramPacket(payload, payload.size, InetSocketAddress("127.0.0.1", bridge.listenPort)))
+                val rx = ByteArray(64)
+                val rxPkt = DatagramPacket(rx, rx.size)
+                clientSock.receive(rxPkt)
+                assertEquals(payload.size, rxPkt.length)
+            }
+
+            // Simulate transient Layer-1 restart by dropping first TCP control socket while server still accepts
+            synchronized(activeCtrls) { activeCtrls.firstOrNull()?.close() }
+            val deadline = System.currentTimeMillis() + 2500L
+            while (associateCount.get() < 2 && System.currentTimeMillis() < deadline) {
+                Thread.sleep(30)
+            }
+            assertEquals("Bridge must transparently re-associate on ctrl EOF", 2, associateCount.get())
+            assertTrue("Bridge must stay healthy after re-associate", bridge.isBridgeHealthy())
+            assertEquals(0, unhealthyLatch.count.let { if (it == 0L) 1 else 0 })
+
+            // Now simulate permanent Layer-1 shutdown -> unhealthy callback must fire instead of silent stall
+            running.set(false)
+            runCatching { server.close() }
+            synchronized(activeCtrls) { activeCtrls.forEach { runCatching { it.close() } } }
+            assertTrue("Unhealthy callback should fire when Layer-1 stays down", unhealthyLatch.await(3, TimeUnit.SECONDS))
+            assertFalse(bridge.isBridgeHealthy())
+            assertTrue(unhealthyReasons.isNotEmpty())
+        } finally {
+            running.set(false)
+            runCatching { bridge.close() }
+            runCatching { tunnel.stop() }
+            runCatching { server.close() }
+            runCatching { udpRelay.close() }
+            acceptThread.join(500)
+            udpEchoThread.join(500)
+        }
+    }
+
+    @Test
+    fun `ping repository surfaces diagnostic error on refused proxy instead of generic Timeout`() = runBlocking {
+        PingRepository.reset()
+        val deadPort = reservePort()
+        PingRepository.runPing("127.0.0.1", deadPort, useProxy = true, pingUrl = "https://www.gstatic.com/generate_204")
+        val state = PingRepository.pingState.value
+        assertEquals(-1L, state.ms)
+        assertFalse(state.isPinging)
+        assertNotNull(state.error)
+        assertEquals("Proxy Refused", state.error)
+        PingRepository.reset()
     }
 }

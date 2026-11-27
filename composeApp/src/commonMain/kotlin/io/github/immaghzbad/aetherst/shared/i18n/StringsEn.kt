@@ -876,6 +876,9 @@ object StringsEn : AppStrings {
     override val EXIT_NODE_FIREFOX_ACCOUNT = "Mozilla Account Email (Optional)"
 
     override val PROTON_IMPORT_BUTTON = "Auto-Import from Proton Account"
+    override val PROTON_MANAGE_TITLE = "Download / Import Proton Configs"
+    override val PROTON_MANAGE_SUBTITLE = "Manage or fetch WireGuard profiles via active tunnel without disconnecting"
+    override val PROTON_MANAGE_SAVED_PREFIX = "Saved profiles: "
     override val PROTON_CONNECT_PRIMARY_FIRST_TITLE = "Connect Primary Tunnel First"
     override val PROTON_CONNECT_PRIMARY_FIRST_DESC = "Proton VPN services are blocked on restricted networks. Please connect your primary tunnel (WireGuard / MASQUE / GOOL) first so the Proton login page can open without censorship."
     override val PROTON_OPEN_ANYWAY = "Open Anyway"

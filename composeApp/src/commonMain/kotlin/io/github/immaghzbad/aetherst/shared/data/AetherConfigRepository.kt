@@ -66,6 +66,7 @@ class AetherConfigRepository private constructor(private val settings: Settings)
 
     private fun loadConfig(): AetherConfig {
         migrateCoreLoggingDefault()
+        migrateLegacyDefaultPorts()
         return readFromSettings("")
     }
 
@@ -81,6 +82,27 @@ class AetherConfigRepository private constructor(private val settings: Settings)
             settings.putString("manual_core_log_level", AetherLogLevel.INFO.name)
         }
         settings.putBoolean("core_logging_default_v2", true)
+    }
+
+    /**
+     * One-shot idempotent migration from legacy default local ports (1819 SOCKS / 1820 HTTP)
+     * to the aligned 2020 / 2021 defaults. Any non-default custom ports chosen by the user are preserved.
+     */
+    private fun migrateLegacyDefaultPorts() {
+        if (settings.getBoolean("default_ports_migrated_2020", false)) return
+        for (prefix in listOf("", "manual_")) {
+            val sKey = "${prefix}socks_port"
+            val hKey = "${prefix}http_port"
+            val currentSocks = settings.getString(sKey, "").trim()
+            val currentHttp = settings.getString(hKey, "").trim()
+            if (currentSocks == "1819") {
+                settings.putString(sKey, "2020")
+            }
+            if (currentHttp == "1820") {
+                settings.putString(hKey, "2021")
+            }
+        }
+        settings.putBoolean("default_ports_migrated_2020", true)
     }
 
     private fun loadManualConfig(): AetherConfig {

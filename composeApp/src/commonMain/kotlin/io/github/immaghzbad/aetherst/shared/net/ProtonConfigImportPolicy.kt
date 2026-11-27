@@ -1,5 +1,6 @@
 package io.github.immaghzbad.aetherst.shared.net
 
+import io.github.immaghzbad.aetherst.shared.model.AetherConfig
 import io.github.immaghzbad.aetherst.shared.model.CustomWireGuardConfig
 
 data class ProfileMergeResult(
@@ -79,6 +80,18 @@ object ProtonConfigImportPolicy {
             if (it.length > 10) "${it.take(6)}...${it.takeLast(4)}" else if (it.isEmpty()) "none" else "***"
         }
         return "name='${cfg.displayName}' endpoint='${cfg.endpoint}' mtu=${cfg.mtu} addr4='${cfg.addressV4}' addr6='${cfg.addressV6}' pub=$pubPreview priv=[REDACTED]"
+    }
+
+    fun isBackgroundProtonSaveAllowed(
+        oldConfig: AetherConfig,
+        newConfig: AetherConfig
+    ): Boolean {
+        if (oldConfig.exitNodeMode != newConfig.exitNodeMode) return false
+        return oldConfig.copy(
+            customWgConfig = newConfig.customWgConfig,
+            customWgProfiles = newConfig.customWgProfiles,
+            customWgAutoSelect = newConfig.customWgAutoSelect
+        ) == newConfig
     }
 
     private fun buildDeterministicId(endpointLower: String, publicKey: String): String {

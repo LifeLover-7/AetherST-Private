@@ -625,6 +625,23 @@ private fun ConnectionPage(
                     )
                 }
 
+                if (config.exitNodeMode != ExitNodeMode.CUSTOM_WG) {
+                    AppDivider()
+                    val savedWgCount = config.customWgProfiles.size.let { if (it == 0 && config.customWgConfig.isValid()) 1 else it }
+                    val protonManageSub = if (savedWgCount > 0) {
+                        "${strings.PROTON_MANAGE_SAVED_PREFIX}$savedWgCount • ${strings.PROTON_MANAGE_SUBTITLE}"
+                    } else {
+                        strings.PROTON_MANAGE_SUBTITLE
+                    }
+                    IosActionRow(
+                        icon = Icons.Default.Shield,
+                        iconBg = Color(0xFF6D4AFF),
+                        title = strings.PROTON_MANAGE_TITLE,
+                        subtitle = protonManageSub,
+                        onClick = { showCustomWgDialog = true }
+                    )
+                }
+
                 if (isAndroid) {
                     AppDivider()
                     IosSwitchRow(icon = Icons.Default.Share, iconBg = AppPalette.accentVariantAlt, title = strings.SHARE_HOTSPOT, subtitle = strings.SHARE_HOTSPOT_SUB, checked = config.shareHotspot, onCheckedChange = { onUpdateConfig(config.copy(shareHotspot = it)) }, testTag = "switch_share_hotspot")
@@ -640,6 +657,7 @@ private fun ConnectionPage(
             profiles = config.customWgProfiles,
             autoSelect = config.customWgAutoSelect,
             connectionStatus = connectionStatus,
+            preferredSocksPort = config.socksPort.toIntOrNull() ?: 2020,
             onSave = { updatedWg ->
                 onUpdateConfig(config.copy(customWgConfig = updatedWg))
             },

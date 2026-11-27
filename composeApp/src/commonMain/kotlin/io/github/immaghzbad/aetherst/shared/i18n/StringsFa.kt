@@ -876,6 +876,9 @@ object StringsFa : AppStrings {
     override val EXIT_NODE_FIREFOX_ACCOUNT = "ایمیل اکانت موزیلا (اختیاری)"
 
     override val PROTON_IMPORT_BUTTON = "دریافت خودکار از پروتون (Proton VPN)"
+    override val PROTON_MANAGE_TITLE = "دانلود و مدیریت کانفیگ‌های پروتون"
+    override val PROTON_MANAGE_SUBTITLE = "دریافت یا افزودن کانفیگ WireGuard بدون قطع اتصال فعلی"
+    override val PROTON_MANAGE_SAVED_PREFIX = "تعداد پروفایل ذخیره‌شده: "
     override val PROTON_CONNECT_PRIMARY_FIRST_TITLE = "ابتدا تانل اول را روشن کنید"
     override val PROTON_CONNECT_PRIMARY_FIRST_DESC = "سایت پروتون فیلتر است. برای باز شدن صفحه لاگین و دریافت کانفیگ بدون مشکل، ابتدا تانل اصلی (AetherST) را متصل کنید. آیا مایلید به هر حال باز شود؟"
     override val PROTON_OPEN_ANYWAY = "باز کردن به هر حال"

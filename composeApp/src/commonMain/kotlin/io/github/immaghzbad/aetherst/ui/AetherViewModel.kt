@@ -251,13 +251,8 @@ private fun hasActiveNetworkInterface(): Boolean {
             appLanguage = effectiveNewConfig.appLanguage,
             ipInfoProvider = effectiveNewConfig.ipInfoProvider
         ) == effectiveNewConfig
-        val isBackgroundCustomWgSave = oldConfig.exitNodeMode != ExitNodeMode.CUSTOM_WG &&
-            effectiveNewConfig.exitNodeMode != ExitNodeMode.CUSTOM_WG &&
-            oldConfig.copy(
-                customWgConfig = effectiveNewConfig.customWgConfig,
-                customWgProfiles = effectiveNewConfig.customWgProfiles,
-                customWgAutoSelect = effectiveNewConfig.customWgAutoSelect
-            ) == effectiveNewConfig
+        val isBackgroundCustomWgSave = io.github.immaghzbad.aetherst.shared.net.ProtonConfigImportPolicy
+            .isBackgroundProtonSaveAllowed(oldConfig, effectiveNewConfig)
         if (!isUiOnly && !isBackgroundCustomWgSave && !requireDisconnected()) return
         if (oldConfig.protocol == AetherProtocol.ZERO_TRUST && effectiveNewConfig.protocol != AetherProtocol.ZERO_TRUST) {
             _scrollToZeroTrust.value = false

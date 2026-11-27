@@ -196,4 +196,41 @@ class ProtonConfigImportTest {
         assertTrue("Expected full bridged Proton config over HTTP->SOCKS5, got:\n$downloaded", downloaded.contains("185.159.157.99:51820"))
         assertNotNull(WireGuardConfigParser.parse(downloaded.substringAfter("\r\n\r\n")).takeIf { it.isValid() })
     }
+
+    @Test
+    fun `background Proton config import is permitted while Firefox VPN or other exit node is active without switching mode`() {
+        val kPriv1 = "aAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        val kPub1 = "bBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
+        val newWg = WireGuardConfigParser.parse(sampleConf("CH#1", "185.159.157.88:51820", kPriv1, kPub1))
+        assertTrue(newWg.isValid())
+
+        val firefoxActiveCfg = AetherConfig(exitNodeMode = ExitNodeMode.FIREFOX_VPN, firefoxVpnToken = "tok-123")
+        val updatedWhileConnected = firefoxActiveCfg.copy(
+            customWgConfig = newWg,
+            customWgProfiles = listOf(newWg),
+            customWgAutoSelect = true
+        )
+        assertTrue(
+            "Saving Proton configs while connected on Firefox VPN must be permitted without disconnect",
+            ProtonConfigImportPolicy.isBackgroundProtonSaveAllowed(firefoxActiveCfg, updatedWhileConnected)
+        )
+
+        val switchingModeAttempt = firefoxActiveCfg.copy(
+            exitNodeMode = ExitNodeMode.CUSTOM_WG,
+            customWgConfig = newWg
+        )
+        assertFalse(
+            "Changing active exitNodeMode must still require disconnecting first",
+            ProtonConfigImportPolicy.isBackgroundProtonSaveAllowed(firefoxActiveCfg, switchingModeAttempt)
+        )
+
+        val changingPortAttempt = firefoxActiveCfg.copy(
+            customWgProfiles = listOf(newWg),
+            socksPort = "2099"
+        )
+        assertFalse(
+            "Changing local SOCKS port along with Proton profiles must still require disconnecting first",
+            ProtonConfigImportPolicy.isBackgroundProtonSaveAllowed(firefoxActiveCfg, changingPortAttempt)
+        )
+    }
 }

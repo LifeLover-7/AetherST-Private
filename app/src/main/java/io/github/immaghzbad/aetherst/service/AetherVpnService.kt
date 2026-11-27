@@ -68,6 +68,8 @@ import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.time.Duration.Companion.milliseconds
 
@@ -84,6 +86,9 @@ class AetherVpnService : VpnService() {
     @Volatile private var exitTunnelNeedsRefresh = false
     private var wgExitTunnel: WireGuardExitTunnel? = null
     private var firefoxVpnTunnel: io.github.immaghzbad.aetherst.shared.net.FirefoxVpnExitTunnel? = null
+    private val exitRecoveryInProgress = AtomicBoolean(false)
+    private val consecutiveExitRecoveries = AtomicInteger(0)
+    @Volatile private var lastStatsHealthCheckMs: Long = 0L
 
     private var wakeLock: PowerManager.WakeLock? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -513,12 +518,16 @@ class AetherVpnService : VpnService() {
                         blockedPackagesProvider = {
                             AetherConfigRepository.getInstance(getSettings(PlatformContext(this@AetherVpnService))).config.value.blockedPackages
                         },
-                        routingEngine = routingEngine!!
+                        routingEngine = routingEngine!!,
+                        onUpstreamUnhealthy = { reason ->
+                            triggerExitHealthRecovery(reason)
+                        }
                     ).apply { start() }
                     lastBridgeUpstream = "$targetHost:$targetPort"
                 }
 
                 wasEverRunning = true
+                consecutiveExitRecoveries.set(0)
                 getController().promoteToRunning()
                 startStatsJob()
                 LogRepository.i("[VpnService] VPN tunnel active on $targetHost:$targetPort (MTU=$effectiveMtu)")
@@ -599,7 +608,14 @@ class AetherVpnService : VpnService() {
         } else {
             builder.addDnsServer("1.1.1.1")
             builder.addDnsServer("8.8.8.8")
-            if (includeIpv6) {
+            // Do not advertise IPv6 DNS servers when IPv6 leak blocking is active or when using a
+            // nested WireGuard exit node (DNS over IPv4 1.1.1.1/8.8.8.8 still returns AAAA records
+            // without triggering 2m IPv6 TCP SYN blackholes on IPv4-only Proton/WARP hops).
+            val advertiseIpv6Dns = includeIpv6 &&
+                !config.ipv6Leak &&
+                config.exitNodeMode != ExitNodeMode.CUSTOM_WG &&
+                config.effectiveIpMode() != AetherIpMode.IPV4
+            if (advertiseIpv6Dns) {
                 builder.addDnsServer("2606:4700:4700::1111")
                 builder.addDnsServer("2001:4860:4860::8888")
             }
@@ -860,6 +876,9 @@ class AetherVpnService : VpnService() {
                     resolveEffectiveSocks(cfg, psiphonUrl, forceRefresh = shouldRefreshExit)
                 }.getOrElse { err ->
                     LogRepository.e("[VpnService] Exit node refresh failed during lifecycle update: ${err.message}")
+                    if (!isUserInitiatedStop && wasEverRunning) {
+                        rollback(activeAttemptId.get(), err.message ?: "Exit node refresh failed")
+                    }
                     return
                 }
                 val (targetHost, targetPort) = resolved
@@ -1025,6 +1044,11 @@ class AetherVpnService : VpnService() {
                         wgExitTunnel = null
                         val primaryPort = config.socksPort.toIntOrNull() ?: 2020
                         val binaryFile = io.github.immaghzbad.aetherst.core.BinaryManager.prepareSingBoxBinary(this@AetherVpnService)
+                        val forceV4ExitDns = config.ipv6Leak ||
+                            config.effectiveIpMode() == AetherIpMode.IPV4 ||
+                            !activeTunHasIpv6 ||
+                            targetWgCfg.addressV6.isBlank() ||
+                            targetWgCfg.allowedIpsV6.isBlank()
                         val tunnel = WireGuardExitTunnel(
                             config = targetWgCfg,
                             binaryPath = binaryFile?.absolutePath,
@@ -1032,7 +1056,12 @@ class AetherVpnService : VpnService() {
                             primarySocksHost = "127.0.0.1",
                             primarySocksPort = primaryPort,
                             localListenPort = localPort,
-                            protectDatagramSocket = { sock -> runCatching { protect(sock) }.getOrDefault(false) }
+                            protectDatagramSocket = { sock -> runCatching { protect(sock) }.getOrDefault(false) },
+                            forceIpv4ExitDns = forceV4ExitDns,
+                            allowDirectWarpFallback = false,
+                            onUnhealthy = { reason ->
+                                triggerExitHealthRecovery(reason)
+                            }
                         )
                         wgExitTunnel = tunnel
                         val started = runCatching { tunnel.start() }.getOrDefault(false)
@@ -1127,10 +1156,72 @@ class AetherVpnService : VpnService() {
 
     private fun startStatsJob() {
         statsJob?.cancel()
+        lastStatsHealthCheckMs = android.os.SystemClock.elapsedRealtime()
         statsJob = scope.launch {
             while (isActive) {
                 delay(1000.milliseconds)
                 updateTraffic()
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (now - lastStatsHealthCheckMs >= 10_000L && (wgExitTunnel != null || firefoxVpnTunnel != null)) {
+                    lastStatsHealthCheckMs = now
+                    val st = ConnectionController.status.value
+                    if (st == ConnectionStatus.RUNNING || st == ConnectionStatus.TUN_ACTIVE) {
+                        val wgUnhealthy = wgExitTunnel?.let { !it.isHealthy() } == true
+                        val ffUnhealthy = firefoxVpnTunnel?.let { !it.isHealthy() } == true
+                        if (wgUnhealthy) {
+                            triggerExitHealthRecovery("Periodic check: Layer-2 WireGuard exit unhealthy")
+                        } else if (ffUnhealthy) {
+                            triggerExitHealthRecovery("Periodic check: Firefox VPN exit unhealthy")
+                        } else {
+                            consecutiveExitRecoveries.set(0)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun triggerExitHealthRecovery(reason: String) {
+        if (isUserInitiatedStop || !wasEverRunning) return
+        if (!exitRecoveryInProgress.compareAndSet(false, true)) return
+        val attemptId = activeAttemptId.get()
+        scope.launch {
+            try {
+                if (isUserInitiatedStop || activeAttemptId.get() != attemptId) return@launch
+                val status = ConnectionController.status.value
+                if (status != ConnectionStatus.RUNNING && status != ConnectionStatus.TUN_ACTIVE) return@launch
+
+                if (SocksGate.readiness.value != SocksReadiness.PROBED_OK) {
+                    LogRepository.w("[VpnService] Exit unhealthy ($reason) and Layer-1 SocksGate=${SocksGate.readiness.value}; marking RECONNECTING")
+                    getController().markReconnecting()
+                    return@launch
+                }
+
+                val tries = consecutiveExitRecoveries.incrementAndGet()
+                if (tries > 2) {
+                    LogRepository.e("[VpnService] Layer-2 exit recovery exhausted ($tries attempts): $reason")
+                    rollback(attemptId, reason)
+                    return@launch
+                }
+
+                LogRepository.w("[VpnService] Attempting bounded Layer-2 exit recovery (#$tries): $reason")
+                getController().markReconnecting()
+                exitTunnelNeedsRefresh = true
+                delay(600.milliseconds)
+                if (isUserInitiatedStop || activeAttemptId.get() != attemptId) return@launch
+                if (SocksGate.readiness.value == SocksReadiness.PROBED_OK) {
+                    handleTunLifecycle(ConnectionStatus.RUNNING)
+                    val recoveredOk = (wgExitTunnel == null || wgExitTunnel?.isHealthy() == true) &&
+                        (firefoxVpnTunnel == null || firefoxVpnTunnel?.isHealthy() == true)
+                    if (recoveredOk && !isUserInitiatedStop && activeAttemptId.get() == attemptId) {
+                        getController().promoteToRunning()
+                        LogRepository.i("[VpnService] Layer-2 exit recovery succeeded (#$tries)")
+                    } else if (!isUserInitiatedStop && activeAttemptId.get() == attemptId) {
+                        rollback(attemptId, "Layer-2 exit tunnel did not recover")
+                    }
+                }
+            } finally {
+                exitRecoveryInProgress.set(false)
             }
         }
     }
