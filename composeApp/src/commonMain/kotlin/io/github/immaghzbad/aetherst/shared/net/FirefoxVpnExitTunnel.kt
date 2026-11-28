@@ -518,8 +518,7 @@ class FirefoxVpnExitTunnel(
                 tlsSock.use { ssl ->
                     ssl.startHandshake()
                     if (session.probeTrustManagersOverride == null) {
-                        val verifier = HttpsURLConnection.getDefaultHostnameVerifier()
-                        if (!verifier.verify(hostHdr, ssl.session)) {
+                        if (!verifySessionPeerHostname(hostHdr, ssl.session)) {
                             throw javax.net.ssl.SSLPeerUnverifiedException("HTTPS trace host verification failed for $hostHdr")
                         }
                     }
@@ -617,9 +616,8 @@ class FirefoxVpnExitTunnel(
             if (edgeTrustManagersOverride != null && (expectedHost == "127.0.0.1" || expectedHost.equals("localhost", ignoreCase = true))) {
                 return
             }
-            val verifier = HttpsURLConnection.getDefaultHostnameVerifier()
             val session = ssl.session
-            if (!verifier.verify(expectedHost, session)) {
+            if (!verifySessionPeerHostname(expectedHost, session)) {
                 val peerPrincipal = runCatching { session.peerPrincipal?.name.orEmpty() }.getOrDefault("")
                 throw javax.net.ssl.SSLPeerUnverifiedException(
                     "Hostname verification failed for Mozilla edge $expectedHost (peer=$peerPrincipal)"
@@ -1947,8 +1945,7 @@ class FirefoxVpnExitTunnel(
                             }
                             ssl.use { tlsSock ->
                                 tlsSock.startHandshake()
-                                val verifier = HttpsURLConnection.getDefaultHostnameVerifier()
-                                if (!verifier.verify(targetHost, tlsSock.session)) {
+                                if (!verifySessionPeerHostname(targetHost, tlsSock.session)) {
                                     throw javax.net.ssl.SSLPeerUnverifiedException("Data-plane hostname verify failed for $targetHost")
                                 }
                                 val httpReq = "GET /cdn-cgi/trace HTTP/1.1\r\nHost: $targetHost\r\nUser-Agent: AetherST/2.5\r\nConnection: close\r\n\r\n"

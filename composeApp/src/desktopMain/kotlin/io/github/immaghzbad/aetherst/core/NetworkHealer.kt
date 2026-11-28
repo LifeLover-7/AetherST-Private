@@ -49,6 +49,9 @@ object NetworkHealer {
         runCatching { removeStaleVirtualRoutes() }.onFailure {
             LogRepository.w("[$TAG] route sweep failed: ${it.localizedMessage}")
         }
+        runCatching { sweepOrphanedAetherDaemons() }.onFailure {
+            LogRepository.w("[$TAG] daemon sweep failed: ${it.localizedMessage}")
+        }
         runCatching { runSinglePassWindowsRecovery(TunHelper.TUN_NAME) }.onFailure {
             LogRepository.w("[$TAG] windows recovery sweep failed: ${it.localizedMessage}")
         }
@@ -146,5 +149,20 @@ object NetworkHealer {
             "-EncodedCommand", encoded
         ).redirectErrorStream(true).start()
         if (!proc.waitFor(8, TimeUnit.SECONDS)) proc.destroyForcibly()
+    }
+
+    private fun sweepOrphanedAetherDaemons() {
+        // Only terminate lingering Aether core binaries owned by previous unclean AetherST exits
+        val targetNames = setOf("aether.exe", "sing-box.exe", "hev-socks5-tunnel.exe", "psiphon-tunnel-core.exe", "cloak.exe")
+        ProcessHandle.allProcesses().forEach { handle ->
+            runCatching {
+                val cmd = handle.info().command().orElse("").lowercase()
+                val args = handle.info().arguments().orElse(emptyArray()).joinToString(" ").lowercase()
+                val exe = cmd.substringAfterLast('\\').substringAfterLast('/')
+                if (exe in targetNames && (cmd.contains("aetherst") || args.contains("aetherst") || args.contains("desktop-router.json") || args.contains("tun-helper"))) {
+                    handle.destroyForcibly()
+                }
+            }
+        }
     }
 }

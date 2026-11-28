@@ -741,7 +741,7 @@ class WireGuardExitTunnel(
                         m1File.writeText(bridgeJson)
                         configFile = m1File
 
-                        if (launchAndVerifyProcess(listOf(singBoxBin, "run", "-c", m1File.absolutePath), workDir, waitMs = 8_500L)) {
+                        if (launchAndVerifyProcess(listOf(singBoxBin, "run", "-c", m1File.absolutePath), workDir, waitMs = 13_000L)) {
                             LogRepository.i(
                                 "[WgExit] Method 1A connected! ProtonVPN exit verified via Sing-box 1.14.4 Endpoint + 0.0.0.0:0 SOCKS5 UDP bridge ($endpointHost:$tryPort -> Exit IP: $verifiedExitIp)",
                                 "WgExit"
@@ -791,7 +791,7 @@ class WireGuardExitTunnel(
                 m1bFile.writeText(detourJson)
                 configFile = m1bFile
 
-                if (launchAndVerifyProcess(listOf(singBoxBin, "run", "-c", m1bFile.absolutePath), workDir, waitMs = 7_500L)) {
+                if (launchAndVerifyProcess(listOf(singBoxBin, "run", "-c", m1bFile.absolutePath), workDir, waitMs = 12_000L)) {
                     LogRepository.i(
                         "[WgExit] Method 1B connected! ProtonVPN exit verified via Sing-box 1.14.4 Endpoint detour ($endpointHost:$tryPort -> Exit IP: $verifiedExitIp)",
                         "WgExit"
@@ -834,6 +834,11 @@ class WireGuardExitTunnel(
                         "[WgExit] Method 2: Chaining native Layer-2 Aether core ($endpointHost:$tryPort, noize=off) via --upstream socks5://$primarySocksHost:$primarySocksPort...",
                         "WgExit"
                     )
+                    val effectiveKeepalive = (if (keepalive > 0) keepalive else 20).coerceIn(5, 20)
+                    val staleSecs = io.github.immaghzbad.aetherst.shared.core.LayeredHealthMonitor.computeWgStaleSecs(
+                        keepaliveEnabled = true,
+                        keepaliveSecs = effectiveKeepalive
+                    )
                     val cmd = listOf(
                         aetherBin,
                         "--bind", "127.0.0.1:$localListenPort",
@@ -848,14 +853,16 @@ class WireGuardExitTunnel(
                         "--api-address", "127.0.0.1:1",
                         "--upstream", "socks5://$primarySocksHost:$primarySocksPort",
                         "--no-data-check",
-                        "--keepalive", "${if (keepalive > 0) keepalive else 25}"
+                        "--keepalive", "$effectiveKeepalive"
                     )
                     val envMap = mapOf(
                         "AETHER_REPROVISION" to "0",
                         "AETHER_WG_NO_DATA_CHECK" to "1",
-                        "AETHER_NOIZE" to "off"
+                        "AETHER_NOIZE" to "off",
+                        "AETHER_WG_KEEPALIVE" to "$effectiveKeepalive",
+                        "AETHER_WG_STALE_SECS" to "$staleSecs"
                     )
-                    if (launchAndVerifyProcess(cmd, protonDir, waitMs = 6_000L, extraEnv = envMap)) {
+                    if (launchAndVerifyProcess(cmd, protonDir, waitMs = 11_000L, extraEnv = envMap)) {
                         LogRepository.i(
                             "[WgExit] Method 2 connected! ProtonVPN exit verified via native Aether --upstream chain ($endpointHost:$tryPort -> Exit IP: $verifiedExitIp)",
                             "WgExit"
@@ -1831,7 +1838,7 @@ ${spec.dnsServersJson}
         val host = "www.cloudflare.com"
         try {
             Socket().use { proxySocket ->
-                proxySocket.soTimeout = 6500
+                proxySocket.soTimeout = 8500
                 proxySocket.tcpNoDelay = true
                 proxySocket.connect(InetSocketAddress("127.0.0.1", socksPort), 2500)
                 val input = DataInputStream(proxySocket.getInputStream())
@@ -1886,7 +1893,7 @@ ${spec.dnsServersJson}
 
                     val requestText = "GET /cdn-cgi/trace HTTP/1.1\r\n" +
                         "Host: $host\r\n" +
-                        "User-Agent: AetherST/2.5.1 (exit-check)\r\n" +
+                        "User-Agent: AetherST/2.5.2 (exit-check)\r\n" +
                         "Accept: text/plain\r\n" +
                         "Connection: close\r\n\r\n"
                     ssl.outputStream.write(requestText.toByteArray(Charsets.US_ASCII))

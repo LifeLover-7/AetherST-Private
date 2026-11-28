@@ -364,7 +364,10 @@ class AetherProcessRunner(private val context: PlatformContext) {
 
         env["AETHER_WG_KEEPALIVE"] = if (config.keepaliveEnabled) config.keepalive.toString() else "0"
         if (config.exitNodeMode != ExitNodeMode.DIRECT || config.protocol == AetherProtocol.WG || config.protocol == AetherProtocol.GOOL) {
-            env["AETHER_WG_STALE_SECS"] = "20"
+            env["AETHER_WG_STALE_SECS"] = LayeredHealthMonitor.computeWgStaleSecs(
+                keepaliveEnabled = config.keepaliveEnabled,
+                keepaliveSecs = config.keepalive
+            ).toString()
         }
         env["AETHER_WG_ENDPOINT_COOLDOWN_SECS"] = config.wgEndpointCooldownSecs.toString()
         env["AETHER_MASQUE_VALIDATE_SECS"] = config.validateSecs.toString()

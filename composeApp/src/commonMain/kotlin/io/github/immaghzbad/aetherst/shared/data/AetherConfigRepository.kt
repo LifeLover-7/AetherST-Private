@@ -10,7 +10,17 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
+
+data class BackupRestoreResult(
+    val success: Boolean,
+    val stage: String,
+    val errorType: String? = null,
+    val errorMessage: String? = null,
+    val backupVersion: Int? = null
+)
 
 class AetherConfigRepository private constructor(private val settings: Settings) {
 
@@ -709,59 +719,153 @@ class AetherConfigRepository private constructor(private val settings: Settings)
         return backupJson.encodeToString(backup)
     }
 
-    fun restoreFullConfig(json: String): Boolean {
-        return try {
-            val root = backupJson.parseToJsonElement(json).jsonObject
-            val preservedFfAccount = _config.value.firefoxVpnAccount
-            val preservedFfToken = _config.value.firefoxVpnToken
+    fun restoreFullConfig(json: String): Boolean = restoreFullConfigWithDiagnostics(json).success
 
-            val isV2 = root.containsKey("activeConfig") && root["activeConfig"] is JsonObject
-            val backup = if (isV2) {
-                backupJson.decodeFromString<AetherFullBackup>(json)
+    fun restoreFullConfigWithDiagnostics(json: String): BackupRestoreResult {
+        val cleanJson = json.removePrefix("\uFEFF").trim()
+        val byteLen = cleanJson.length
+        if (cleanJson.isEmpty()) {
+            LogRepository.w("[Backup] Restore rejected at stage=validate_input: empty payload", "Backup")
+            return BackupRestoreResult(false, stage = "validate_input", errorType = "EmptyInput", errorMessage = "Backup file is empty")
+        }
+        if (byteLen > 4 * 1024 * 1024) {
+            LogRepository.w("[Backup] Restore rejected at stage=validate_input: oversized payload (chars=$byteLen)", "Backup")
+            return BackupRestoreResult(false, stage = "validate_input", errorType = "PayloadTooLarge", errorMessage = "Backup file exceeds 4 MB limit")
+        }
+
+        val root = try {
+            val elem = backupJson.parseToJsonElement(cleanJson)
+            if (elem !is JsonObject) {
+                LogRepository.w("[Backup] Restore rejected at stage=parse_json: root is not JsonObject (chars=$byteLen)", "Backup")
+                return BackupRestoreResult(false, stage = "parse_json", errorType = "InvalidRootType", errorMessage = "Backup root must be a JSON object")
+            }
+            elem
+        } catch (t: Throwable) {
+            LogRepository.w("[Backup] Restore failed at stage=parse_json: ${t::class.simpleName} (chars=$byteLen)", "Backup")
+            return BackupRestoreResult(false, stage = "parse_json", errorType = t::class.simpleName ?: "JsonParseError", errorMessage = "Malformed backup JSON")
+        }
+
+        val declaredVersion = root["backupVersion"]?.let { vElem ->
+            val parsed = (vElem as? JsonPrimitive)?.takeIf { !it.isString }?.intOrNull
+                ?: (vElem as? JsonPrimitive)?.intOrNull
+            if (parsed == null) {
+                LogRepository.w("[Backup] Restore rejected at stage=validate_version: non-numeric backupVersion", "Backup")
+                return BackupRestoreResult(false, stage = "validate_version", errorType = "InvalidVersion", errorMessage = "Invalid backup version field")
+            }
+            if (parsed < 1 || parsed > 2) {
+                LogRepository.w("[Backup] Restore rejected at stage=validate_version: unsupported backupVersion=$parsed", "Backup")
+                return BackupRestoreResult(false, stage = "validate_version", errorType = "UnsupportedVersion", errorMessage = "Unsupported backup version: v$parsed", backupVersion = parsed)
+            }
+            parsed
+        }
+
+        val hasActiveConfigObj = root.containsKey("activeConfig") && root["activeConfig"] is JsonObject
+        val backup = try {
+            if (root.containsKey("activeConfig")) {
+                if (!hasActiveConfigObj) {
+                    LogRepository.w("[Backup] Restore rejected at stage=validate_schema: activeConfig is not an object", "Backup")
+                    return BackupRestoreResult(false, stage = "validate_schema", errorType = "InvalidSchema", errorMessage = "Invalid backup activeConfig structure", backupVersion = declaredVersion)
+                }
+                val activeObj = root["activeConfig"]!!.jsonObject
+                if (activeObj.isEmpty()) {
+                    LogRepository.w("[Backup] Restore rejected at stage=validate_schema: activeConfig is empty", "Backup")
+                    return BackupRestoreResult(false, stage = "validate_schema", errorType = "IncompleteBackup", errorMessage = "Backup activeConfig is empty", backupVersion = declaredVersion)
+                }
+                val manualElem = root["manualConfig"]
+                if (manualElem != null && manualElem !is kotlinx.serialization.json.JsonNull && manualElem !is JsonObject) {
+                    LogRepository.w("[Backup] Restore rejected at stage=validate_schema: manualConfig is not an object", "Backup")
+                    return BackupRestoreResult(false, stage = "validate_schema", errorType = "InvalidSchema", errorMessage = "Invalid backup manualConfig structure", backupVersion = declaredVersion)
+                }
+                val protoMapElem = root["protocolConfigs"]
+                if (protoMapElem != null && protoMapElem !is kotlinx.serialization.json.JsonNull && protoMapElem !is JsonObject) {
+                    LogRepository.w("[Backup] Restore rejected at stage=validate_schema: protocolConfigs is not an object", "Backup")
+                    return BackupRestoreResult(false, stage = "validate_schema", errorType = "InvalidSchema", errorMessage = "Invalid backup protocolConfigs structure", backupVersion = declaredVersion)
+                }
+                backupJson.decodeFromString<AetherFullBackup>(cleanJson)
             } else {
                 val hasKnownLegacyKey = listOf(
                     "protocol", "presetId", "socksPort", "routingRules",
                     "customWgConfig", "customWgProfiles", "connectionMode", "exitNodeMode"
                 ).any { root.containsKey(it) }
-                if (!hasKnownLegacyKey) return false
-                val legacyCfg = backupJson.decodeFromString<AetherConfig>(json)
+                if (!hasKnownLegacyKey) {
+                    LogRepository.w("[Backup] Restore rejected at stage=validate_schema: unrecognized backup keys", "Backup")
+                    return BackupRestoreResult(false, stage = "validate_schema", errorType = "UnrecognizedSchema", errorMessage = "File does not contain recognized AetherST backup fields")
+                }
+                val legacyCfg = backupJson.decodeFromString<AetherConfig>(cleanJson)
                 AetherFullBackup(
-                    backupVersion = 1,
+                    backupVersion = declaredVersion ?: 1,
                     activeConfig = legacyCfg,
                     appTheme = legacyCfg.appTheme
                 )
             }
+        } catch (t: Throwable) {
+            LogRepository.w("[Backup] Restore failed at stage=decode_backup: ${t::class.simpleName} (version=${declaredVersion ?: "legacy"})", "Backup")
+            return BackupRestoreResult(false, stage = "decode_backup", errorType = t::class.simpleName ?: "DecodeError", errorMessage = "Incompatible or corrupt backup data", backupVersion = declaredVersion)
+        }
 
-            val resolvedTheme = backup.appTheme.ifBlank { backup.activeConfig.appTheme }.ifBlank { "default" }
-            val restoredActive = mergeRestoredConfig(
-                restored = backup.activeConfig,
+        val validationError = validateBackupSemantics(backup, hasActiveConfigObj)
+        if (validationError != null) {
+            LogRepository.w("[Backup] Restore rejected at stage=validate_semantics: $validationError (version=${backup.backupVersion})", "Backup")
+            return BackupRestoreResult(false, stage = "validate_semantics", errorType = "ValidationError", errorMessage = validationError, backupVersion = backup.backupVersion)
+        }
+
+        // Prepare restored objects before touching live state
+        val preservedFfAccount = _config.value.firefoxVpnAccount
+        val preservedFfToken = _config.value.firefoxVpnToken
+        val resolvedTheme = backup.appTheme.ifBlank { backup.activeConfig.appTheme }.ifBlank { "default" }
+        val restoredActive = mergeRestoredConfig(
+            restored = backup.activeConfig,
+            preservedAccount = preservedFfAccount,
+            preservedToken = preservedFfToken,
+            restoredTheme = resolvedTheme
+        )
+        val restoredManual = backup.manualConfig?.let {
+            mergeRestoredConfig(
+                restored = it,
                 preservedAccount = preservedFfAccount,
                 preservedToken = preservedFfToken,
                 restoredTheme = resolvedTheme
             )
-            val restoredManual = backup.manualConfig?.let {
-                mergeRestoredConfig(
-                    restored = it,
+        } ?: restoredActive
+        val preparedProtocolConfigs = if (hasActiveConfigObj) {
+            backup.protocolConfigs.mapNotNull { (protoName, protoCfg) ->
+                val proto = AetherProtocol.entries.find { it.name == protoName } ?: return@mapNotNull null
+                proto to mergeRestoredConfig(
+                    restored = protoCfg.copy(protocol = proto),
                     preservedAccount = preservedFfAccount,
                     preservedToken = preservedFfToken,
                     restoredTheme = resolvedTheme
                 )
-            } ?: restoredActive
+            }
+        } else {
+            emptyList()
+        }
 
-            if (isV2) {
+        // Snapshot live state for atomic rollback on any persistence/refresh error
+        val prevActive = _config.value
+        val prevManual = loadManualConfig()
+        val prevThemePref = settings.getString("app_theme_pref", prevActive.appTheme)
+        val prevProtocolInitialized = AetherProtocol.entries.associateWith {
+            settings.getBoolean("protocol_${it.name}_initialized", false)
+        }
+        val prevProtocolConfigs = prevProtocolInitialized
+            .filterValues { it }
+            .keys
+            .associateWith { loadProtocolSettings(it, prevActive) }
+        val prevSpeedTest = SpeedTestRepository.exportConfig(settings)
+        val prevDnsBench = DnsBenchmarkRepository.exportBackup(settings)
+        val prevEgressCache = settings.getString("psiphon_egress_regions_cache", "")
+        val prevAppLog = LogRepository.currentAppLogLevel
+        val prevCoreLog = LogRepository.currentCoreLogLevel
+
+        return try {
+            if (hasActiveConfigObj) {
                 for (proto in AetherProtocol.entries) {
                     if (proto != restoredActive.protocol && !backup.protocolConfigs.containsKey(proto.name)) {
                         settings.putBoolean("protocol_${proto.name}_initialized", false)
                     }
                 }
-                backup.protocolConfigs.forEach { (protoName, protoCfg) ->
-                    val proto = AetherProtocol.entries.find { it.name == protoName } ?: return@forEach
-                    val mergedProto = mergeRestoredConfig(
-                        restored = protoCfg.copy(protocol = proto),
-                        preservedAccount = preservedFfAccount,
-                        preservedToken = preservedFfToken,
-                        restoredTheme = resolvedTheme
-                    )
+                preparedProtocolConfigs.forEach { (_, mergedProto) ->
                     saveProtocolSettings(mergedProto)
                 }
             }
@@ -778,11 +882,63 @@ class AetherConfigRepository private constructor(private val settings: Settings)
             LogRepository.currentAppLogLevel = restoredActive.appLogLevel
             LogRepository.currentCoreLogLevel = restoredActive.coreLogLevel
             _config.value = restoredActive
-            LogRepository.i("Full configuration restored from backup successfully (v${backup.backupVersion})")
-            true
-        } catch (_: Exception) {
-            false
+            LogRepository.i("Full configuration restored from backup successfully (v${backup.backupVersion})", "Backup")
+            BackupRestoreResult(true, stage = "complete", backupVersion = backup.backupVersion)
+        } catch (t: Throwable) {
+            LogRepository.e("[Backup] Restore failed at stage=apply_atomic (${t::class.simpleName}); rolling back to previous configuration", "Backup")
+            runCatching {
+                prevProtocolInitialized.forEach { (proto, wasInit) ->
+                    if (wasInit) {
+                        prevProtocolConfigs[proto]?.let { saveProtocolSettings(it) }
+                    } else {
+                        settings.putBoolean("protocol_${proto.name}_initialized", false)
+                    }
+                }
+                saveToSettings("manual_", prevManual)
+                saveToSettings("", prevActive)
+                settings.putString("app_theme_pref", prevThemePref)
+                SpeedTestRepository.restoreConfig(prevSpeedTest, settings)
+                DnsBenchmarkRepository.restoreBackup(prevDnsBench, settings)
+                settings.putString("psiphon_egress_regions_cache", prevEgressCache)
+                LogRepository.currentAppLogLevel = prevAppLog
+                LogRepository.currentCoreLogLevel = prevCoreLog
+                _config.value = prevActive
+            }
+            BackupRestoreResult(
+                false,
+                stage = "apply_atomic",
+                errorType = t::class.simpleName ?: "ApplyError",
+                errorMessage = "Restore failed while applying settings; previous configuration preserved",
+                backupVersion = backup.backupVersion
+            )
         }
+    }
+
+    private fun validateBackupSemantics(backup: AetherFullBackup, isV2: Boolean): String? {
+        if (backup.backupVersion !in 1..2) {
+            return "Unsupported backup version: v${backup.backupVersion}"
+        }
+        fun validateConfigEntry(label: String, cfg: AetherConfig): String? {
+            val sPort = cfg.socksPort.trim().toIntOrNull()
+            if (sPort == null || sPort !in 1..65535) return "$label has invalid SOCKS port"
+            val hPort = cfg.httpPort.trim().toIntOrNull()
+            if (hPort == null || hPort !in 1..65535) return "$label has invalid HTTP port"
+            if (cfg.mtu !in 576..9000) return "$label has out-of-range MTU (${cfg.mtu})"
+            if (cfg.customSocks5Port !in 1..65535) return "$label has invalid custom SOCKS5 port"
+            if (cfg.firefoxVpnPort !in 1..65535) return "$label has invalid Firefox VPN port"
+            return null
+        }
+        validateConfigEntry("activeConfig", backup.activeConfig)?.let { return it }
+        backup.manualConfig?.let { validateConfigEntry("manualConfig", it) }?.let { return it }
+        if (isV2) {
+            for ((name, cfg) in backup.protocolConfigs) {
+                if (AetherProtocol.entries.none { it.name == name }) {
+                    return "Unknown protocol entry '$name' in protocolConfigs"
+                }
+                validateConfigEntry("protocolConfigs[$name]", cfg)?.let { return it }
+            }
+        }
+        return null
     }
 
     fun applyPreset(presetId: String) {

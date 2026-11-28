@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.sync.withLock
 import okhttp3.Request
@@ -99,6 +100,16 @@ object IpInfoRepository {
         }
     }
 
+    private fun isProxyPortReachable(host: String, port: Int): Boolean {
+        if (port <= 0) return false
+        return runCatching {
+            java.net.Socket().use { sock ->
+                sock.connect(InetSocketAddress(host, port), 350)
+                true
+            }
+        }.getOrDefault(false)
+    }
+
     suspend fun fetchIpInfo(socksHost: String = "127.0.0.1", socksPort: Int = 2020, useProxy: Boolean = true, provider: IpInfoProvider = IpInfoProvider.AUTO) {
         val oldJob = jobMutex.withLock {
             val job = activeFetchJob
@@ -123,6 +134,10 @@ object IpInfoRepository {
                     } else {
                         val maxAttempts = if (isDesktop) 2 else 4
                         for (attempt in 1..maxAttempts) {
+                            if (!isActive || !isProxyPortReachable(socksHost, socksPort)) {
+                                LogRepository.i("Aborting proxy IP lookup because $socksHost:$socksPort is no longer listening", "IpWhois")
+                                break
+                            }
                             LogRepository.i("Querying public IP via tunnel ($socksHost:$socksPort) attempt $attempt/$maxAttempts...", "IpWhois")
                             val rawResult = fetchParallelViaProxy(socksHost, socksPort, provider)
                             val result = enrichCountryIfMissing(rawResult, socksHost, socksPort)
@@ -135,7 +150,7 @@ object IpInfoRepository {
                                 delay(450.milliseconds)
                             }
                         }
-                        LogRepository.w("SOCKS proxy lookup failed after all attempts.", "IpWhois")
+                        LogRepository.w("SOCKS proxy lookup stopped without response.", "IpWhois")
                     }
                     LogRepository.w("${if (useProxy) "SOCKS proxy" else "Direct"} IP lookup failed after all attempts.", "IpWhois")
                     val prev = _ipInfo.value
@@ -185,15 +200,20 @@ object IpInfoRepository {
             fast + rest
         } else all.filter { it.first == provider }
         if (ordered.isEmpty()) return@coroutineScope null
-        fetchInWaves(ordered, provider)
+        fetchInWaves(ordered, provider, preWaveCheck = { isProxyPortReachable(socksHost, socksPort) })
     }
 
-    private suspend fun fetchInWaves(ordered: List<Pair<IpInfoProvider, () -> IpInfo?>>, provider: IpInfoProvider): IpInfo? = coroutineScope {
+    private suspend fun fetchInWaves(
+        ordered: List<Pair<IpInfoProvider, () -> IpInfo?>>,
+        provider: IpInfoProvider,
+        preWaveCheck: () -> Boolean = { true }
+    ): IpInfo? = coroutineScope {
         var fallbackResult: IpInfo? = null
         val waves = if (ordered.size > 3) listOf(ordered.take(3), ordered.drop(3)) else listOf(ordered)
         val wave1Budget = if (isDesktop) 3500L else 6000L
         val wave2Budget = if (isDesktop) 4500L else 8000L
         for ((waveIdx, wave) in waves.withIndex()) {
+            if (!isActive || !preWaveCheck()) break
             val channel = Channel<IpInfo>(Channel.UNLIMITED)
             val jobs = wave.map { pair ->
                 launch {

@@ -305,15 +305,15 @@ class DesktopSystemUtils : SystemUtils {
         return try {
             val props = java.util.Properties()
             val stream = this::class.java.classLoader.getResourceAsStream("app.properties")
-            if (stream != null) { stream.use { props.load(it) }; props.getProperty("app.version", "2.5.1") } else "2.5.1"
-        } catch (_: Exception) { "2.5.1" }
+            if (stream != null) { stream.use { props.load(it) }; props.getProperty("app.version", "2.5.2") } else "2.5.2"
+        } catch (_: Exception) { "2.5.2" }
     }
     override fun getAppVersionCode(): Int {
         return try {
             val props = java.util.Properties()
             val stream = this::class.java.classLoader.getResourceAsStream("app.properties")
-            if (stream != null) { stream.use { props.load(it) }; props.getProperty("app.version_code", props.getProperty("app.versionCode", "37")).toIntOrNull() ?: 37 } else 37
-        } catch (_: Exception) { 37 }
+            if (stream != null) { stream.use { props.load(it) }; props.getProperty("app.version_code", props.getProperty("app.versionCode", "38")).toIntOrNull() ?: 38 } else 38
+        } catch (_: Exception) { 38 }
     }
     override fun exitApp() {
         try {
@@ -336,31 +336,136 @@ class DesktopSystemUtils : SystemUtils {
     override fun openVpnSettings() {}
 
     override fun exportFile(fileName: String, content: String, onResult: (Boolean) -> Unit) {
-        try {
-            val fd = java.awt.FileDialog(null as java.awt.Frame?, "Save Backup", java.awt.FileDialog.SAVE)
-            fd.file = fileName
-            fd.isVisible = true
-            val dir = fd.directory
-            val file = fd.file
-            if (dir != null && file != null) { File(dir, file).writeText(content); onResult(true) } else onResult(false)
-        } catch (_: Exception) { onResult(false) }
+        javax.swing.SwingUtilities.invokeLater {
+            try {
+                val fd = java.awt.FileDialog(activeOwnerFrame(), "Save Backup", java.awt.FileDialog.SAVE)
+                fd.file = fileName
+                fd.isVisible = true
+                val dir = fd.directory
+                val file = fd.file
+                if (dir != null && file != null) {
+                    Thread({
+                        val ok = try {
+                            val target = File(dir, file)
+                            val tmp = File(target.parentFile, "${target.name}.tmp")
+                            tmp.writeText(content, Charsets.UTF_8)
+                            java.nio.file.Files.move(
+                                tmp.toPath(),
+                                target.toPath(),
+                                java.nio.file.StandardCopyOption.REPLACE_EXISTING
+                            )
+                            true
+                        } catch (t: Throwable) {
+                            io.github.immaghzbad.aetherst.shared.data.LogRepository.e(
+                                "[Backup] Export failed at stage=file_write: ${t::class.java.simpleName} (bytes=${content.length})",
+                                "Backup"
+                            )
+                            false
+                        }
+                        onResult(ok)
+                    }, "Aether-ExportFile").apply { isDaemon = true }.start()
+                } else {
+                    onResult(false)
+                }
+            } catch (t: Throwable) {
+                io.github.immaghzbad.aetherst.shared.data.LogRepository.e(
+                    "[Backup] Export dialog failed at stage=file_dialog: ${t::class.java.simpleName}",
+                    "Backup"
+                )
+                onResult(false)
+            }
+        }
     }
 
     override fun importFile(onResult: (String?) -> Unit) {
-        try {
-            val fc = javax.swing.JFileChooser()
-            fc.dialogTitle = "Select Backup File"
-            fc.fileSelectionMode = javax.swing.JFileChooser.FILES_ONLY
-            fc.isAcceptAllFileFilterUsed = true
-            fc.addChoosableFileFilter(object : javax.swing.filechooser.FileFilter() {
-                override fun accept(f: File): Boolean = f.isDirectory || f.name.endsWith(".astf", ignoreCase = true)
-                override fun getDescription(): String = "AetherST files (*.astf)"
-            })
-            fc.fileFilter = fc.choosableFileFilters.last()
-            val result = fc.showOpenDialog(null)
-            if (result == javax.swing.JFileChooser.APPROVE_OPTION) onResult(fc.selectedFile.readText()) else onResult(null)
-        } catch (_: Exception) { onResult(null) }
+        javax.swing.SwingUtilities.invokeLater {
+            var selectedFile: File? = null
+            var cancelledOrOpened = false
+            try {
+                val fd = java.awt.FileDialog(activeOwnerFrame(), "Select Backup File", java.awt.FileDialog.LOAD)
+                fd.file = "*.astf"
+                fd.filenameFilter = java.io.FilenameFilter { _, name ->
+                    name.endsWith(".astf", ignoreCase = true) || name.endsWith(".json", ignoreCase = true)
+                }
+                fd.isVisible = true
+                cancelledOrOpened = true
+                val dir = fd.directory
+                val file = fd.file
+                if (dir != null && file != null) {
+                    selectedFile = File(dir, file)
+                }
+            } catch (t: Throwable) {
+                io.github.immaghzbad.aetherst.shared.data.LogRepository.w(
+                    "[Backup] Native FileDialog unavailable at stage=file_dialog: ${t::class.java.simpleName}",
+                    "Backup"
+                )
+            }
+
+            if (!cancelledOrOpened && selectedFile == null) {
+                try {
+                    val fc = javax.swing.JFileChooser()
+                    fc.dialogTitle = "Select Backup File"
+                    fc.fileSelectionMode = javax.swing.JFileChooser.FILES_ONLY
+                    fc.isAcceptAllFileFilterUsed = true
+                    fc.addChoosableFileFilter(object : javax.swing.filechooser.FileFilter() {
+                        override fun accept(f: File): Boolean = f.isDirectory || f.name.endsWith(".astf", ignoreCase = true) || f.name.endsWith(".json", ignoreCase = true)
+                        override fun getDescription(): String = "AetherST files (*.astf, *.json)"
+                    })
+                    fc.fileFilter = fc.choosableFileFilters.last()
+                    val result = fc.showOpenDialog(activeOwnerFrame())
+                    if (result == javax.swing.JFileChooser.APPROVE_OPTION) {
+                        selectedFile = fc.selectedFile
+                    }
+                } catch (t: Throwable) {
+                    io.github.immaghzbad.aetherst.shared.data.LogRepository.e(
+                        "[Backup] Fallback file chooser failed at stage=file_dialog: ${t::class.java.simpleName}",
+                        "Backup"
+                    )
+                    onResult(null)
+                    return@invokeLater
+                }
+            }
+
+            val chosen = selectedFile
+            if (chosen == null) {
+                onResult(null)
+                return@invokeLater
+            }
+
+            Thread({
+                val content = try {
+                    if (!chosen.exists() || !chosen.isFile || !chosen.canRead()) {
+                        io.github.immaghzbad.aetherst.shared.data.LogRepository.e(
+                            "[Backup] Selected file is unreadable at stage=file_validate (ext=${chosen.extension}, exists=${chosen.exists()}, isFile=${chosen.isFile})",
+                            "Backup"
+                        )
+                        null
+                    } else if (chosen.length() <= 0L || chosen.length() > 8L * 1024L * 1024L) {
+                        io.github.immaghzbad.aetherst.shared.data.LogRepository.e(
+                            "[Backup] Rejected backup size at stage=file_validate (ext=${chosen.extension}, bytes=${chosen.length()})",
+                            "Backup"
+                        )
+                        null
+                    } else {
+                        chosen.readText(Charsets.UTF_8).removePrefix("\uFEFF")
+                    }
+                } catch (t: Throwable) {
+                    io.github.immaghzbad.aetherst.shared.data.LogRepository.e(
+                        "[Backup] Failed reading backup at stage=file_read: ${t::class.java.simpleName} (ext=${chosen.extension}, bytes=${runCatching { chosen.length() }.getOrDefault(-1L)})",
+                        "Backup"
+                    )
+                    null
+                }
+                onResult(content)
+            }, "Aether-ImportFile").apply { isDaemon = true }.start()
+        }
     }
+
+    private fun activeOwnerFrame(): java.awt.Frame? =
+        runCatching {
+            java.awt.Frame.getFrames().firstOrNull { it.isShowing && it.isActive }
+                ?: java.awt.Frame.getFrames().firstOrNull { it.isShowing }
+        }.getOrNull()
 
     override fun shareFile(fileName: String, content: String) { exportFile(fileName, content) {} }
 

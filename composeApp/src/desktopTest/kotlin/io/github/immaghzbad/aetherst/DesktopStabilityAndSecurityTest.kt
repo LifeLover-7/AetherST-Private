@@ -546,7 +546,7 @@ class DesktopStabilityAndSecurityTest {
         assertFalse("Manual MIM hops must not be wiped by --mim-scan", mimCmd.contains("--mim-scan"))
         assertFalse("Layer-2 exit mode must not apply DIRECT --exit-loc !IR", mimCmd.contains("--exit-loc"))
         assertEquals("mim", mimEnv["AETHER_PROTOCOL"])
-        assertEquals("20", mimEnv["AETHER_WG_STALE_SECS"])
+        assertEquals("45", mimEnv["AETHER_WG_STALE_SECS"])
     }
 
     @Test

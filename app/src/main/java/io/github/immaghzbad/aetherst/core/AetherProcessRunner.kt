@@ -96,7 +96,7 @@ class AetherProcessRunner(private val context: Context) {
                         updateState(ConnectionStatus.RECONNECTING, attemptId)
                         delay(waitTime.milliseconds)
                     } else {
-                        LogRepository.i("=== AetherST Engine v2.5.1 (Hybrid Layer-1 libaether.so + Layer-2 Sing-box v1.14.4) ===")
+                        LogRepository.i("=== AetherST Engine v2.5.2 (Hybrid Layer-1 libaether.so + Layer-2 Sing-box v1.14.4) ===")
                         LogRepository.i("Starting Layer-1 Aether anti-DPI core...")
                         runCatching {
                             val staleSingBoxCfg = java.io.File(context.filesDir, "config.json")
@@ -482,8 +482,10 @@ class AetherProcessRunner(private val context: Context) {
 
             env["AETHER_WG_KEEPALIVE"] = if (config.keepaliveEnabled) config.keepalive.toString() else "0"
             if (config.exitNodeMode != ExitNodeMode.DIRECT || config.protocol == AetherProtocol.WG || config.protocol == AetherProtocol.GOOL) {
-                // Allow modest handshake/handoff/jitter headroom before declaring Layer-1 WG peer stale.
-                env["AETHER_WG_STALE_SECS"] = "20"
+                env["AETHER_WG_STALE_SECS"] = io.github.immaghzbad.aetherst.shared.core.LayeredHealthMonitor.computeWgStaleSecs(
+                    keepaliveEnabled = config.keepaliveEnabled,
+                    keepaliveSecs = config.keepalive
+                ).toString()
             }
             env["AETHER_WG_ENDPOINT_COOLDOWN_SECS"] = config.wgEndpointCooldownSecs.toString()
             env["AETHER_MASQUE_VALIDATE_SECS"] = config.validateSecs.toString()

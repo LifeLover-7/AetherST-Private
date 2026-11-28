@@ -44,7 +44,7 @@ object TunHelper {
         coreExes: Set<String> = emptySet(),
         extraEndpointIps: List<String> = emptyList(),
         blockIpv6: Boolean = true,
-        awaitReadyMs: Long = 25_000L
+        awaitReadyMs: Long = 35_000L
     ): Boolean {
         synchronized(lifecycleLock) {
             if (isRunning.get()) return true
@@ -115,12 +115,23 @@ object TunHelper {
                     return true
                 }
 
-                val deadline = System.currentTimeMillis() + awaitReadyMs
+                val startMs = System.currentTimeMillis()
+                val hardCapMs = maxOf(awaitReadyMs, 45_000L)
+                var deadline = startMs + awaitReadyMs
+                var lastObservedStage = currentStage
                 var tunReady = false
-                while (isRunning.get() && System.currentTimeMillis() < deadline) {
+                while (isRunning.get()) {
+                    val now = System.currentTimeMillis()
+                    if (now >= deadline) break
                     if (stateFile.isFile) {
                         val txt = runCatching { stateFile.readText(Charsets.UTF_8) }.getOrDefault("")
                         Regex(""""stage"\s*:\s*"([^"]+)"""").find(txt)?.groupValues?.get(1)?.let { st ->
+                            if (st != lastObservedStage) {
+                                lastObservedStage = st
+                                // Reset per-stage progress budget up to hardCapMs so configuring_adapter
+                                // after route add doesn't get aborted by earlier firewall/route work.
+                                deadline = minOf(startMs + hardCapMs, now + 18_000L)
+                            }
                             currentStage = st
                         }
                         Regex(""""hevPid"\s*:\s*(\d+)""").find(txt)?.groupValues?.get(1)?.toLongOrNull()?.let { pid ->
@@ -146,8 +157,9 @@ object TunHelper {
 
                 if (!tunReady) {
                     if (lastErrorMessage == null) {
+                        val waitedMs = System.currentTimeMillis() - startMs
                         val logTail = runCatching { helperLogFile.readText(Charsets.UTF_8).takeLast(300) }.getOrDefault("")
-                        lastErrorMessage = "Wintun TUN setup timed out after ${awaitReadyMs}ms at stage=$currentStage${if (logTail.isNotBlank()) " ($logTail)" else ""}"
+                        lastErrorMessage = "Wintun TUN setup timed out after ${waitedMs}ms at stage=$currentStage${if (logTail.isNotBlank()) " ($logTail)" else ""}"
                     }
                     LogRepository.e("[Tun] ${lastErrorMessage}")
                     stopInternalLocked(waitMs = 6_000L)
@@ -365,8 +377,8 @@ object TunHelper {
         |}
         |function Add-BatchRoutes([string[]]${'$'}cmds) {
         |  if (-not ${'$'}cmds -or ${'$'}cmds.Count -eq 0) { return }
-        |  for (${'$'}idx = 0; ${'$'}idx -lt ${'$'}cmds.Count; ${'$'}idx += 16) {
-        |    ${'$'}end = [Math]::Min(${'$'}idx + 15, ${'$'}cmds.Count - 1)
+        |  for (${'$'}idx = 0; ${'$'}idx -lt ${'$'}cmds.Count; ${'$'}idx += 32) {
+        |    ${'$'}end = [Math]::Min(${'$'}idx + 31, ${'$'}cmds.Count - 1)
         |    ${'$'}chunk = (${'$'}cmds[${'$'}idx..${'$'}end]) -join ' & '
         |    cmd.exe /c ${'$'}chunk 2>&1 | Out-Null
         |  }
@@ -376,7 +388,7 @@ object TunHelper {
         |    Set-NetIPInterface -InterfaceIndex ${'$'}ifIndex -InterfaceMetric 1 -NlMtu ${'$'}params.mtu -ErrorAction SilentlyContinue | Out-Null
         |    netsh interface ipv4 set subinterface ${'$'}ifIndex mtu=${'$'}params.mtu store=active 2>&1 | Out-Null
         |  } catch {}
-        |  ${'$'}upAdapters = @(Get-NetAdapter | Where-Object { ${'$'}_.InterfaceIndex -ne ${'$'}ifIndex -and ${'$'}_.Status -eq 'Up' })
+        |  ${'$'}upAdapters = @(Get-NetAdapter | Where-Object { ${'$'}_.InterfaceIndex -ne ${'$'}ifIndex -and ${'$'}_.Status -eq 'Up' -and ${'$'}_.InterfaceDescription -notlike '*Loopback*' })
         |  try {
         |    Clear-DnsClientCache -ErrorAction SilentlyContinue | Out-Null
         |    foreach (${'$'}ad in ${'$'}upAdapters) {
@@ -402,14 +414,20 @@ object TunHelper {
         |  L "route add: ${'$'}r1"
         |  L "route add: ${'$'}r2"
         |}
-        |function Test-TunRoutes {
-        |  ${'$'}t = route print -4 | Select-String "128.0.0.0"
-        |  return ((${'$'}t | Measure-Object).Count -ge 2)
+        |function Test-TunRoutes(${'$'}ifIndex) {
+        |  for (${'$'}tryIdx = 0; ${'$'}tryIdx -lt 3; ${'$'}tryIdx++) {
+        |    try {
+        |      ${'$'}nr = @(Get-NetRoute -InterfaceIndex ${'$'}ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { ${'$'}_.DestinationPrefix -eq '0.0.0.0/1' -or ${'$'}_.DestinationPrefix -eq '128.0.0.0/1' })
+        |      if (${'$'}nr.Count -ge 2) { return ${'$'}true }
+        |    } catch {}
+        |    ${'$'}t = route print -4 | Select-String "128.0.0.0"
+        |    if ((${'$'}t | Measure-Object).Count -ge 2) { return ${'$'}true }
+        |    Start-Sleep -Milliseconds 150
+        |  }
+        |  return ${'$'}false
         |}
         |function Apply-SplitTunnelingRules(${'$'}tunAlias) {
-        |  Get-NetFirewallRule -DisplayName "AetherST_Split_*" -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
-        |  Get-NetFirewallRule -DisplayName "AetherST_CoreBypass_*" -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
-        |  Remove-NetFirewallRule -DisplayName 'AetherST_Block_IPv6' -ErrorAction SilentlyContinue | Out-Null
+        |  Get-NetFirewallRule -DisplayName "AetherST_Split_*","AetherST_CoreBypass_*","AetherST_Block_IPv6" -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
         |  if (${'$'}params.blockIpv6 -ne ${'$'}false) {
         |    try {
         |      New-NetFirewallRule -DisplayName 'AetherST_Block_IPv6' -Direction Outbound -Action Block -Profile Any -RemoteAddress '2000::/3' -ErrorAction SilentlyContinue | Out-Null
@@ -540,7 +558,7 @@ object TunHelper {
         |Write-TunState @{ ready = ${'$'}false; stage = "configuring_adapter"; helperPid = ${'$'}PID; tunName = "${'$'}(${'$'}params.tunName)"; tunIp = "${'$'}(${'$'}params.tunIp)"; gw = "${'$'}gw"; hevPid = ${'$'}(${'$'}hev.Id); ifIndex = "${'$'}ifIndex"; endpointIps = @(${'$'}params.endpointIps); directRoutes = @(${'$'}appliedDirect); dnsBackups = @() }
         |try { Set-DnsClientServerAddress -InterfaceIndex ${'$'}ifIndex -ServerAddresses ${'$'}params.dnsFake -ErrorAction Stop | Out-Null } catch { netsh interface ipv4 set dnsservers name="$(${'$'}params.tunName)" static ${'$'}params.dnsFake primary 2>&1 | Out-Null }
         |Add-TunRoutes ${'$'}ifIndex
-        |${'$'}routesOk = Test-TunRoutes
+        |${'$'}routesOk = Test-TunRoutes ${'$'}ifIndex
         |L "routes present: ${'$'}routesOk"
         |${'$'}finalStage = if (${'$'}routesOk) { "ready" } else { "routes_failed" }
         |${'$'}state = @{

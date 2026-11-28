@@ -171,6 +171,57 @@ internal fun buildGlobalSignE46ViaR5CrossChain(chain: Array<out X509Certificate>
     return (filtered + crossCert).toTypedArray()
 }
 
+internal fun verifyPeerCertificateHostname(expectedHost: String, cert: X509Certificate?): Boolean {
+    if (cert == null) return false
+    val host = expectedHost.trim().trimEnd('.').lowercase(java.util.Locale.ROOT)
+    if (host.isEmpty()) return false
+
+    val isIpLiteral = host.matches(Regex("""^\d{1,3}(\.\d{1,3}){3}$""")) || host.contains(':')
+    val sans = runCatching { cert.subjectAlternativeNames }.getOrNull().orEmpty()
+    if (isIpLiteral) {
+        val targetAddr = runCatching { java.net.InetAddress.getByName(host) }.getOrNull() ?: return false
+        return sans.any { entry ->
+            val type = (entry.getOrNull(0) as? Number)?.toInt()
+            if (type != 7) return@any false
+            val sanIpStr = entry.getOrNull(1) as? String ?: return@any false
+            runCatching { java.net.InetAddress.getByName(sanIpStr) == targetAddr }.getOrDefault(false)
+        }
+    }
+
+    val dnsSans = sans.mapNotNull { entry ->
+        val type = (entry.getOrNull(0) as? Number)?.toInt()
+        if (type == 2) (entry.getOrNull(1) as? String)?.trim()?.trimEnd('.')?.lowercase(java.util.Locale.ROOT) else null
+    }.filter { it.isNotEmpty() }
+
+    if (dnsSans.isEmpty()) return false
+    return dnsSans.any { pattern -> matchStrictRfc6125Hostname(host, pattern) }
+}
+
+internal fun matchStrictRfc6125Hostname(host: String, pattern: String): Boolean {
+    val cleanHost = host.trim().trimEnd('.').lowercase(java.util.Locale.ROOT)
+    val cleanPattern = pattern.trim().trimEnd('.').lowercase(java.util.Locale.ROOT)
+    if (cleanHost.isEmpty() || cleanPattern.isEmpty()) return false
+    if (!cleanPattern.contains('*')) {
+        return cleanHost == cleanPattern
+    }
+    // RFC 6125 6.4.3: allow only a single complete leftmost wildcard label `*.domain.tld`
+    if (!cleanPattern.startsWith("*.")) return false
+    val suffix = cleanPattern.substring(2)
+    if (suffix.isEmpty() || suffix.contains('*') || suffix.startsWith('.')) return false
+    // Must include at least two labels after wildcard (`*.m1.fastly-masque.net`, never `*.com`)
+    if (!suffix.contains('.')) return false
+    val expectedTail = ".$suffix"
+    if (!cleanHost.endsWith(expectedTail)) return false
+    val firstLabel = cleanHost.removeSuffix(expectedTail)
+    return firstLabel.isNotEmpty() && !firstLabel.contains('.')
+}
+
+internal fun verifySessionPeerHostname(expectedHost: String, session: SSLSession?): Boolean {
+    if (session == null) return false
+    val leaf = runCatching { session.peerCertificates.firstOrNull() as? X509Certificate }.getOrNull()
+    return verifyPeerCertificateHostname(expectedHost, leaf)
+}
+
 internal inline fun verifyServerChainWithE46Bridge(
     chain: Array<out X509Certificate>,
     authType: String,

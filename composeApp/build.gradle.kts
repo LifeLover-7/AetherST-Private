@@ -106,7 +106,31 @@ val buildCloakWindows by tasks.registering(Exec::class) {
         if (!src.exists()) throw GradleException("cloak source missing: $src")
     }
     if (isWindowsHost) {
-        commandLine("cmd", "/c", "where gcc >nul 2>&1 && gcc -O2 -o \"${outFile.absolutePath}\" \"${src.absolutePath}\" -lws2_32 || where clang >nul 2>&1 && clang -O2 -o \"${outFile.absolutePath}\" \"${src.absolutePath}\" -lws2_32 || echo cloak compiler not found, using embedded Kotlin fallback")
+        val psScript = """
+            ${'$'}ErrorActionPreference = 'Stop'
+            ${'$'}out = '${outFile.absolutePath.replace("'", "''")}'
+            ${'$'}src = '${src.absolutePath.replace("'", "''")}'
+            ${'$'}cc = @(
+              (Get-Command gcc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source),
+              (Get-Command x86_64-w64-mingw32-gcc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source),
+              'C:\msys64\mingw64\bin\gcc.exe',
+              'C:\msys64\ucrt64\bin\gcc.exe',
+              'D:\Program Files\msys64\mingw64\bin\gcc.exe',
+              'C:\ProgramData\chocolatey\bin\gcc.exe'
+            ) | Where-Object { ${'$'}_ -and (Test-Path ${'$'}_) } | Select-Object -First 1
+            if (${'$'}cc) {
+              & ${'$'}cc -O2 -static -s -o ${'$'}out ${'$'}src -lws2_32
+              exit ${'$'}LASTEXITCODE
+            }
+            ${'$'}clg = Get-Command clang -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+            if (${'$'}clg) {
+              & ${'$'}clg -O2 -o ${'$'}out ${'$'}src -lws2_32
+              exit ${'$'}LASTEXITCODE
+            }
+            Write-Output 'cloak compiler not found; retaining prebuilt or using embedded Kotlin fallback'
+            exit 0
+        """.trimIndent()
+        commandLine("powershell", "-NoProfile", "-NonInteractive", "-Command", psScript)
     } else {
         commandLine("true")
     }
@@ -161,8 +185,8 @@ compose.desktop {
         mainClass = "io.github.immaghzbad.aetherst.MainKt"
         jvmArgs += listOf(
             "-Xms32m",
-            "-Xmx192m",
-            "-Xss512k",
+            "-Xmx256m",
+            "-Xss1m",
             "-XX:InitialCodeCacheSize=16m",
             "-XX:ReservedCodeCacheSize=48m",
             "-XX:MetaspaceSize=32m",
@@ -182,7 +206,7 @@ compose.desktop {
         nativeDistributions {
             targetFormats(org.jetbrains.compose.desktop.application.dsl.TargetFormat.Msi, org.jetbrains.compose.desktop.application.dsl.TargetFormat.Exe)
             packageName = "AetherST-Tunnel"
-            packageVersion = "2.5.1"
+            packageVersion = "2.5.2"
             vendor = "ImMaghzBad"
             description = "AetherST High-Performance Proxy Tunnel"
 

@@ -59,6 +59,9 @@ class DesktopBinaryManager : BinaryManager {
 
     fun prepareBinary(): String = prepareBinary("aether")
 
+    fun verifyBinaryAvailable(name: String): Boolean =
+        runCatching { prepareBinary(name) }.isSuccess
+
     override fun prepareBinary(name: String): String {
         val requestedName = name.trim().ifEmpty { "aether" }
         val isWin = System.getProperty("os.name").orEmpty().lowercase().contains("win")

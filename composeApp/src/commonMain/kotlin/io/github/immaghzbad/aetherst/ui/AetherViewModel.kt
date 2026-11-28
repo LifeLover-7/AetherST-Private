@@ -829,19 +829,22 @@ private fun hasActiveNetworkInterface(): Boolean {
     }
 
     private var ipRetryJob: Job? = null
+    private var runningProbeJob: Job? = null
     private fun observeConnectionStatus() {
         viewModelScope.launch {
             connectionStatus.collect { state ->
                 when (state) {
-                    ConnectionStatus.RUNNING, ConnectionStatus.TUN_ACTIVE -> {
+                    ConnectionStatus.RUNNING -> {
                         val cfg = config.value
                         if (cfg.isTorActive() && ActiveProxyProvider.torProxyUrl.isNullOrEmpty()) {
                             ipRetryJob?.cancel()
+                            runningProbeJob?.cancel()
                             PingRepository.reset()
                             return@collect
                         }
                         if (Bridge.mimGuardActive) {
                             ipRetryJob?.cancel()
+                            runningProbeJob?.cancel()
                             PingRepository.reset()
                             LogRepository.i("MIM guard active, deferring IP/ping until final RUNNING", "IpWhois")
                             return@collect
@@ -880,11 +883,12 @@ private fun hasActiveNetworkInterface(): Boolean {
                             }
                         }
                         val pingUrl = cfg.pingUrl
-                        viewModelScope.launch {
+                        runningProbeJob?.cancel()
+                        runningProbeJob = viewModelScope.launch {
                             // If a secondary exit node is active, give AetherVpnService a moment to bind the Layer-2 port
                             if (cfg.exitNodeMode != ExitNodeMode.DIRECT) {
                                 var waitLoops = 0
-                                while (waitLoops < 20) {
+                                while (waitLoops < 20 && connectionStatus.value == ConnectionStatus.RUNNING) {
                                     val ready = when (cfg.exitNodeMode) {
                                         ExitNodeMode.CUSTOM_WG -> ActiveProxyProvider.customWgPort != null
                                         ExitNodeMode.FIREFOX_VPN -> ActiveProxyProvider.firefoxVpnPort != null
@@ -895,8 +899,10 @@ private fun hasActiveNetworkInterface(): Boolean {
                                     waitLoops++
                                 }
                             }
+                            if (connectionStatus.value != ConnectionStatus.RUNNING) return@launch
                             PingRepository.runPing(host, port, useProxy = true, pingUrl = pingUrl)
                             delay(if (isDesktop) 1200.milliseconds else 500.milliseconds)
+                            if (connectionStatus.value != ConnectionStatus.RUNNING) return@launch
                             val snap = IpInfoRepository.ipInfo.value
                             if (!isDesktop || snap.ip.isEmpty() || snap.countryCode.isEmpty()) {
                                 fetchPublicIp()
@@ -907,8 +913,9 @@ private fun hasActiveNetworkInterface(): Boolean {
                             var attempts = 0
                             val maxRetries = if (isDesktop) 3 else 6
                             val retryDelayMs = if (isDesktop) 4500L else 6000L
-                            while (attempts < maxRetries) {
+                            while (attempts < maxRetries && connectionStatus.value == ConnectionStatus.RUNNING) {
                                 delay(retryDelayMs.milliseconds)
+                                if (connectionStatus.value != ConnectionStatus.RUNNING) break
                                 val current = IpInfoRepository.ipInfo.value
                                 val androidExitRefetch = !isDesktop && cfg.exitNodeMode != ExitNodeMode.DIRECT && attempts == 0
                                 if (current.ip.isEmpty() || current.isLoading || androidExitRefetch) {
@@ -920,15 +927,18 @@ private fun hasActiveNetworkInterface(): Boolean {
                             }
                         }
                     }
-                    ConnectionStatus.SOCKS_READY, ConnectionStatus.RECONNECTING, ConnectionStatus.DATAPLANE_VALIDATED, ConnectionStatus.VALIDATING, ConnectionStatus.STARTING -> {
+                    ConnectionStatus.TUN_ACTIVE, ConnectionStatus.SOCKS_READY, ConnectionStatus.RECONNECTING, ConnectionStatus.DATAPLANE_VALIDATED, ConnectionStatus.VALIDATING, ConnectionStatus.STARTING -> {
+                        runningProbeJob?.cancel()
                         ipRetryJob?.cancel()
                     }
                     ConnectionStatus.STOPPED, ConnectionStatus.FAILED, ConnectionStatus.ERROR -> {
+                        runningProbeJob?.cancel()
                         ipRetryJob?.cancel()
                         viewModelScope.launch { IpInfoRepository.fetchIpInfo(useProxy = false, provider = config.value.ipInfoProvider) }
                         PingRepository.reset()
                     }
                     else -> {
+                        runningProbeJob?.cancel()
                         ipRetryJob?.cancel()
                     }
                 }
@@ -999,17 +1009,40 @@ private fun hasActiveNetworkInterface(): Boolean {
     }
 
     fun importFullBackup() {
-        systemUtils.importFile { content ->
-            if (content != null) {
-                if (repository.restoreFullConfig(content)) {
-                    io.github.immaghzbad.aetherst.shared.ui.theme.AppPalette.currentTheme =
-                        repository.config.value.appTheme.ifBlank { "default" }
-                    showToast(localizedToast { TOAST_CONFIG_RESTORED }, false)
-                    restartConnection()
-                } else {
-                    showToast(localizedToast { TOAST_INVALID_BACKUP }, true)
+        try {
+            systemUtils.importFile { content ->
+                viewModelScope.launch {
+                    if (content == null) return@launch
+                    val res = try {
+                        withContext(Dispatchers.Default) {
+                            repository.restoreFullConfigWithDiagnostics(content)
+                        }
+                    } catch (t: Throwable) {
+                        LogRepository.e(
+                            "[Backup] Restore crashed at stage=viewmodel_dispatch: ${t::class.simpleName}",
+                            "Backup"
+                        )
+                        showToast(localizedToast { TOAST_INVALID_BACKUP }, true)
+                        return@launch
+                    }
+                    if (res.success) {
+                        runCatching {
+                            io.github.immaghzbad.aetherst.shared.ui.theme.AppPalette.currentTheme =
+                                repository.config.value.appTheme.ifBlank { "default" }
+                        }
+                        // Never start/stop/restart an active VPN/proxy session during backup restore.
+                        showToast(localizedToast { TOAST_CONFIG_RESTORED }, false)
+                    } else {
+                        val detail = res.errorMessage?.takeIf { it.isNotBlank() }
+                        val baseMsg = localizedToast { TOAST_INVALID_BACKUP }
+                        val uiMsg = if (detail != null) "$baseMsg ($detail)" else baseMsg
+                        showToast(uiMsg, true)
+                    }
                 }
             }
+        } catch (t: Throwable) {
+            LogRepository.e("[Backup] importFile invocation failed at stage=ui_trigger: ${t::class.simpleName}", "Backup")
+            showToast(localizedToast { TOAST_INVALID_BACKUP }, true)
         }
     }
 

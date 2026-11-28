@@ -202,23 +202,28 @@ actual class PlatformProcess actual constructor() {
 
     fun isProcessAlive(): Boolean = process?.isAlive == true
 
+    fun processId(): Long? = runCatching { process?.pid() }.getOrNull()
+
     actual fun destroy() {
         destroyedByCaller.set(true)
         val proc = process ?: return
         process = null
+        val pid = runCatching { proc.pid() }.getOrElse { -1L }
         val isWindows = System.getProperty("os.name").orEmpty().lowercase().contains("win")
-        if (isWindows) {
+        if (isWindows && pid > 0L) {
             runCatching {
-                val pid = proc.pid()
-                if (pid > 0) {
-                    ProcessBuilder("taskkill", "/F", "/T", "/PID", pid.toString())
-                        .redirectErrorStream(true)
-                        .start()
-                        .waitFor(10, TimeUnit.SECONDS)
-                }
+                ProcessBuilder("taskkill", "/F", "/T", "/PID", pid.toString())
+                    .redirectErrorStream(true)
+                    .start()
+                    .waitFor(5, TimeUnit.SECONDS)
             }
         }
-        runCatching { if (proc.isAlive) proc.destroyForcibly() }
+        runCatching {
+            if (proc.isAlive) {
+                proc.destroyForcibly()
+                proc.waitFor(1500, TimeUnit.MILLISECONDS)
+            }
+        }
         runCatching { writer?.close() }
         writer = null
         stdoutThread?.interrupt()

@@ -1,16 +1,21 @@
 package io.github.immaghzbad.aetherst.platform
 
-import java.util.Properties
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
-
-import kotlinx.coroutines.*
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.util.Properties
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 class DesktopSettings private constructor() : Settings {
     private val props = Properties()
     private val file: File
-    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val writeExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "Aether-SettingsWrite").apply { isDaemon = true }
+    }
+    private val writeScheduled = AtomicBoolean(false)
 
     init {
         val isWindows = System.getProperty("os.name").lowercase().contains("win")
@@ -35,13 +40,22 @@ class DesktopSettings private constructor() : Settings {
     }
 
     private fun save() {
-        scope.launch {
+        if (!writeScheduled.compareAndSet(false, true)) return
+        writeExecutor.execute {
+            writeScheduled.set(false)
             try {
+                val snapshot = Properties()
                 synchronized(props) {
-                    FileOutputStream(file).use { props.store(it, null) }
+                    snapshot.putAll(props)
                 }
-            } catch (_: Exception) {
-                
+                val tmp = File(file.parentFile, "${file.name}.tmp")
+                FileOutputStream(tmp).use { snapshot.store(it, null) }
+                try {
+                    Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+                } catch (_: Exception) {
+                    Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                }
+            } catch (_: Throwable) {
             }
         }
     }

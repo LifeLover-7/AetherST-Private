@@ -76,7 +76,7 @@ jobs:
         uses: actions/upload-artifact@v4
         continue-on-error: true
         with:
-          name: AetherST-Tunnel-2.5.1-Windows-EXE
+          name: AetherST-Tunnel-2.5.2-Windows-EXE
           path: composeApp/build/compose/binaries/main-release/exe/*.exe
           retention-days: 3
 
@@ -84,7 +84,7 @@ jobs:
         uses: actions/upload-artifact@v4
         continue-on-error: true
         with:
-          name: AetherST-Tunnel-2.5.1-Windows-MSI
+          name: AetherST-Tunnel-2.5.2-Windows-MSI
           path: composeApp/build/compose/binaries/main-release/msi/*.msi
           retention-days: 3
 

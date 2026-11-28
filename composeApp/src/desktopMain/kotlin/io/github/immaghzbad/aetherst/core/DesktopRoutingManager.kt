@@ -70,11 +70,34 @@ object DesktopRoutingManager {
     @Volatile private var activeRouterSocksPort: Int = -1
     @Volatile private var activeRouterHttpPort: Int = -1
     @Volatile private var activeClashApiPort: Int = -1
+    @Volatile private var activeRouterPid: Long = -1L
+    @Volatile private var activeOwnerAttemptId: Long = -1L
     @Volatile var lastErrorMessage: String? = null
         private set
     private val updateInFlight = AtomicBoolean(false)
+    private val routerLifecycleLock = Any()
 
-    fun isActive(): Boolean = routerProcess?.isProcessAlive() == true
+    data class RouterOwnership(
+        val pid: Long,
+        val attemptId: Long,
+        val socksPort: Int,
+        val httpPort: Int,
+        val clashPort: Int
+    )
+
+    fun currentOwnership(): RouterOwnership? {
+        val proc = routerProcess ?: return null
+        if (!proc.isProcessAlive() || activeRouterSocksPort <= 0) return null
+        return RouterOwnership(
+            pid = activeRouterPid,
+            attemptId = activeOwnerAttemptId,
+            socksPort = activeRouterSocksPort,
+            httpPort = activeRouterHttpPort,
+            clashPort = activeClashApiPort
+        )
+    }
+
+    fun isActive(): Boolean = routerProcess?.isProcessAlive() == true && activeRouterSocksPort > 0
 
     fun getActiveClashApiPort(): Int = activeClashApiPort
 
@@ -271,136 +294,303 @@ object DesktopRoutingManager {
         routerSocksPort: Int,
         routerHttpPort: Int,
         upstreamSocksPort: Int,
-        physicalInfo: PhysicalInterfaceInfo
-    ): Boolean {
-        stop()
-        lastErrorMessage = null
-        return try {
-            val srsBundle = resolveSrsBundle(dataDir)
-            val routerDir = File(dataDir, "routing").apply { mkdirs() }
-            val cfgFile = File(routerDir, "desktop-router.json")
-
-            val bindIface = if (config.connectionMode == ConnectionMode.TUNNEL) {
-                physicalInfo.interfaceAlias.ifBlank { null }
-            } else {
-                null
+        physicalInfo: PhysicalInterfaceInfo,
+        attemptId: Long = -1L
+    ): Boolean = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        synchronized(routerLifecycleLock) {
+            stopLocked()
+            lastErrorMessage = null
+            if (!ensureRouterPortsFreeLocked(routerSocksPort, routerHttpPort)) {
+                return@synchronized false
             }
 
-            val clashPort = runCatching { findFreeLoopbackPort(routerSocksPort, routerHttpPort, upstreamSocksPort) }.getOrNull()
-            val tcpOnlyUpstream = config.exitNodeMode == io.github.immaghzbad.aetherst.shared.model.ExitNodeMode.PSIPHON_POOL ||
-                config.exitNodeMode == io.github.immaghzbad.aetherst.shared.model.ExitNodeMode.FIREFOX_VPN
-            val ipv4OnlyStack = config.connectionMode == ConnectionMode.TUNNEL ||
-                config.ipv6Leak ||
-                config.effectiveIpMode() == io.github.immaghzbad.aetherst.shared.model.AetherIpMode.IPV4 ||
-                !physicalInfo.hasIpv6DefaultRoute
+            try {
+                val srsBundle = resolveSrsBundle(dataDir)
+                val routerDir = File(dataDir, "routing").apply { mkdirs() }
+                val cfgFile = File(routerDir, "desktop-router.json")
 
-            val configJson = buildRouterConfig(
-                routerSocksPort = routerSocksPort,
-                routerHttpPort = routerHttpPort,
-                upstreamSocksPort = upstreamSocksPort,
-                srsBundle = srsBundle,
-                bypassIran = config.bypassIran,
-                userRules = config.routingRules,
-                bindInterface = bindIface,
-                logLevel = if (config.coreLogLevel.name == "DEBUG" || config.coreLogLevel.name == "TRACE") "debug" else "warn",
-                clashApiPort = clashPort,
-                preferIpv4OnlyDirect = ipv4OnlyStack,
-                forceIpv4TunnelDns = ipv4OnlyStack,
-                directDnsServer = physicalInfo.primaryDns.takeIf { it.isNotBlank() && config.connectionMode == ConnectionMode.TUNNEL },
-                rejectQuicUdp443 = shouldRejectQuicUdp443(config),
-                rejectAllNonDnsUdp = tcpOnlyUpstream
-            )
-            cfgFile.writeText(configJson, Charsets.UTF_8)
+                val bindIface = if (config.connectionMode == ConnectionMode.TUNNEL) {
+                    physicalInfo.interfaceAlias.ifBlank { null }
+                } else {
+                    null
+                }
 
-            val checkErr = runSingBoxCheck(singBoxPath, cfgFile, routerDir)
-            if (checkErr != null) {
-                lastErrorMessage = "Unified router config validation failed: $checkErr"
-                LogRepository.e("[$TAG] $lastErrorMessage", TAG)
-                return false
-            }
+                val clashPort = runCatching { findFreeLoopbackPort(routerSocksPort, routerHttpPort, upstreamSocksPort) }.getOrNull()
+                val tcpOnlyUpstream = config.exitNodeMode == io.github.immaghzbad.aetherst.shared.model.ExitNodeMode.PSIPHON_POOL ||
+                    config.exitNodeMode == io.github.immaghzbad.aetherst.shared.model.ExitNodeMode.FIREFOX_VPN
+                val ipv4OnlyStack = config.connectionMode == ConnectionMode.TUNNEL ||
+                    config.ipv6Leak ||
+                    config.effectiveIpMode() == io.github.immaghzbad.aetherst.shared.model.AetherIpMode.IPV4 ||
+                    !physicalInfo.hasIpv6DefaultRoute
 
-            val proc = PlatformProcess()
-            val started = proc.start(
-                command = listOf(singBoxPath, "run", "-c", cfgFile.absolutePath),
-                directory = routerDir.absolutePath,
-                env = emptyMap()
-            )
-            if (!started) {
-                lastErrorMessage = PlatformProcess.lastFailureSummary ?: "Failed to launch Unified Sing-box Router"
-                LogRepository.e("[$TAG] $lastErrorMessage", TAG)
-                return false
-            }
+                val configJson = buildRouterConfig(
+                    routerSocksPort = routerSocksPort,
+                    routerHttpPort = routerHttpPort,
+                    upstreamSocksPort = upstreamSocksPort,
+                    srsBundle = srsBundle,
+                    bypassIran = config.bypassIran,
+                    userRules = config.routingRules,
+                    bindInterface = bindIface,
+                    logLevel = if (config.coreLogLevel.name == "DEBUG" || config.coreLogLevel.name == "TRACE") "debug" else "warn",
+                    clashApiPort = clashPort,
+                    preferIpv4OnlyDirect = ipv4OnlyStack,
+                    forceIpv4TunnelDns = ipv4OnlyStack,
+                    directDnsServer = physicalInfo.primaryDns.takeIf { it.isNotBlank() && config.connectionMode == ConnectionMode.TUNNEL },
+                    rejectQuicUdp443 = shouldRejectQuicUdp443(config),
+                    rejectAllNonDnsUdp = tcpOnlyUpstream
+                )
+                cfgFile.writeText(configJson, Charsets.UTF_8)
 
-            routerProcess = proc
-            activeRouterSocksPort = routerSocksPort
-            activeRouterHttpPort = routerHttpPort
-            activeClashApiPort = clashPort ?: -1
-
-            routerLogThread = Thread({
-                try {
-                    while (proc.isProcessAlive()) {
-                        val line = kotlinx.coroutines.runBlocking { proc.readLine() } ?: break
-                        if (line.contains("ERROR", ignoreCase = true) || line.contains("FATAL", ignoreCase = true)) {
-                            LogRepository.e("[$TAG-Core] $line", TAG)
-                        } else if (config.coreLogLevel.name == "DEBUG" || config.coreLogLevel.name == "TRACE") {
-                            LogRepository.d("[$TAG-Core] $line", TAG)
-                        }
-                    }
-                } catch (_: Exception) {}
-            }, "DesktopRouter-Log").apply {
-                isDaemon = true
-                start()
-            }
-
-            val deadline = System.currentTimeMillis() + 9_500L
-            var ready = false
-            while (System.currentTimeMillis() < deadline) {
-                if (!proc.isProcessAlive()) {
-                    val code = runCatching { proc.waitFor() }.getOrNull()
-                    lastErrorMessage = PlatformProcess.lastFailureSummary
-                        ?: "Unified Sing-box Router exited early (exitCode=$code)"
+                val checkErr = runSingBoxCheck(singBoxPath, cfgFile, routerDir)
+                if (checkErr != null) {
+                    lastErrorMessage = "Unified router config validation failed: $checkErr"
                     LogRepository.e("[$TAG] $lastErrorMessage", TAG)
-                    stop()
-                    return false
+                    return@synchronized false
                 }
-                // Wait for socks-in and confirm sing-box stayed alive (sing-box exits immediately if http-in fails to bind;
-                // avoids raw TCP connect-and-close on http-in which logs "read http request: EOF").
-                if (isPortListening("127.0.0.1", routerSocksPort) && proc.isProcessAlive()) {
-                    ready = true
-                    break
-                }
-                Thread.sleep(100)
-            }
 
-            if (!ready) {
-                lastErrorMessage = "Unified Sing-box Router timed out waiting for ports $routerSocksPort/$routerHttpPort"
+                val proc = PlatformProcess()
+                val started = kotlinx.coroutines.runBlocking {
+                    proc.start(
+                        command = listOf(singBoxPath, "run", "-c", cfgFile.absolutePath),
+                        directory = routerDir.absolutePath,
+                        env = emptyMap()
+                    )
+                }
+                if (!started) {
+                    lastErrorMessage = PlatformProcess.lastFailureSummary ?: "Failed to launch Unified Sing-box Router"
+                    LogRepository.e("[$TAG] $lastErrorMessage", TAG)
+                    return@synchronized false
+                }
+
+                val launchedPid = proc.processId() ?: -1L
+                val fatalLine = java.util.concurrent.atomic.AtomicReference<String?>(null)
+                routerProcess = proc
+                activeRouterPid = launchedPid
+                activeOwnerAttemptId = attemptId
+                activeRouterSocksPort = routerSocksPort
+                activeRouterHttpPort = routerHttpPort
+                activeClashApiPort = clashPort ?: -1
+
+                routerLogThread = Thread({
+                    try {
+                        while (proc.isProcessAlive()) {
+                            val line = kotlinx.coroutines.runBlocking { proc.readLine() } ?: break
+                            if (line.contains("FATAL", ignoreCase = true)) {
+                                fatalLine.compareAndSet(null, line)
+                            }
+                            if (line.contains("ERROR", ignoreCase = true) || line.contains("FATAL", ignoreCase = true)) {
+                                LogRepository.e("[$TAG-Core] $line", TAG)
+                            } else if (config.coreLogLevel.name == "DEBUG" || config.coreLogLevel.name == "TRACE") {
+                                LogRepository.d("[$TAG-Core] $line", TAG)
+                            }
+                        }
+                    } catch (_: Exception) {}
+                }, "DesktopRouter-Log").apply {
+                    isDaemon = true
+                    start()
+                }
+
+                val deadline = System.currentTimeMillis() + 12_000L
+                val isWin = System.getProperty("os.name").orEmpty().lowercase().contains("win")
+                var ready = false
+                while (System.currentTimeMillis() < deadline) {
+                    val fErr = fatalLine.get()
+                    if (fErr != null) {
+                        lastErrorMessage = "Unified Sing-box Router fatal error: $fErr"
+                        LogRepository.e("[$TAG] $lastErrorMessage", TAG)
+                        stopLocked()
+                        return@synchronized false
+                    }
+                    if (!proc.isProcessAlive()) {
+                        val code = runCatching { proc.waitFor() }.getOrNull()
+                        lastErrorMessage = PlatformProcess.lastFailureSummary
+                            ?: "Unified Sing-box Router exited early (exitCode=$code)"
+                        LogRepository.e("[$TAG] $lastErrorMessage", TAG)
+                        stopLocked()
+                        return@synchronized false
+                    }
+                    val socksOpen = isPortListening("127.0.0.1", routerSocksPort)
+                    val httpOpen = routerHttpPort <= 0 || routerHttpPort == routerSocksPort || isPortListening("127.0.0.1", routerHttpPort)
+                    if (socksOpen && httpOpen && proc.isProcessAlive()) {
+                        val ownerOk = if (!isWin || launchedPid <= 0L) {
+                            true
+                        } else {
+                            val listenerPid = findListeningPidOnLoopbackPort(routerSocksPort)
+                            listenerPid == null || listenerPid == launchedPid
+                        }
+                        if (!ownerOk) {
+                            val intruderPid = findListeningPidOnLoopbackPort(routerSocksPort)
+                            lastErrorMessage = "Port 127.0.0.1:$routerSocksPort owned by another PID ($intruderPid != router PID $launchedPid)"
+                            LogRepository.e("[$TAG] $lastErrorMessage", TAG)
+                            stopLocked()
+                            return@synchronized false
+                        }
+                        ready = true
+                        break
+                    }
+                    Thread.sleep(100)
+                }
+
+                if (!ready) {
+                    lastErrorMessage = "Unified Sing-box Router timed out waiting for ports $routerSocksPort/$routerHttpPort"
+                    LogRepository.e("[$TAG] $lastErrorMessage", TAG)
+                    stopLocked()
+                    return@synchronized false
+                }
+
+                // Confirm router survived immediate bind without delayed FATAL exit
+                Thread.sleep(150)
+                val postErr = fatalLine.get()
+                if (postErr != null || !proc.isProcessAlive()) {
+                    lastErrorMessage = postErr ?: "Unified Sing-box Router died immediately after binding ports"
+                    LogRepository.e("[$TAG] $lastErrorMessage", TAG)
+                    stopLocked()
+                    return@synchronized false
+                }
+
+                LogRepository.i(
+                    "[$TAG] Unified Sing-box Router active (pid=$launchedPid, attempt=$attemptId, SOCKS=127.0.0.1:$routerSocksPort HTTP=127.0.0.1:$routerHttpPort -> upstream 127.0.0.1:$upstreamSocksPort, bypassIran=${config.bypassIran}, customRules=${config.routingRules.size}, bindIface=${bindIface ?: "auto"})",
+                    TAG
+                )
+                true
+            } catch (e: Exception) {
+                lastErrorMessage = "Unified router startup error: ${e.javaClass.simpleName}: ${e.message}"
                 LogRepository.e("[$TAG] $lastErrorMessage", TAG)
-                stop()
-                return false
+                stopLocked()
+                false
             }
-
-            LogRepository.i(
-                "[$TAG] Unified Sing-box Router active (SOCKS=127.0.0.1:$routerSocksPort HTTP=127.0.0.1:$routerHttpPort -> upstream 127.0.0.1:$upstreamSocksPort, bypassIran=${config.bypassIran}, customRules=${config.routingRules.size}, bindIface=${bindIface ?: "auto"})",
-                TAG
-            )
-            true
-        } catch (e: Exception) {
-            lastErrorMessage = "Unified router startup error: ${e.javaClass.simpleName}: ${e.message}"
-            LogRepository.e("[$TAG] $lastErrorMessage", TAG)
-            stop()
-            false
         }
     }
 
     fun stop() {
+        synchronized(routerLifecycleLock) {
+            stopLocked()
+        }
+    }
+
+    private fun stopLocked() {
         val proc = routerProcess
+        val prevSocks = activeRouterSocksPort
+        val prevHttp = activeRouterHttpPort
+        val prevPid = activeRouterPid
         routerProcess = null
         activeRouterSocksPort = -1
         activeRouterHttpPort = -1
         activeClashApiPort = -1
+        activeRouterPid = -1L
+        activeOwnerAttemptId = -1L
         runCatching { proc?.destroy() }
         runCatching { routerLogThread?.interrupt() }
+        runCatching { routerLogThread?.join(400) }
         routerLogThread = null
+        if (prevPid > 0L) {
+            val deadline = System.currentTimeMillis() + 2_500L
+            while (System.currentTimeMillis() < deadline) {
+                val alive = runCatching { ProcessHandle.of(prevPid).map { it.isAlive }.orElse(false) }.getOrDefault(false)
+                val portBusy = (prevSocks > 0 && isPortListening("127.0.0.1", prevSocks)) ||
+                    (prevHttp > 0 && isPortListening("127.0.0.1", prevHttp))
+                if (!alive && !portBusy) break
+                Thread.sleep(60)
+            }
+        }
+    }
+
+    internal fun ensureRouterPortsFreeLocked(routerSocksPort: Int, routerHttpPort: Int): Boolean {
+        val ports = listOf(routerSocksPort, routerHttpPort).filter { it > 0 }.distinct()
+        for (port in ports) {
+            if (!isPortListening("127.0.0.1", port)) continue
+            val owner = inspectLoopbackListener(port)
+            if (owner != null && isOwnedAetherRouterProcess(owner)) {
+                LogRepository.w(
+                    "[$TAG] Terminating orphaned Aether router process pid=${owner.pid} (${owner.processName}) still holding 127.0.0.1:$port",
+                    TAG
+                )
+                terminatePidAndWait(owner.pid, waitMs = 3_000L)
+            }
+            if (isPortListening("127.0.0.1", port)) {
+                val stillOwner = inspectLoopbackListener(port)
+                lastErrorMessage = if (stillOwner != null) {
+                    "Local port 127.0.0.1:$port is already in use by pid=${stillOwner.pid} (${stillOwner.processName})"
+                } else {
+                    "Local port 127.0.0.1:$port is already in use by another process"
+                }
+                LogRepository.e("[$TAG] $lastErrorMessage", TAG)
+                return false
+            }
+        }
+        return true
+    }
+
+    internal data class PortListenerInfo(
+        val pid: Long,
+        val processName: String,
+        val commandLine: String
+    )
+
+    internal fun findListeningPidOnLoopbackPort(port: Int): Long? = inspectLoopbackListener(port)?.pid
+
+    internal fun inspectLoopbackListener(port: Int): PortListenerInfo? {
+        if (port <= 0) return null
+        val isWin = System.getProperty("os.name").orEmpty().lowercase().contains("win")
+        if (!isWin) return null
+        val pid = runCatching {
+            val proc = ProcessBuilder("netstat", "-ano", "-p", "tcp").redirectErrorStream(true).start()
+            val lines = proc.inputStream.bufferedReader().use { it.readLines() }
+            proc.waitFor(3, TimeUnit.SECONDS)
+            parseNetstatListeningPid(lines, port)
+        }.getOrNull() ?: return null
+        val handle = ProcessHandle.of(pid).orElse(null)
+        val cmd = handle?.info()?.command()?.orElse("") ?: ""
+        val args = handle?.info()?.arguments()?.orElse(emptyArray())?.joinToString(" ") ?: ""
+        val name = cmd.substringAfterLast('\\').substringAfterLast('/').ifBlank { "pid-$pid" }
+        return PortListenerInfo(pid = pid, processName = name, commandLine = "$cmd $args".trim())
+    }
+
+    internal fun parseNetstatListeningPid(lines: List<String>, port: Int): Long? {
+        val targetSuffix = ":$port"
+        for (raw in lines) {
+            val trimmed = raw.trim()
+            if (!trimmed.startsWith("TCP", ignoreCase = true)) continue
+            val cols = trimmed.split(Regex("\\s+"))
+            if (cols.size < 5) continue
+            val localAddr = cols[1]
+            val state = cols[3]
+            val pid = cols[4].toLongOrNull() ?: continue
+            if (!state.equals("LISTENING", ignoreCase = true)) continue
+            if (localAddr.endsWith(targetSuffix) &&
+                (localAddr.startsWith("127.0.0.1:") || localAddr.startsWith("0.0.0.0:") || localAddr.startsWith("[::1]:") || localAddr.startsWith("[::]:"))
+            ) {
+                return pid
+            }
+        }
+        return null
+    }
+
+    internal fun isOwnedAetherRouterProcess(info: PortListenerInfo): Boolean {
+        val nameLower = info.processName.lowercase(Locale.ROOT)
+        val cmdLower = info.commandLine.lowercase(Locale.ROOT)
+        if (nameLower.contains("sing-box")) {
+            return cmdLower.isBlank() || cmdLower.contains("aetherst") || cmdLower.contains("desktop-router.json")
+        }
+        return false
+    }
+
+    private fun terminatePidAndWait(pid: Long, waitMs: Long = 3_000L) {
+        if (pid <= 0L) return
+        val isWin = System.getProperty("os.name").orEmpty().lowercase().contains("win")
+        if (isWin) {
+            runCatching {
+                ProcessBuilder("taskkill", "/F", "/T", "/PID", pid.toString())
+                    .redirectErrorStream(true).start().waitFor(4, TimeUnit.SECONDS)
+            }
+        }
+        runCatching { ProcessHandle.of(pid).ifPresent { it.destroyForcibly() } }
+        val deadline = System.currentTimeMillis() + waitMs
+        while (System.currentTimeMillis() < deadline) {
+            val alive = runCatching { ProcessHandle.of(pid).map { it.isAlive }.orElse(false) }.getOrDefault(false)
+            if (!alive) break
+            Thread.sleep(60)
+        }
     }
 
     fun buildRouterConfig(

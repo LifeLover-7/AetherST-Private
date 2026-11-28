@@ -95,25 +95,36 @@ object CloakController {
         return try { ServerSocket(0).use { it.localPort } } catch (_: Throwable) { 40443 }
     }
 
-    private fun findCloakBinary(): File? {
+    private fun findCloakBinary(context: PlatformContext): File? {
+        runCatching {
+            val resolved = io.github.immaghzbad.aetherst.shared.core.getBinaryManager(context).prepareBinary("cloak")
+            val file = File(resolved)
+            if (file.isFile && file.length() > 0L) return file
+        }
         return try {
             val isWindows = System.getProperty("os.name").lowercase().contains("win")
             val binName = if (isWindows) "cloak.exe" else "cloak"
             System.getProperty("compose.application.resources.dir")?.let { resourcesDir ->
                 val candidates = listOf(
+                    File(resourcesDir, "windows/bin/$binName"),
                     File(resourcesDir, binName),
                     File(resourcesDir, "bin/$binName"),
                     File(File(resourcesDir, "app/resources"), binName),
                     File(File(resourcesDir, "app/resources/bin"), binName)
                 )
-                for (f in candidates) if (f.exists()) return f
+                for (f in candidates) if (f.isFile && f.length() > 0L) return f
             }
             val appData = System.getenv("AppData") ?: System.getProperty("user.home")
             val target = File(appData, "AetherST-Tunnel/bin/$binName")
-            if (target.exists()) return target
+            if (target.isFile && target.length() > 0L) return target
             val userDir = File(System.getProperty("user.dir"))
-            val devCandidates = listOf(File(userDir, binName), File(userDir, "bin/$binName"), File(userDir, "src/desktopMain/resources/bin/$binName"))
-            for (f in devCandidates) if (f.exists()) return f
+            val devCandidates = listOf(
+                File(userDir, binName),
+                File(userDir, "bin/$binName"),
+                File(userDir, "composeApp/src/desktopMain/resources/bin/$binName"),
+                File(userDir, "src/desktopMain/resources/bin/$binName")
+            )
+            for (f in devCandidates) if (f.isFile && f.length() > 0L) return f
             null
         } catch (_: Throwable) { null }
     }
@@ -123,7 +134,7 @@ object CloakController {
         if (running) return true
         return try {
             val confPath = prepareConfig(context, config)
-            val bin = findCloakBinary()
+            val bin = findCloakBinary(context)
             if (bin != null && bin.exists()) {
                 if (!Elevation.isElevated()) {
                     LogRepository.w("Cloak on Windows requires admin for raw TTL decoy; continuing", "Cloak")
