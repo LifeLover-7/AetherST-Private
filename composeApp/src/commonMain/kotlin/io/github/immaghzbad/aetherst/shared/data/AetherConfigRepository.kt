@@ -740,7 +740,7 @@ class AetherConfigRepository private constructor(private val settings: Settings)
                 return BackupRestoreResult(false, stage = "parse_json", errorType = "InvalidRootType", errorMessage = "Backup root must be a JSON object")
             }
             elem
-        } catch (t: Throwable) {
+        } catch (t: Exception) {
             LogRepository.w("[Backup] Restore failed at stage=parse_json: ${t::class.simpleName} (chars=$byteLen)", "Backup")
             return BackupRestoreResult(false, stage = "parse_json", errorType = t::class.simpleName ?: "JsonParseError", errorMessage = "Malformed backup JSON")
         }
@@ -798,7 +798,7 @@ class AetherConfigRepository private constructor(private val settings: Settings)
                     appTheme = legacyCfg.appTheme
                 )
             }
-        } catch (t: Throwable) {
+        } catch (t: Exception) {
             LogRepository.w("[Backup] Restore failed at stage=decode_backup: ${t::class.simpleName} (version=${declaredVersion ?: "legacy"})", "Backup")
             return BackupRestoreResult(false, stage = "decode_backup", errorType = t::class.simpleName ?: "DecodeError", errorMessage = "Incompatible or corrupt backup data", backupVersion = declaredVersion)
         }
@@ -884,7 +884,7 @@ class AetherConfigRepository private constructor(private val settings: Settings)
             _config.value = restoredActive
             LogRepository.i("Full configuration restored from backup successfully (v${backup.backupVersion})", "Backup")
             BackupRestoreResult(true, stage = "complete", backupVersion = backup.backupVersion)
-        } catch (t: Throwable) {
+        } catch (t: Exception) {
             LogRepository.e("[Backup] Restore failed at stage=apply_atomic (${t::class.simpleName}); rolling back to previous configuration", "Backup")
             runCatching {
                 prevProtocolInitialized.forEach { (proto, wasInit) ->

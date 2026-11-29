@@ -19,8 +19,11 @@ import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
+import java.net.HttpURLConnection
 import java.net.InetSocketAddress
+import java.net.Proxy
 import java.net.Socket
+import java.net.URL
 import kotlin.time.Duration.Companion.milliseconds
 
 actual object ConnectionController {
@@ -585,7 +588,17 @@ actual object ConnectionController {
                 }
                 throw IllegalStateException("End-to-end traffic verification failed ($componentHint)")
             }
-            LogRepository.i("[Controller] Stage 5/5: End-to-end traffic verified through 127.0.0.1:$configuredUserSocks", "Controller")
+            LogRepository.i("[Controller] Stage 5/5: Proxy-path end-to-end traffic verified through 127.0.0.1:$configuredUserSocks", "Controller")
+
+            // A SOCKS probe only validates the proxy chain. In TUN mode, also issue a
+            // direct (NO_PROXY) request from the app process so Windows routing must
+            // carry ordinary OS traffic through Wintun/HEV rather than the local SOCKS port.
+            if (effectiveConfig.connectionMode == ConnectionMode.TUNNEL) {
+                if (!verifyTunDataplaneConnectivity(timeoutMs = 7000L)) {
+                    throw IllegalStateException("Wintun is active and the proxy chain is reachable, but direct OS-routed HTTPS traffic did not pass through the TUN data plane")
+                }
+                LogRepository.i("[Controller] Stage 5/5: Direct OS-routed TUN data-plane traffic verified", "Controller")
+            }
 
             ensureAttemptActive(attemptId)
             _status.value = ConnectionStatus.RUNNING
@@ -1219,6 +1232,40 @@ actual object ConnectionController {
                 if (ok) return@withContext true
                 if (probeAttempt == 0) delay(400.milliseconds)
             }
+            false
+        }
+
+        private suspend fun verifyTunDataplaneConnectivity(timeoutMs: Long): Boolean = withContext(Dispatchers.IO) {
+            val targets = listOf(
+                "https://www.gstatic.com/generate_204",
+                "https://cp.cloudflare.com/generate_204"
+            )
+            repeat(2) { attempt ->
+                for (target in targets) {
+                    val passed = runCatching {
+                        val connection = (URL(target).openConnection(Proxy.NO_PROXY) as HttpURLConnection)
+                        try {
+                            connection.requestMethod = "GET"
+                            connection.connectTimeout = timeoutMs.toInt().coerceIn(1500, 7000)
+                            connection.readTimeout = timeoutMs.toInt().coerceIn(1500, 7000)
+                            connection.instanceFollowRedirects = false
+                            connection.useCaches = false
+                            connection.setRequestProperty("Cache-Control", "no-cache")
+                            connection.setRequestProperty("Connection", "close")
+                            val code = connection.responseCode
+                            code in 200..299
+                        } finally {
+                            connection.disconnect()
+                        }
+                    }.getOrDefault(false)
+                    if (passed) {
+                        LogRepository.i("[Tun] Direct no-proxy OS traffic probe passed ($target)", "Tun")
+                        return@withContext true
+                    }
+                }
+                if (attempt == 0) delay(350.milliseconds)
+            }
+            LogRepository.e("[Tun] Direct no-proxy OS traffic probe failed on all fallback targets", "Tun")
             false
         }
 
