@@ -400,7 +400,7 @@ class AetherVpnService : VpnService() {
                 id
             }
 
-            runCatching { if (wakeLock?.isHeld != true) wakeLock?.acquire(4 * 60 * 60 * 1000L) }
+            runCatching { if (wakeLock?.isHeld != true) wakeLock?.acquire(180_000L) }
 
             try {
                 val config = AetherConfigRepository.getInstance(getSettings(PlatformContext(this@AetherVpnService))).config.value
@@ -858,6 +858,7 @@ class AetherVpnService : VpnService() {
         when (status) {
             ConnectionStatus.RECONNECTING -> {
                 if (!wasEverRunning) return
+                runCatching { if (wakeLock?.isHeld != true) wakeLock?.acquire(60_000L) }
                 exitTunnelNeedsRefresh = true
                 stopStatsJob()
                 hevEngine?.pause()
@@ -868,6 +869,12 @@ class AetherVpnService : VpnService() {
                 hevEngine?.pause()
             }
             ConnectionStatus.RUNNING, ConnectionStatus.TUN_ACTIVE -> {
+                runCatching {
+                    if (wakeLock?.isHeld == true) {
+                        wakeLock?.release()
+                        LogRepository.i("[Battery] Released startup/recovery WakeLock after VPN became operational")
+                    }
+                }
                 if (!wasEverRunning) return
                 val psiphonUrl = ActiveProxyProvider.psiphonProxyUrl
                 val cfg = AetherConfigRepository.getInstance(getSettings(PlatformContext(this@AetherVpnService))).config.value
