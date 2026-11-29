@@ -3,6 +3,8 @@ name: Release
 on:
   workflow_dispatch:
   push:
+    branches:
+      - fix/v2.5-desktop-stability-and-leaks
     tags:
       - 'v*'
 
