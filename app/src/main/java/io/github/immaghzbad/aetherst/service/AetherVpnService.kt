@@ -1161,10 +1161,10 @@ class AetherVpnService : VpnService() {
         lastStatsHealthCheckMs = android.os.SystemClock.elapsedRealtime()
         statsJob = scope.launch {
             while (isActive) {
-                delay(1000.milliseconds)
+                delay(2000.milliseconds)
                 updateTraffic()
                 val now = android.os.SystemClock.elapsedRealtime()
-                if (now - lastStatsHealthCheckMs >= 10_000L && (wgExitTunnel != null || firefoxVpnTunnel != null)) {
+                if (now - lastStatsHealthCheckMs >= 15_000L && (wgExitTunnel != null || firefoxVpnTunnel != null)) {
                     lastStatsHealthCheckMs = now
                     val st = ConnectionController.status.value
                     if (st == ConnectionStatus.RUNNING || st == ConnectionStatus.TUN_ACTIVE) {
