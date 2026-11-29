@@ -478,4 +478,14 @@ class ReliabilityRepairRegressionTest {
         assertEquals(original.persistentKeepalive, parsed.persistentKeepalive)
     }
 
+    @Test
+    fun adaptiveTrafficStatsPollingBacksOffOnlyWhenIdleAndHonorsHealthDeadline() {
+        assertEquals(2_000L, LayeredHealthMonitor.computeStatsPollIntervalMs(0))
+        assertEquals(2_000L, LayeredHealthMonitor.computeStatsPollIntervalMs(2))
+        assertEquals(8_000L, LayeredHealthMonitor.computeStatsPollIntervalMs(3))
+        assertEquals(8_000L, LayeredHealthMonitor.computeStatsPollIntervalMs(20))
+        assertEquals(1_000L, LayeredHealthMonitor.computeStatsPollIntervalMs(20, 1_000L))
+        assertEquals(1L, LayeredHealthMonitor.computeStatsPollIntervalMs(0, 0L))
+    }
+
 }
