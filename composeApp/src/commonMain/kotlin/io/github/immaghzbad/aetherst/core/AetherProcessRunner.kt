@@ -21,6 +21,8 @@ class AetherProcessRunner(private val context: PlatformContext) {
     private var runnerJob: Job? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val currentAttemptId = AtomicLong(0)
+    @Volatile private var lastOutputAtMs: Long = 0L
+    val lastOutputTimestampMs: Long get() = lastOutputAtMs
     @Volatile private var goolOuterValidated = false
     @Volatile private var mimOuterValidated = false
     private var lastBindAddress: String = "127.0.0.1:2020"
@@ -33,6 +35,7 @@ class AetherProcessRunner(private val context: PlatformContext) {
         LogRepository.currentAppLogLevel = config.appLogLevel
         LogRepository.currentCoreLogLevel = config.coreLogLevel
         val attemptId = currentAttemptId.incrementAndGet()
+        lastOutputAtMs = System.currentTimeMillis()
         goolOuterValidated = false
         mimOuterValidated = false
         updateState(ConnectionStatus.STARTING, attemptId)
@@ -428,6 +431,7 @@ class AetherProcessRunner(private val context: PlatformContext) {
             }
             while (isActive && currentAttemptId.get() == attemptId) {
                 val line = proc.readLine() ?: break
+                lastOutputAtMs = System.currentTimeMillis()
                 parseOutputLine(line, attemptId, effectiveProtocol, config.exitNodeMode, onCodeRequired)
             }
             inputJob.cancel()

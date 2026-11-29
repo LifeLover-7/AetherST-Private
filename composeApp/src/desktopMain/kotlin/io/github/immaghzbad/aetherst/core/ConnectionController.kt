@@ -642,9 +642,18 @@ actual object ConnectionController {
             val isNestedHop = attemptConfig.protocol == AetherProtocol.GOOL ||
                 attemptConfig.protocol == AetherProtocol.MIM ||
                 attemptConfig.mimEnabled
-            val maxIterations = if (isNestedHop) 900 else 750
+            val maxIterations = if (isNestedHop) 600 else 450
+            val noProgressBudgetMs = if (isNestedHop) 30_000L else 20_000L
+            var observedOutputAt = runner.lastOutputTimestampMs
+            var lastProgressAt = System.currentTimeMillis()
             for (i in 0..maxIterations) {
                 ensureAttemptActive(attemptId)
+                val now = System.currentTimeMillis()
+                val outputAt = runner.lastOutputTimestampMs
+                if (outputAt > observedOutputAt) {
+                    observedOutputAt = outputAt
+                    lastProgressAt = now
+                }
                 val currentRunnerStatus = runner.connectionStatus.value
                 if (currentRunnerStatus == ConnectionStatus.RUNNING ||
                     currentRunnerStatus == ConnectionStatus.DATAPLANE_VALIDATED ||
@@ -656,10 +665,24 @@ actual object ConnectionController {
                     return true
                 }
                 if (i > 12 && currentRunnerStatus == ConnectionStatus.ERROR) {
+                    runner.stop()
+                    return false
+                }
+                if (i > 30 &&
+                    currentRunnerStatus in setOf(ConnectionStatus.STARTING, ConnectionStatus.VALIDATING) &&
+                    now - lastProgressAt >= noProgressBudgetMs
+                ) {
+                    LogRepository.w(
+                        "[Controller] Layer-1 startup stalled: no core output for ${now - lastProgressAt}ms (nested=$isNestedHop); terminating this attempt instead of waiting for the full deadline",
+                        "Controller"
+                    )
+                    runner.stop()
                     return false
                 }
                 delay(100.milliseconds)
             }
+            LogRepository.w("[Controller] Layer-1 startup exceeded bounded deadline (${maxIterations * 100}ms); stopping stalled core before retry", "Controller")
+            runner.stop()
             return false
         }
 
