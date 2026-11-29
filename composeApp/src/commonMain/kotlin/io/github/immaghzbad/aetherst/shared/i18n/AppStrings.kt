@@ -884,6 +884,7 @@ interface AppStrings {
     val PROTON_OPEN_ANYWAY: String
     val PROTON_WEBVIEW_TITLE: String
     val PROTON_WEBVIEW_SUBTITLE: String
+    val PROTON_CONFIG_COPIED: String
     val PROTON_CONFIG_SUCCESS: String
     val PROTON_DESKTOP_NOTICE: String
     val TOAST_PROTON_CONFIG_SUCCESS: String
