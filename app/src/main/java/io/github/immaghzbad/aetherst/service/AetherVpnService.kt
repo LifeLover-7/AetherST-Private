@@ -1204,11 +1204,12 @@ class AetherVpnService : VpnService() {
 
                 // Keep live throughput responsive under load, but back off to 8 seconds
                 // after sustained idleness. Never sleep past the next Layer-2 health deadline.
-                val normalIntervalMs = if (consecutiveIdleSamples >= 3) 8_000L else 2_000L
                 val healthRemainingMs = if (wgExitTunnel != null || firefoxVpnTunnel != null) {
                     (15_000L - (android.os.SystemClock.elapsedRealtime() - lastStatsHealthCheckMs)).coerceAtLeast(1L)
-                } else normalIntervalMs
-                delay(minOf(normalIntervalMs, healthRemainingMs).milliseconds)
+                } else null
+                val pollIntervalMs = io.github.immaghzbad.aetherst.shared.core.LayeredHealthMonitor
+                    .computeStatsPollIntervalMs(consecutiveIdleSamples, healthRemainingMs)
+                delay(pollIntervalMs.milliseconds)
             }
         }
     }
