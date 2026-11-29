@@ -80,6 +80,19 @@ object LayeredHealthMonitor {
     }
 
     /**
+     * Adaptive Android traffic-stat polling: retain a responsive interval under traffic,
+     * back off when counters stay unchanged, and never sleep beyond the next health check.
+     */
+    fun computeStatsPollIntervalMs(
+        consecutiveIdleSamples: Int,
+        healthCheckRemainingMs: Long? = null
+    ): Long {
+        val normalIntervalMs = if (consecutiveIdleSamples >= 3) 8_000L else 2_000L
+        val healthBudget = healthCheckRemainingMs?.coerceAtLeast(1L) ?: normalIntervalMs
+        return minOf(normalIntervalMs, healthBudget)
+    }
+
+    /**
      * Computes bounded exponential backoff in milliseconds (`1.2s .. 15s`) plus deterministic-bounded jitter.
      */
     fun computeBackoffMs(attempt: Int, jitterUnit: Double): Long {
