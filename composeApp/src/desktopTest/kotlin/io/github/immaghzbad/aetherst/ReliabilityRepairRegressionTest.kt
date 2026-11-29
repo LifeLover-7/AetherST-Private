@@ -387,4 +387,25 @@ class ReliabilityRepairRegressionTest {
             tmpDir.deleteRecursively()
         }
     }
+    @Test
+    fun manualReorderUsesDisplayedSortOrderAndKeepsFilteredProfiles() {
+        val a = CustomWireGuardConfig(id = "a", name = "Alpha", endpoint = "a.example:51820", manualOrder = 2)
+        val b = CustomWireGuardConfig(id = "b", name = "Bravo", endpoint = "b.example:51820", manualOrder = 0)
+        val c = CustomWireGuardConfig(id = "c", name = "Charlie", endpoint = "c.example:51820", manualOrder = 1)
+        val hidden = CustomWireGuardConfig(id = "hidden", name = "Hidden", endpoint = "h.example:51820", manualOrder = 3, isFavorite = false)
+        val all = listOf(a, b, c, hidden)
+        val displayed = listOf(a, b, c) // e.g. current A-Z display, different from manual order
+
+        val reordered = ProtonConfigImportPolicy.reorderManual(
+            profiles = all,
+            fromKey = "a",
+            toKey = "b",
+            visibleOrder = displayed
+        )
+        val manual = ProtonConfigImportPolicy.sortProfiles(reordered, ProtonProfileSortOrder.MANUAL)
+        assertEquals(listOf("b", "a", "c", "hidden"), manual.map { it.id })
+        assertEquals(4, manual.size)
+        assertEquals("hidden", manual.last().id)
+    }
+
 }

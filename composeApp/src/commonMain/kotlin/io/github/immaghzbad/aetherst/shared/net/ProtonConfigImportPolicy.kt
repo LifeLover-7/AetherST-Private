@@ -175,17 +175,28 @@ object ProtonConfigImportPolicy {
     fun reorderManual(
         profiles: List<CustomWireGuardConfig>,
         fromKey: String,
-        toKey: String
+        toKey: String,
+        visibleOrder: List<CustomWireGuardConfig> = profiles
     ): List<CustomWireGuardConfig> {
+        // Drag indices come from the currently displayed order (which may be A-Z,
+        // newest-first, or favorites-only), not necessarily the persisted manual order.
+        val visible = visibleOrder.toMutableList()
+        val fromIdx = visible.indexOfFirst { identityKey(it) == fromKey }
+        val toIdx = visible.indexOfFirst { identityKey(it) == toKey }
+        if (fromIdx < 0 || toIdx < 0 || fromIdx == toIdx) return profiles
+
+        val moved = visible.removeAt(fromIdx)
+        visible.add(toIdx, moved)
+
+        // Preserve hidden/non-favorite profiles in their existing manual slots.
         val base = profiles.withIndex()
             .sortedWith(compareBy<IndexedValue<CustomWireGuardConfig>> { it.value.manualOrder }.thenBy { it.index })
             .map { it.value }
             .toMutableList()
-        val fromIdx = base.indexOfFirst { identityKey(it) == fromKey }
-        val toIdx = base.indexOfFirst { identityKey(it) == toKey }
-        if (fromIdx < 0 || toIdx < 0 || fromIdx == toIdx) return profiles
-        val moved = base.removeAt(fromIdx)
-        base.add(toIdx, moved)
+        val visibleKeys = visibleOrder.mapTo(HashSet()) { identityKey(it) }
+        val slots = base.indices.filter { identityKey(base[it]) in visibleKeys }
+        if (slots.size != visible.size) return profiles
+        slots.forEachIndexed { index, slot -> base[slot] = visible[index] }
         return base.mapIndexed { index, item -> item.copy(manualOrder = index) }
     }
 

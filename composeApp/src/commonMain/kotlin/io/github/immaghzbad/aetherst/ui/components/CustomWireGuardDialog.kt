@@ -740,12 +740,12 @@ fun CustomWireGuardDialog(
                                                                         val threshold = rowHeightPx * 0.65f
                                                                         if (dragDeltaY > threshold && idx < visibleNow.lastIndex) {
                                                                             val neighborKey = ProtonConfigImportPolicy.identityKey(visibleNow[idx + 1])
-                                                                            profileList = ProtonConfigImportPolicy.reorderManual(currentProfilesState, itemKey, neighborKey)
+                                                                            profileList = ProtonConfigImportPolicy.reorderManual(currentProfilesState, itemKey, neighborKey, visibleOrder = visibleNow)
                                                                             sortOrderState = ProtonProfileSortOrder.MANUAL
                                                                             dragDeltaY -= rowHeightPx
                                                                         } else if (dragDeltaY < -threshold && idx > 0) {
                                                                             val neighborKey = ProtonConfigImportPolicy.identityKey(visibleNow[idx - 1])
-                                                                            profileList = ProtonConfigImportPolicy.reorderManual(currentProfilesState, itemKey, neighborKey)
+                                                                            profileList = ProtonConfigImportPolicy.reorderManual(currentProfilesState, itemKey, neighborKey, visibleOrder = visibleNow)
                                                                             sortOrderState = ProtonProfileSortOrder.MANUAL
                                                                             dragDeltaY += rowHeightPx
                                                                         }
