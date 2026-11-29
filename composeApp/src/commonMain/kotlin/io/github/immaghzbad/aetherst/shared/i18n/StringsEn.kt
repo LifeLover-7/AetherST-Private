@@ -884,6 +884,7 @@ object StringsEn : AppStrings {
     override val PROTON_OPEN_ANYWAY = "Open Anyway"
     override val PROTON_WEBVIEW_TITLE = "Proton VPN Account"
     override val PROTON_WEBVIEW_SUBTITLE = "Log in, select country and download WireGuard config"
+    override val PROTON_CONFIG_COPIED = "WireGuard config copied to clipboard"
     override val PROTON_CONFIG_SUCCESS = "Proton WireGuard configuration successfully imported and activated!"
     override val PROTON_DESKTOP_NOTICE = "Proton VPN download page opened in browser. After downloading the .conf file, paste or import it here."
     override val TOAST_PROTON_CONFIG_SUCCESS = "Proton VPN server is ready!"
