@@ -1164,12 +1164,27 @@ class AetherVpnService : VpnService() {
     }
 
     private fun startStatsJob() {
-        statsJob?.cancel()
+        // Status callbacks can arrive more than once for the same active session. Do not
+        // cancel/recreate the polling coroutine: that adds scheduler churn and can postpone
+        // the independent Layer-2 health deadline.
+        if (statsJob?.isActive == true) return
         lastStatsHealthCheckMs = android.os.SystemClock.elapsedRealtime()
         statsJob = scope.launch {
+            var previousCounters: Pair<Long, Long>? = null
+            var consecutiveIdleSamples = 0
             while (isActive) {
-                delay(2000.milliseconds)
-                updateTraffic()
+                val counters = updateTraffic()
+                if (counters != null) {
+                    if (counters == previousCounters) {
+                        consecutiveIdleSamples++
+                    } else {
+                        consecutiveIdleSamples = 0
+                    }
+                    previousCounters = counters
+                } else {
+                    consecutiveIdleSamples = 0
+                }
+
                 val now = android.os.SystemClock.elapsedRealtime()
                 if (now - lastStatsHealthCheckMs >= 15_000L && (wgExitTunnel != null || firefoxVpnTunnel != null)) {
                     lastStatsHealthCheckMs = now
@@ -1186,6 +1201,14 @@ class AetherVpnService : VpnService() {
                         }
                     }
                 }
+
+                // Keep live throughput responsive under load, but back off to 8 seconds
+                // after sustained idleness. Never sleep past the next Layer-2 health deadline.
+                val normalIntervalMs = if (consecutiveIdleSamples >= 3) 8_000L else 2_000L
+                val healthRemainingMs = if (wgExitTunnel != null || firefoxVpnTunnel != null) {
+                    (15_000L - (android.os.SystemClock.elapsedRealtime() - lastStatsHealthCheckMs)).coerceAtLeast(1L)
+                } else normalIntervalMs
+                delay(minOf(normalIntervalMs, healthRemainingMs).milliseconds)
             }
         }
     }
@@ -1240,16 +1263,14 @@ class AetherVpnService : VpnService() {
         statsJob = null
     }
 
-    private fun updateTraffic() {
-        if (activeTunnelEngine == TunnelEngine.HEV_TUN2SOCKS) {
-            hevEngine?.stats?.value?.let {
-                getController().setTraffic(it.txBytes, it.rxBytes)
-            }
+    private fun updateTraffic(): Pair<Long, Long>? {
+        val counters = if (activeTunnelEngine == TunnelEngine.HEV_TUN2SOCKS) {
+            hevEngine?.stats?.value?.let { it.txBytes to it.rxBytes }
         } else {
-            socksBridge?.getStats()?.let {
-                getController().setTraffic(it.txBytes, it.rxBytes)
-            }
-        }
+            socksBridge?.getStats()?.let { it.txBytes to it.rxBytes }
+        } ?: return null
+        getController().setTraffic(counters.first, counters.second)
+        return counters
     }
 
     private fun showInitialNotification() {
