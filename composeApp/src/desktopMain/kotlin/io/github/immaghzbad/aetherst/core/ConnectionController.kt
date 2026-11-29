@@ -770,8 +770,10 @@ actual object ConnectionController {
                         val exitAlive = when {
                             effectiveConfig.exitNodeMode == ExitNodeMode.PSIPHON_POOL || isPsiphonActive ->
                                 PsiphonController.isConnected() && probePort("127.0.0.1", PsiphonController.getPort())
-                            effectiveConfig.exitNodeMode == ExitNodeMode.CUSTOM_WG ->
-                                wgExitTunnel?.isHealthy() == true
+                            effectiveConfig.exitNodeMode == ExitNodeMode.CUSTOM_WG -> {
+                                val wg = wgExitTunnel
+                                wg?.isHealthy() == true && (tick % 5 != 0 || wg.verifyDataPlane(3000))
+                            }
                             effectiveConfig.exitNodeMode == ExitNodeMode.FIREFOX_VPN ->
                                 firefoxVpnTunnel?.isHealthy() == true
                             effectiveConfig.exitNodeMode == ExitNodeMode.CUSTOM_SOCKS5 ->
@@ -1236,22 +1238,16 @@ actual object ConnectionController {
                 if (!DesktopRoutingManager.isActive() || !probePort(socksHost, socksPort)) {
                     return@withContext false
                 }
-                val ok = coroutineScope {
-                    val jobs = targets.map { (host, path) ->
-                        async {
-                            probeHttpViaSocks5(socksHost, socksPort, host, 80, path, timeoutMs.toInt())
-                        }
+                // Probe sequentially: cancelling the losing parallel request closes its
+                // socket mid-flight and creates misleading upstream "closed connection" errors.
+                var passed = false
+                for ((host, path) in targets) {
+                    if (probeHttpViaSocks5(socksHost, socksPort, host, 80, path, timeoutMs.toInt())) {
+                        passed = true
+                        break
                     }
-                    var passed = false
-                    for (job in jobs) {
-                        if (runCatching { job.await() }.getOrDefault(false)) {
-                            passed = true
-                            jobs.forEach { it.cancel() }
-                            break
-                        }
-                    }
-                    passed
                 }
+                val ok = passed
                 if (ok) return@withContext true
                 if (probeAttempt == 0) delay(400.milliseconds)
             }
