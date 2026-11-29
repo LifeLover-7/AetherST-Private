@@ -152,6 +152,9 @@ fun CustomWireGuardDialog(
         }
     }
 
+    fun exportProfileText(profile: CustomWireGuardConfig): String =
+        WireGuardConfigParser.serialize(profile)
+
     fun triggerPingProbe() {
         if (isProbingPing || profileList.isEmpty()) return
         isProbingPing = true
@@ -822,6 +825,32 @@ fun CustomWireGuardDialog(
                                                         maxLines = 1,
                                                         softWrap = false
                                                     )
+                                                }
+
+                                                // Copy and export the selected profile's complete WireGuard configuration.
+                                                IconButton(
+                                                    onClick = {
+                                                        clipboardManager.setText(androidx.compose.ui.text.AnnotatedString(exportProfileText(profile)))
+                                                        onSuccessToast?.invoke("WireGuard config copied")
+                                                    },
+                                                    modifier = Modifier.size(26.dp)
+                                                ) {
+                                                    Icon(Icons.Default.ContentCopy, contentDescription = "Copy config", tint = Color(0xFF94A3B8), modifier = Modifier.size(15.dp))
+                                                }
+                                                IconButton(
+                                                    onClick = {
+                                                        val safeName = profile.displayName
+                                                            .replace(Regex("[^A-Za-z0-9._-]+"), "_")
+                                                            .trim('_', '.')
+                                                            .ifBlank { "proton-profile" }
+                                                        Bridge.saveFile?.invoke("$safeName.conf", exportProfileText(profile)) { saved ->
+                                                            if (saved) onSuccessToast?.invoke("WireGuard config exported")
+                                                        }
+                                                    },
+                                                    modifier = Modifier.size(26.dp),
+                                                    enabled = Bridge.saveFile != null
+                                                ) {
+                                                    Icon(Icons.Default.FileDownload, contentDescription = "Export config", tint = Color(0xFF94A3B8), modifier = Modifier.size(15.dp))
                                                 }
 
                                                 // Favorite Toggle

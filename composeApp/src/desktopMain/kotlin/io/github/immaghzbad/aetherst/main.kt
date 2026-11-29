@@ -278,6 +278,10 @@ fun main(args: Array<String> = emptyArray()) {
         }
     }
 
+    io.github.immaghzbad.aetherst.shared.platform.Bridge.saveFile = { fileName, content, onResult ->
+        getSystemUtils(PlatformContext()).exportFile(fileName, content, onResult)
+    }
+
     io.github.immaghzbad.aetherst.shared.platform.Bridge.pickFile = { onResult ->
         SwingUtilities.invokeLater {
             var handled = false

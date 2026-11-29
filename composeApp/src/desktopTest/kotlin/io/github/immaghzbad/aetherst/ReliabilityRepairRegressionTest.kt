@@ -14,6 +14,7 @@ import io.github.immaghzbad.aetherst.shared.data.SpeedTestRepository
 import io.github.immaghzbad.aetherst.shared.model.*
 import io.github.immaghzbad.aetherst.shared.net.ProtonConfigImportPolicy
 import io.github.immaghzbad.aetherst.shared.net.WireGuardExitTunnel
+import io.github.immaghzbad.aetherst.shared.util.WireGuardConfigParser
 import io.github.immaghzbad.aetherst.shared.net.matchStrictRfc6125Hostname
 import io.github.immaghzbad.aetherst.shared.net.verifyPeerCertificateHostname
 import org.junit.Assert.assertEquals
@@ -439,6 +440,36 @@ class ReliabilityRepairRegressionTest {
         )
         assertFalse(dualStack.contains("\"ip_version\":6,\"action\":\"reject\""))
         assertTrue(dualStack.contains("\"::/0\""))
+    }
+
+    @Test
+    fun wireGuardProfileExportRoundTripsAllInterfaceAndPeerFields() {
+        val original = CustomWireGuardConfig(
+            id = "export-test",
+            name = "Export Test",
+            privateKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            addressV4 = "10.2.0.2/32",
+            addressV6 = "fd00::2/128",
+            dns = "10.2.0.1, 1.1.1.1",
+            mtu = 1280,
+            publicKey = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
+            presharedKey = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=",
+            endpoint = "example.org:51820",
+            allowedIpsV4 = "0.0.0.0/0",
+            allowedIpsV6 = "::/0",
+            persistentKeepalive = 25
+        )
+        val exported = WireGuardConfigParser.serialize(original)
+        val parsed = WireGuardConfigParser.parse(exported)
+        assertEquals(original.privateKey, parsed.privateKey)
+        assertEquals(original.publicKey, parsed.publicKey)
+        assertEquals(original.presharedKey, parsed.presharedKey)
+        assertEquals(original.endpoint, parsed.endpoint)
+        assertEquals(original.addressV4, parsed.addressV4)
+        assertEquals(original.addressV6, parsed.addressV6)
+        assertEquals(original.allowedIpsV4, parsed.allowedIpsV4)
+        assertEquals(original.allowedIpsV6, parsed.allowedIpsV6)
+        assertEquals(original.persistentKeepalive, parsed.persistentKeepalive)
     }
 
 }

@@ -11,6 +11,31 @@ object WireGuardConfigParser {
      * Extracts server name, country flag, PrivateKey, PublicKey, PresharedKey, IPv4 & IPv6
      * addresses, AllowedIPs, DNS, PersistentKeepalive, and Endpoint.
      */
+    /**
+     * Exports a profile as a standard WireGuard .conf file.
+     * The private key is included because this is an explicit user-initiated export/copy action.
+     */
+    fun serialize(config: CustomWireGuardConfig): String {
+        val addresses = listOf(config.addressV4, config.addressV6)
+            .map { it.trim() }.filter { it.isNotEmpty() }.joinToString(", ")
+        val allowedIps = listOf(config.allowedIpsV4, config.allowedIpsV6)
+            .map { it.trim() }.filter { it.isNotEmpty() }.joinToString(", ")
+        return buildString {
+            appendLine("[Interface]")
+            appendLine("PrivateKey = ${config.privateKey.trim()}")
+            if (addresses.isNotEmpty()) appendLine("Address = $addresses")
+            if (config.dnsServers.isNotEmpty()) appendLine("DNS = ${config.dnsServers.joinToString(", ")}")
+            if (config.mtu in 576..1420) appendLine("MTU = ${config.mtu}")
+            appendLine()
+            appendLine("[Peer]")
+            appendLine("PublicKey = ${config.publicKey.trim()}")
+            if (config.presharedKey.isNotBlank()) appendLine("PresharedKey = ${config.presharedKey.trim()}")
+            if (allowedIps.isNotEmpty()) appendLine("AllowedIPs = $allowedIps")
+            appendLine("Endpoint = ${config.endpoint.trim()}")
+            if (config.persistentKeepalive > 0) appendLine("PersistentKeepalive = ${config.persistentKeepalive}")
+        }
+    }
+
     fun parse(rawText: String, fileName: String? = null): CustomWireGuardConfig {
         val cleanText = rawText.removePrefix("\uFEFF")
         var privateKey = ""
