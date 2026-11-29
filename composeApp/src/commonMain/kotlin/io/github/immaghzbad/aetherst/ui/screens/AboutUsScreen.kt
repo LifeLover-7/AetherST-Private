@@ -12,7 +12,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
@@ -20,21 +19,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.immaghzbad.aetherst.platform.isDesktop
 import io.github.immaghzbad.aetherst.shared.i18n.LocalAppStrings
-import io.github.immaghzbad.aetherst.shared.ui.components.IosActionRow
 import io.github.immaghzbad.aetherst.shared.ui.components.SectionCard
 import io.github.immaghzbad.aetherst.shared.ui.components.AppDivider
 import io.github.immaghzbad.aetherst.shared.ui.theme.AppPalette
 import io.github.immaghzbad.aetherst.shared.ui.theme.appColors
-
-private val IosActiveBlue = AppPalette.accent
-private val IosActiveGreen = AppPalette.statusConnected
-private val IosPurple = AppPalette.accentVariant
-
-private const val UserGithubUrl = "https://github.com/LifeLover-7/AetherST"
-private const val AetherRepositoryUrl = "https://github.com/CluvexStudio/Aether"
-private const val HevRepositoryUrl = "https://github.com/heiher/hev-socks5-tunnel"
-private const val PsiphonRepositoryUrl = "https://github.com/Psiphon-Labs/psiphon-tunnel-core"
-private const val DeveloperTelegramUrl = "https://t.me/PowerSigma"
 
 @Composable
 fun AboutUsScreen(
@@ -42,7 +30,6 @@ fun AboutUsScreen(
     bottomContentPadding: Dp = 0.dp
 ) {
     val strings = LocalAppStrings.current
-    val uriHandler = LocalUriHandler.current
     val colors = appColors()
     Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
         val topPadding = WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + if (isDesktop) 16.dp else 12.dp
@@ -118,45 +105,6 @@ fun AboutUsScreen(
                     InfoRow(
                         title = strings.ABOUT_ARCH_PSIPHON,
                         description = strings.ABOUT_ARCH_PSIPHON_DESC
-                    )
-                }
-            }
-            item {
-                SectionCard {
-                    SectionTitle(strings.ABOUT_LINKS)
-                    IosActionRow(
-                        iconBg = IosActiveBlue.copy(alpha = 0.16f),
-                        title = strings.ABOUT_LINK_MAINTAINER,
-                        subtitle = "github.com/LifeLover-7/AetherST",
-                        onClick = { uriHandler.openUri(UserGithubUrl) }
-                    )
-                    AppDivider()
-                    IosActionRow(
-                        iconBg = IosActiveBlue.copy(alpha = 0.16f),
-                        title = strings.ABOUT_LINK_TELEGRAM,
-                        subtitle = strings.ABOUT_LINK_TELEGRAM_SUB,
-                        onClick = { uriHandler.openUri(DeveloperTelegramUrl) }
-                    )
-                    AppDivider()
-                    IosActionRow(
-                        iconBg = IosActiveGreen.copy(alpha = 0.16f),
-                        title = strings.ABOUT_LINK_AETHER,
-                        subtitle = strings.ABOUT_LINK_AETHER_SUB,
-                        onClick = { uriHandler.openUri(AetherRepositoryUrl) }
-                    )
-                    AppDivider()
-                    IosActionRow(
-                        iconBg = IosPurple.copy(alpha = 0.16f),
-                        title = strings.ABOUT_LINK_HEV,
-                        subtitle = strings.ABOUT_LINK_HEV_SUB,
-                        onClick = { uriHandler.openUri(HevRepositoryUrl) }
-                    )
-                    AppDivider()
-                    IosActionRow(
-                        iconBg = IosActiveGreen.copy(alpha = 0.16f),
-                        title = strings.ABOUT_LINK_PSIPHON,
-                        subtitle = strings.ABOUT_LINK_PSIPHON_SUB,
-                        onClick = { uriHandler.openUri(PsiphonRepositoryUrl) }
                     )
                 }
             }

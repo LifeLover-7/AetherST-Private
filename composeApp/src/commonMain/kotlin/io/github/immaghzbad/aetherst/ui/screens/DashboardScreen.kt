@@ -23,7 +23,6 @@ import androidx.compose.ui.graphics.*
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
-import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -80,8 +79,6 @@ fun DashboardScreen(
 ) {
     var showProxyOverlay by remember { mutableStateOf(true) }
     var showAdminRequiredDialog by remember { mutableStateOf(false) }
-    var showSupportDialog by remember { mutableStateOf(false) }
-    var supportDialogAuto by remember { mutableStateOf(true) }
     var showPsiphonSheet by remember { mutableStateOf(false) }
     var showTorSheet by remember { mutableStateOf(false) }
     var showCustomWgDialog by remember { mutableStateOf(false) }
@@ -89,7 +86,6 @@ fun DashboardScreen(
     var showFirefoxVpnDialog by remember { mutableStateOf(false) }
     var showRoutingModal by remember { mutableStateOf(false) }
     val strings = LocalAppStrings.current
-    val uriHandler = LocalUriHandler.current
     val settings = platformContext?.let { getSettings(it) }
 
     // بازیابی تم ذخیره‌شده هنگام باز شدن برنامه
@@ -203,11 +199,7 @@ fun DashboardScreen(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Surface(
                             shape = RoundedCornerShape(50),
-                            color = IosGroupBg,
-                            modifier = Modifier.clickable {
-                                supportDialogAuto = false
-                                showSupportDialog = true
-                            }
+                            color = IosGroupBg
                         ) {
                             Text(
                                 text = "v$appVersion",
@@ -346,22 +338,6 @@ fun DashboardScreen(
             )
         }
 
-        if (showSupportDialog) {
-            SupportDialog(
-                autoShow = supportDialogAuto,
-                onJoin = {
-                    settings?.putBoolean("support_dialog_dismissed", true)
-                    showSupportDialog = false
-                    uriHandler.openUri(TelegramChannelUrl)
-                },
-                onSkip = {
-                    settings?.putBoolean("support_dialog_dismissed", true)
-                    showSupportDialog = false
-                },
-                onCancel = { showSupportDialog = false },
-                scaleFactor = scaleFactor
-            )
-        }
         if (showRoutingModal) {
             RoutingModalDialog(
                 config = config,
@@ -1651,45 +1627,6 @@ fun AdminRequiredDialog(
     }
 }
 
-@Composable
-private fun SupportDialog(
-    autoShow: Boolean,
-    onJoin: () -> Unit,
-    onSkip: () -> Unit,
-    onCancel: () -> Unit,
-    scaleFactor: Float
-) {
-    Dialog(
-        onDismissRequest = { if (autoShow) onSkip() else onCancel() },
-        properties = DialogProperties(usePlatformDefaultWidth = false)
-    ) {
-        val strings = LocalAppStrings.current
-        Box(modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp), contentAlignment = Alignment.Center) {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(20.dp),
-                colors = CardDefaults.cardColors(containerColor = IosCardBg.copy(alpha = 1f)),
-                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.1f))
-            ) {
-                Column(modifier = Modifier.padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(strings.SUPPORT_AETHERST, fontWeight = FontWeight.Bold, color = Color.White, fontSize = 18.sp)
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Text(strings.SUPPORT_DIALOG_DESC, color = Color.White.copy(alpha = 0.8f), fontSize = 13.sp, textAlign = TextAlign.Center)
-                    Spacer(modifier = Modifier.height(18.dp))
-                    Button(
-                        onClick = onJoin,
-                        modifier = Modifier.fillMaxWidth().height(46.dp),
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = IosActiveBlue)
-                    ) {
-                        Text(strings.JOIN_TELEGRAM, fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                    }
-                }
-            }
-        }
-    }
-}
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun PsiphonOptionsSheet(
@@ -1870,5 +1807,3 @@ fun IosConfigChip(label: String, value: String, scaleFactor: Float = 1f) {
         Text(text = value, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, color = Color.White, fontSize = (10 * scaleFactor).sp)
     }
 }
-
-private const val TelegramChannelUrl = "https://t.me/PowerSigma"
