@@ -831,7 +831,9 @@ fun CustomWireGuardDialog(
                                                 IconButton(
                                                     onClick = {
                                                         clipboardManager.setText(androidx.compose.ui.text.AnnotatedString(exportProfileText(profile)))
-                                                        onSuccessToast?.invoke("WireGuard config copied")
+                                                        importBannerIsError = false
+                                                        importBannerMessage = strings.PROTON_CONFIG_COPIED
+                                                        onSuccessToast?.invoke(strings.PROTON_CONFIG_COPIED)
                                                     },
                                                     modifier = Modifier.size(26.dp)
                                                 ) {
