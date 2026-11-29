@@ -8,6 +8,8 @@ import io.github.immaghzbad.aetherst.platform.isDesktop
 import io.github.immaghzbad.aetherst.shared.model.AetherLogLevel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -27,7 +29,7 @@ object LogRepository {
     private val scope = CoroutineScope(Dispatchers.Default)
     private var settings: Settings? = null
     private var logIdCounter = 1L
-    private var pendingSaveJob: kotlinx.coroutines.Job? = null
+    private var pendingSaveJob: Job? = null
     var fileLogWriter: ((LogLevel, String, String) -> Unit)? = null
 
     private val sensitivePatterns = listOf(
@@ -101,20 +103,15 @@ object LogRepository {
     }
 
     private fun saveLogs(list: List<LogEntry>) {
+        // Log bursts are common while native tunnel engines start/reconnect. Persisting the
+        // entire JSON log list for every line creates avoidable serialization, coroutine and
+        // flash-write work on Android. Keep the in-memory/UI list unchanged, but coalesce disk
+        // persistence and write only the newest bounded diagnostic window.
         pendingSaveJob?.cancel()
-        if (!isDesktop) {
-            val snapshot = list.toList()
-            scope.launch {
-                try {
-                    val json = Json.encodeToString(snapshot)
-                    settings?.putString("saved_logs", json)
-                } catch (_: Exception) {}
-            }
-            return
-        }
-        val snapshot = if (list.size > 200) list.takeLast(200) else list.toList()
-        pendingSaveJob = scope.launch {
-            kotlinx.coroutines.delay(1200)
+        val persistLimit = if (isDesktop) 200 else 500
+        val snapshot = if (list.size > persistLimit) list.takeLast(persistLimit) else list.toList()
+        pendingSaveJob = scope.launch(Dispatchers.IO) {
+            delay(1200)
             try {
                 val json = Json.encodeToString(snapshot)
                 settings?.putString("saved_logs", json)
