@@ -413,7 +413,13 @@ class ReliabilityRepairRegressionTest {
 
     @Test
     fun protonExitRejectsIpv6WhenProfileHasNoIpv6InterfaceAddress() {
-        val ipv4Only = WireGuardExitTunnel.buildSingBoxBridgedProtonConfig(
+        val builder = WireGuardExitTunnel(config = CustomWireGuardConfig(
+            privateKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            addressV4 = "10.2.0.2/32",
+            publicKey = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
+            endpoint = "example.org:51820"
+        ))
+        val ipv4Only = builder.buildSingBoxBridgedProtonConfig(
             listenPort = 10805,
             bridgeHost = "127.0.0.1",
             bridgePort = 30000,
@@ -427,7 +433,7 @@ class ReliabilityRepairRegressionTest {
         assertTrue(ipv4Only.contains("\"ip_version\":6,\"action\":\"reject\""))
         assertFalse(ipv4Only.contains("\"::/0\""))
 
-        val dualStack = WireGuardExitTunnel.buildSingBoxBridgedProtonConfig(
+        val dualStack = builder.buildSingBoxBridgedProtonConfig(
             listenPort = 10805,
             bridgeHost = "127.0.0.1",
             bridgePort = 30000,
