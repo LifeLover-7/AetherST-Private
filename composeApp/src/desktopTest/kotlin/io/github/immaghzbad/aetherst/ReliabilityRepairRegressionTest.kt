@@ -12,6 +12,7 @@ import io.github.immaghzbad.aetherst.shared.data.DnsBenchmarkRepository
 import io.github.immaghzbad.aetherst.shared.data.LogRepository
 import io.github.immaghzbad.aetherst.shared.data.SpeedTestRepository
 import io.github.immaghzbad.aetherst.shared.model.*
+import io.github.immaghzbad.aetherst.shared.net.ProtonConfigImportPolicy
 import io.github.immaghzbad.aetherst.shared.net.matchStrictRfc6125Hostname
 import io.github.immaghzbad.aetherst.shared.net.verifyPeerCertificateHostname
 import org.junit.Assert.assertEquals
