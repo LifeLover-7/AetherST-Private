@@ -86,7 +86,25 @@ class AetherProxyService : Service() {
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AetherST:ProxyWakeLock")
 
         scope.launch {
-            ConnectionController.status.collect {
+            ConnectionController.status.collect { status ->
+                when (status) {
+                    ConnectionStatus.RUNNING, ConnectionStatus.TUN_ACTIVE -> {
+                        runCatching {
+                            if (wakeLock?.isHeld == true) {
+                                wakeLock?.release()
+                                LogRepository.i("[Battery] Released startup/recovery WakeLock after proxy became operational")
+                            }
+                        }
+                    }
+                    ConnectionStatus.RECONNECTING -> {
+                        runCatching { if (wakeLock?.isHeld != true) wakeLock?.acquire(60_000L) }
+                    }
+                    ConnectionStatus.STOPPING, ConnectionStatus.STOPPED,
+                    ConnectionStatus.ERROR, ConnectionStatus.FAILED -> {
+                        runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
+                    }
+                    else -> Unit
+                }
                 updateNotification()
                 runCatching { AetherWidgetProvider.updateAllWidgets(this@AetherProxyService) }
             }
@@ -125,7 +143,7 @@ class AetherProxyService : Service() {
             if (wakeLock?.isHeld == true) {
                 LogRepository.d("[ProxyService] WakeLock already held, skipping acquire")
             } else {
-                runCatching { wakeLock?.acquire(24 * 60 * 60 * 1000L) }.onFailure { LogRepository.w("[ProxyService] WakeLock acquire failed: ${it.message}") }
+                runCatching { wakeLock?.acquire(180_000L) }.onFailure { LogRepository.w("[ProxyService] WakeLock acquire failed: ${it.message}") }
             }
 
             getController().start()
