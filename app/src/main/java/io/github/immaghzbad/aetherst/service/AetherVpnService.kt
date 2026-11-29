@@ -97,6 +97,9 @@ class AetherVpnService : VpnService() {
     private val commandCounter = AtomicLong(0)
     private var startupJob: Job? = null
     private var statsJob: Job? = null
+    private var lastReadyExitTarget: String? = null
+    private var lastIpInfoFetchAtMs: Long = 0L
+    private var ipInfoJob: Job? = null
     private var lastHevUpstream: String? = null
     private var lastBridgeUpstream: String? = null
     @Volatile private var activeTunMtu: Int = 1280
@@ -956,10 +959,25 @@ class AetherVpnService : VpnService() {
                         if (statsJob == null) startStatsJob()
                     }
                 }
-                DnsMap.clear()
-                routingEngine?.clearCache()
-                scope.launch {
-                    IpInfoRepository.fetchIpInfo(targetHost, targetPort, useProxy = true, provider = cfg.ipInfoProvider)
+                val nowElapsed = android.os.SystemClock.elapsedRealtime()
+                val exitTargetChanged = lastReadyExitTarget != target || shouldRefreshExit
+                if (exitTargetChanged) {
+                    // RUNNING and TUN_ACTIVE can both be emitted for one connection. Only
+                    // invalidate routing/DNS caches when the effective exit actually changes
+                    // or a reconnect explicitly requests a refresh.
+                    DnsMap.clear()
+                    routingEngine?.clearCache()
+                    lastReadyExitTarget = target
+                }
+                val shouldRefreshIpInfo = exitTargetChanged || nowElapsed - lastIpInfoFetchAtMs >= 5 * 60_000L
+                if (shouldRefreshIpInfo) {
+                    lastIpInfoFetchAtMs = nowElapsed
+                    ipInfoJob?.cancel()
+                    ipInfoJob = scope.launch {
+                        IpInfoRepository.fetchIpInfo(
+                            targetHost, targetPort, useProxy = true, provider = cfg.ipInfoProvider
+                        )
+                    }
                 }
             }
             ConnectionStatus.ERROR, ConnectionStatus.FAILED -> {
