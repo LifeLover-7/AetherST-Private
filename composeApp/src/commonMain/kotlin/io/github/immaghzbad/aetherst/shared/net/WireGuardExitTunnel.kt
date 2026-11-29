@@ -1561,6 +1561,20 @@ ${spec.dnsServersJson}
         return true
     }
 
+    /** Verifies real Layer-2 egress, not merely that the child process and local port are alive. */
+    fun verifyDataPlane(timeoutMs: Int = 3000): Boolean {
+        if (!isHealthy()) return false
+        val probe = probeExitViaSocks(localListenPort, timeoutMs.coerceIn(1200, 5000)) ?: return false
+        val validExit = probe.ip.isNotBlank() &&
+            !probe.ip.startsWith("104.28.") &&
+            !probe.country.equals("IR", ignoreCase = true) && probe.country.length == 2
+        if (validExit) {
+            verifiedExitIp = probe.ip
+            runCatching { IpInfoRepository.updateFromExitLine(probe.ip, probe.country, "ProtonWG") }
+        }
+        return validExit
+    }
+
     private fun isCloudflareWarpIp(ip: String): Boolean {
         val clean = ip.trim()
         return clean.startsWith("162.159.") ||
@@ -1845,14 +1859,14 @@ ${spec.dnsServersJson}
         return candidates.firstOrNull { it.exists() && it.isFile && it.length() > 0 }?.absolutePath
     }
 
-    private fun probeExitViaSocks(socksPort: Int): ExitProbeResult? {
+    private fun probeExitViaSocks(socksPort: Int, timeoutMs: Int = 8500): ExitProbeResult? {
         if (!isRunning.get()) return null
         val host = "www.cloudflare.com"
         try {
             Socket().use { proxySocket ->
-                proxySocket.soTimeout = 8500
+                proxySocket.soTimeout = timeoutMs
                 proxySocket.tcpNoDelay = true
-                proxySocket.connect(InetSocketAddress("127.0.0.1", socksPort), 2500)
+                proxySocket.connect(InetSocketAddress("127.0.0.1", socksPort), timeoutMs.coerceAtMost(2500))
                 val input = DataInputStream(proxySocket.getInputStream())
                 val output = proxySocket.getOutputStream()
 
@@ -1896,7 +1910,7 @@ ${spec.dnsServersJson}
                 val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
                 val sslSocket = factory.createSocket(proxySocket, host, 443, true) as SSLSocket
                 sslSocket.use { ssl ->
-                    ssl.soTimeout = 6500
+                    ssl.soTimeout = timeoutMs.coerceAtMost(5000)
                     val parameters = ssl.sslParameters
                     parameters.serverNames = listOf(SNIHostName(host))
                     parameters.endpointIdentificationAlgorithm = "HTTPS"
