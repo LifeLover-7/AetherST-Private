@@ -1205,6 +1205,9 @@ class WireGuardExitTunnel(
         dnsServers: String = ""
     ): String {
         val spec = prepareWireGuardSingBoxSpec(v4, v6, allowedIpsV4, allowedIpsV6, dnsServers, presharedKey, keepalive)
+        // Profiles without a local IPv6 address must reject IPv6 destinations inside the exit tunnel.
+        // This prevents attempts to use the WireGuard endpoint without an IPv6 interface address.
+        val ipv6RouteRules = if (spec.includeV6) "[]" else """[{"ip_version":6,"action":"reject"}]"""
         return """
         {
           "log": {
@@ -1257,6 +1260,7 @@ ${spec.dnsServersJson}
             }
           ],
           "route": {
+            "rules": $ipv6RouteRules,
             "default_domain_resolver": "${spec.defaultResolverTag}",
             "final": "proton-out"
           }
@@ -1286,6 +1290,9 @@ ${spec.dnsServersJson}
         dnsServers: String = ""
     ): String {
         val spec = prepareWireGuardSingBoxSpec(v4, v6, allowedIpsV4, allowedIpsV6, dnsServers, presharedKey, keepalive)
+        // Profiles without a local IPv6 address must reject IPv6 destinations inside the exit tunnel.
+        // This prevents attempts to use the WireGuard endpoint without an IPv6 interface address.
+        val ipv6RouteRules = if (spec.includeV6) "[]" else """[{"ip_version":6,"action":"reject"}]"""
         return """
         {
           "log": {
@@ -1347,6 +1354,7 @@ ${spec.dnsServersJson}
             }
           ],
           "route": {
+            "rules": $ipv6RouteRules,
             "default_domain_resolver": "${spec.defaultResolverTag}",
             "final": "proton-out"
           }
@@ -1376,6 +1384,9 @@ ${spec.dnsServersJson}
         dnsServers: String = ""
     ): String {
         val spec = prepareWireGuardSingBoxSpec(v4, v6, allowedIpsV4, allowedIpsV6, dnsServers, presharedKey, keepalive)
+        // Profiles without a local IPv6 address must reject IPv6 destinations inside the exit tunnel.
+        // This prevents attempts to use the WireGuard endpoint without an IPv6 interface address.
+        val ipv6RouteRules = if (spec.includeV6) "[]" else """[{"ip_version":6,"action":"reject"}]"""
 
         val tunInboundBlock = if (includeTunInbound) {
             """
@@ -1466,6 +1477,7 @@ ${spec.dnsServersJson}
             }
           ],
           "route": {
+            "rules": $ipv6RouteRules,
             "default_domain_resolver": "${spec.defaultResolverTag}",
             "final": "proton-out"
           }

@@ -13,6 +13,7 @@ import io.github.immaghzbad.aetherst.shared.data.LogRepository
 import io.github.immaghzbad.aetherst.shared.data.SpeedTestRepository
 import io.github.immaghzbad.aetherst.shared.model.*
 import io.github.immaghzbad.aetherst.shared.net.ProtonConfigImportPolicy
+import io.github.immaghzbad.aetherst.shared.net.WireGuardExitTunnel
 import io.github.immaghzbad.aetherst.shared.net.matchStrictRfc6125Hostname
 import io.github.immaghzbad.aetherst.shared.net.verifyPeerCertificateHostname
 import org.junit.Assert.assertEquals
@@ -407,6 +408,37 @@ class ReliabilityRepairRegressionTest {
         assertEquals(listOf("b", "a", "c", "hidden"), manual.map { it.id })
         assertEquals(4, manual.size)
         assertEquals("hidden", manual.last().id)
+    }
+
+    @Test
+    fun protonExitRejectsIpv6WhenProfileHasNoIpv6InterfaceAddress() {
+        val ipv4Only = WireGuardExitTunnel.buildSingBoxBridgedProtonConfig(
+            listenPort = 10805,
+            bridgeHost = "127.0.0.1",
+            bridgePort = 30000,
+            v4 = "10.2.0.2/32",
+            v6 = "",
+            privateKey = "private",
+            publicKey = "public",
+            allowedIpsV4 = "0.0.0.0/0",
+            allowedIpsV6 = "::/0"
+        )
+        assertTrue(ipv4Only.contains("\"ip_version\":6,\"action\":\"reject\""))
+        assertFalse(ipv4Only.contains("\"::/0\""))
+
+        val dualStack = WireGuardExitTunnel.buildSingBoxBridgedProtonConfig(
+            listenPort = 10805,
+            bridgeHost = "127.0.0.1",
+            bridgePort = 30000,
+            v4 = "10.2.0.2/32",
+            v6 = "fd00::2/128",
+            privateKey = "private",
+            publicKey = "public",
+            allowedIpsV4 = "0.0.0.0/0",
+            allowedIpsV6 = "::/0"
+        )
+        assertFalse(dualStack.contains("\"ip_version\":6,\"action\":\"reject\""))
+        assertTrue(dualStack.contains("\"::/0\""))
     }
 
 }
