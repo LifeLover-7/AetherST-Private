@@ -851,6 +851,10 @@ class AetherVpnService : VpnService() {
                 activeTunnelEngine = null
                 lastHevUpstream = null
                 lastBridgeUpstream = null
+                lastReadyExitTarget = null
+                lastIpInfoFetchAtMs = 0L
+                ipInfoJob?.cancel()
+                ipInfoJob = null
                 DnsMap.clear()
             }
             runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
