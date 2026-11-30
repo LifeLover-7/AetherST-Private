@@ -31,9 +31,12 @@ import java.net.URL
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.UUID
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -108,7 +111,10 @@ class FirefoxVpnExitTunnel(
     private val warmHttp1Pool = WarmHttp1TlsPool(maxWarm = 4, idleTtlMs = 100_000L)
     private val refusedUdpPortsUntilMs = ConcurrentHashMap<Int, Long>()
     private val udpConnectStreams = ConcurrentHashMap<String, UdpCapsuleRelay>()
-    private val executor = Executors.newCachedThreadPool()
+    private val activeClientSockets = ConcurrentHashMap.newKeySet<Socket>()
+    private val workerLifecycleLock = Any()
+    private val workerThreadCounter = AtomicInteger()
+    @Volatile private var executor: ThreadPoolExecutor = createWorkerExecutor()
 
     @Volatile
     var verifiedExitIp: String? = null
@@ -311,6 +317,16 @@ class FirefoxVpnExitTunnel(
     private fun stopInternalAsync() {
         val wasRunning = isRunning.getAndSet(false)
         verifiedExitIp = null
+        val stoppedExecutor: ThreadPoolExecutor
+        val clientsToClose: List<Socket>
+        synchronized(workerLifecycleLock) {
+            stoppedExecutor = executor
+            executor = createWorkerExecutor()
+            clientsToClose = activeClientSockets.toList()
+            activeClientSockets.clear()
+            stoppedExecutor.shutdownNow()
+        }
+        clientsToClose.forEach { runCatching { it.close() } }
         val ren = renewalThread; renewalThread = null
         val ss = socksServerSocket; socksServerSocket = null
         val hs = httpServerSocket; httpServerSocket = null
@@ -327,6 +343,7 @@ class FirefoxVpnExitTunnel(
             udpStreams.forEach { runCatching { it.close() } }
             runCatching { warmHttp1Pool.closeAll() }
             runCatching { h2?.close() }
+            runCatching { stoppedExecutor.awaitTermination(500L, TimeUnit.MILLISECONDS) }
         }, "FirefoxVpn-AsyncStop").apply { isDaemon = true; start() }
         if (wasRunning) {
             LogRepository.i("[FirefoxVpn] Exit node stopped.", "FirefoxVpn")
@@ -382,10 +399,13 @@ class FirefoxVpnExitTunnel(
         val session = activeH2Session ?: return
         val edgeKey = "$currentEdgeHost:$currentEdgePort"
         if (warmHttp1Pool.offerIfNeeded(edgeKey)) {
-            executor.execute {
-                val sock = if (isRunning.get()) runCatching { session.dialHttp1TlsSocket() }.getOrNull() else null
-                warmHttp1Pool.completeWarmup(edgeKey, sock)
-            }
+            submitWorker(
+                task = {
+                    val sock = if (isRunning.get()) runCatching { session.dialHttp1TlsSocket() }.getOrNull() else null
+                    warmHttp1Pool.completeWarmup(edgeKey, sock)
+                },
+                onRejected = { warmHttp1Pool.completeWarmup(edgeKey, null) }
+            )
         }
     }
 
@@ -1470,7 +1490,7 @@ class FirefoxVpnExitTunnel(
                 } catch (_: Exception) {
                     break
                 }
-                executor.execute { handleSocks5Client(client) }
+                dispatchClient(client, ::handleSocks5Client)
             }
         }
     }
@@ -1623,7 +1643,7 @@ class FirefoxVpnExitTunnel(
                     ds.receive(pkt)
                     val raw = pkt.data.copyOfRange(pkt.offset, pkt.offset + pkt.length)
                     val clientAddr = pkt.socketAddress
-                    executor.execute { handleSocks5UdpDatagram(ds, clientAddr, raw) }
+                    submitWorker { handleSocks5UdpDatagram(ds, clientAddr, raw) }
                 } catch (_: Exception) {
                     if (!isRunning.get() || ds.isClosed) break
                 }
@@ -1661,7 +1681,7 @@ class FirefoxVpnExitTunnel(
             }
             pendingQueue.offer(payload)
             if (initializing.compareAndSet(false, true)) {
-                executor.execute { openAndPump() }
+                submitWorker(task = { openAndPump() }, onRejected = { close() })
             }
         }
 
@@ -1843,7 +1863,7 @@ class FirefoxVpnExitTunnel(
                 } catch (_: Exception) {
                     break
                 }
-                executor.execute { handleHttpProxyClient(client) }
+                dispatchClient(client, ::handleHttpProxyClient)
             }
         }
     }
