@@ -196,7 +196,7 @@ val prepareHevWindowsRuntime = tasks.register("prepareHevWindowsRuntime") {
                 }
                 val actualSha256 = MessageDigest.getInstance("SHA-256")
                     .digest(archiveFile.readBytes())
-                    .joinToString("") { "%02x".format(it) }
+                    .joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
                 if (actualSha256 != archiveSha256) {
                     throw IOException("HEV snapshot archive SHA-256 mismatch: " + actualSha256)
                 }
