@@ -171,7 +171,7 @@ class DesktopBinaryManager : BinaryManager {
                 )
                 return targetFile.absolutePath
             }
-            val companionsOk = listOf("wintun.dll", "msys-2.0.dll").all { lib ->
+            val companionsOk = listOf("wintun.dll").all { lib ->
                 val libTarget = File(targetDir, lib)
                 extractFromStreamVerified(lib, libTarget, isWin)
                 searchedPaths.add("${formatProbe(libTarget)} [companion:${extractionStates[lib.lowercase()] ?: "unknown"}]")
