@@ -325,6 +325,50 @@ class FirefoxVpnExitTunnel(
         }
     }
 
+    private fun createWorkerExecutor(): ThreadPoolExecutor {
+        return ThreadPoolExecutor(
+            4,
+            24,
+            30L,
+            TimeUnit.SECONDS,
+            ArrayBlockingQueue(128),
+            ThreadFactory { task ->
+                Thread(task, "FirefoxVpn-Worker-${workerThreadCounter.incrementAndGet()}").apply {
+                    isDaemon = true
+                }
+            },
+            ThreadPoolExecutor.AbortPolicy()
+        ).apply {
+            allowCoreThreadTimeOut(true)
+        }
+    }
+
+    private fun submitWorker(task: () -> Unit, onRejected: () -> Unit = {}) {
+        try {
+            executor.execute(task)
+        } catch (_: RejectedExecutionException) {
+            runCatching(onRejected)
+        }
+    }
+
+    private fun dispatchClient(client: Socket, handler: (Socket) -> Unit) {
+        activeClientSockets.add(client)
+        submitWorker(
+            task = {
+                try {
+                    if (isRunning.get()) handler(client)
+                } finally {
+                    activeClientSockets.remove(client)
+                    runCatching { client.close() }
+                }
+            },
+            onRejected = {
+                activeClientSockets.remove(client)
+                runCatching { client.close() }
+            }
+        )
+    }
+
     fun stop() {
         stopInternalAsync()
     }
