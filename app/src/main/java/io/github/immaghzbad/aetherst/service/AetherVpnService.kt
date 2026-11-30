@@ -544,10 +544,8 @@ class AetherVpnService : VpnService() {
                 startStatsJob()
                 LogRepository.i("[VpnService] VPN tunnel active on $targetHost:$targetPort (MTU=$effectiveMtu)")
 
-                scope.launch {
-                    delay(400.milliseconds)
-                    IpInfoRepository.fetchIpInfo(targetHost, targetPort, useProxy = true, provider = config.ipInfoProvider)
-                }
+                // handleTunLifecycle() owns the single initial exit-IP lookup and refresh cadence.
+                // Avoid launching a duplicate request immediately after RUNNING.
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (throwable: Throwable) {
@@ -1215,7 +1213,7 @@ class AetherVpnService : VpnService() {
                 }
 
                 val now = android.os.SystemClock.elapsedRealtime()
-                if (now - lastStatsHealthCheckMs >= 15_000L && (wgExitTunnel != null || firefoxVpnTunnel != null)) {
+                if (now - lastStatsHealthCheckMs >= 30_000L && (wgExitTunnel != null || firefoxVpnTunnel != null)) {
                     lastStatsHealthCheckMs = now
                     val st = ConnectionController.status.value
                     if (st == ConnectionStatus.RUNNING || st == ConnectionStatus.TUN_ACTIVE) {
@@ -1234,7 +1232,7 @@ class AetherVpnService : VpnService() {
                 // Keep live throughput responsive under load, but back off to 8 seconds
                 // after sustained idleness. Never sleep past the next Layer-2 health deadline.
                 val healthRemainingMs = if (wgExitTunnel != null || firefoxVpnTunnel != null) {
-                    (15_000L - (android.os.SystemClock.elapsedRealtime() - lastStatsHealthCheckMs)).coerceAtLeast(1L)
+                    (30_000L - (android.os.SystemClock.elapsedRealtime() - lastStatsHealthCheckMs)).coerceAtLeast(1L)
                 } else null
                 val pollIntervalMs = io.github.immaghzbad.aetherst.shared.core.LayeredHealthMonitor
                     .computeStatsPollIntervalMs(consecutiveIdleSamples, healthRemainingMs)
