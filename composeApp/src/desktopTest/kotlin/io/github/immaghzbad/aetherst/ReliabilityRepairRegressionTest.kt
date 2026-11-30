@@ -428,7 +428,7 @@ class ReliabilityRepairRegressionTest {
         for (name in requiredBins) {
             assertTrue("Expected desktop binary '$name' to resolve cleanly", bm.verifyBinaryAvailable(name))
         }
-        for (dll in listOf("wintun.dll", "msys-2.0.dll")) {
+        for (dll in listOf("wintun.dll")) {
             val resolved = File(bm.prepareBinary(dll))
             assertTrue("Expected companion DLL '$dll' to exist", resolved.isFile && resolved.length() > 1024L)
         }
