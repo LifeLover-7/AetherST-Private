@@ -3,6 +3,8 @@ import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URI
+import java.security.MessageDigest
+import java.util.zip.ZipFile
 import java.util.zip.GZIPInputStream
 import java.util.zip.ZipInputStream
 
@@ -292,25 +294,28 @@ val prepareHevSource by tasks.registering {
   inputs.property("hevVersion", "2.20.0-snap+2d5b099")
   outputs.dir(sourceDir)
   doLast {
+    fun runCommand(directory: File?, vararg command: String): String {
+      val process = ProcessBuilder(*command).apply {
+        if (directory != null) directory(directory)
+        redirectErrorStream(true)
+      }.start()
+      val output = process.inputStream.bufferedReader().use { it.readText() }
+      val exitCode = process.waitFor()
+      if (exitCode != 0) throw GradleException("Command ${command.joinToString(" ")} failed (exit=$exitCode): $output")
+      return output
+    }
     if (!File(sourceDir, ".git").isDirectory) {
       sourceDir.deleteRecursively()
       sourceDir.parentFile.mkdirs()
-      exec {
-        commandLine(
-          "git", "clone", "--recursive", "--depth", "1", "--shallow-submodules",
-          "--branch", "snapshot",
-          "https://github.com/heiher/hev-socks5-tunnel.git",
-          sourceDir.absolutePath
-        )
-      }
+      runCommand(
+        sourceDir.parentFile,
+        "git", "clone", "--quiet", "--recursive", "--depth", "1", "--shallow-submodules",
+        "--branch", "snapshot",
+        "https://github.com/heiher/hev-socks5-tunnel.git",
+        sourceDir.absolutePath
+      )
     }
-    val revisionOutput = java.io.ByteArrayOutputStream()
-    exec {
-      workingDir(sourceDir)
-      commandLine("git", "rev-parse", "HEAD")
-      standardOutput = revisionOutput
-    }
-    val actualCommit = revisionOutput.toString().trim()
+    val actualCommit = runCommand(sourceDir, "git", "rev-parse", "HEAD").trim()
     if (actualCommit != expectedCommit) {
       throw GradleException("Unexpected HEV snapshot source revision: $actualCommit (expected $expectedCommit)")
     }
@@ -328,7 +333,7 @@ val prepareHevSource by tasks.registering {
 }
 
 tasks.matching { it.name == "preBuild" }.configureEach {
-  dependsOn(prepareHevSource)
+  dependsOn(prepareHevSource, preparePsiphonAar)
 }
 tasks.configureEach {
   if (name.startsWith("configureNdkBuild") || name.startsWith("buildNdkBuild")) {
@@ -336,8 +341,60 @@ tasks.configureEach {
   }
 }
 
+val psiphonAarFile = layout.buildDirectory.file("generated/psiphon/psiphontunnel-2.0.43.aar")
+val preparePsiphonAar = tasks.register("preparePsiphonAar") {
+  group = "build setup"
+  description = "Fetch and verify the official Psiphon 2.0.43 Android library"
+  inputs.property("psiphonVersion", "2.0.43")
+  outputs.file(psiphonAarFile)
+  doLast {
+    val target = psiphonAarFile.get().asFile
+    val expectedSha1 = "fa63003718d3569b4c07d520ccaaa326eb8d742a"
+    fun sha1(file: File): String = MessageDigest.getInstance("SHA-1")
+      .digest(file.readBytes())
+      .joinToString("") { "%02x".format(it) }
+    if (!target.isFile || sha1(target) != expectedSha1) {
+      target.parentFile.mkdirs()
+      val temp = File(target.parentFile, target.name + ".tmp")
+      temp.delete()
+      val url = URI("https://raw.githubusercontent.com/Psiphon-Labs/psiphon-tunnel-core-Android-library/v2.0.43/releases/ca/psiphon/psiphontunnel/1.0.9/psiphontunnel-1.0.9.aar").toURL()
+      val connection = (url.openConnection() as HttpURLConnection).apply {
+        connectTimeout = 20000
+        readTimeout = 120000
+        instanceFollowRedirects = true
+      }
+      try {
+        connection.inputStream.use { input -> temp.outputStream().use { output -> input.copyTo(output) } }
+      } finally {
+        connection.disconnect()
+      }
+      if (sha1(temp) != expectedSha1) {
+        temp.delete()
+        throw GradleException("Psiphon 2.0.43 AAR SHA-1 verification failed")
+      }
+      if (!temp.renameTo(target)) {
+        temp.delete()
+        throw GradleException("Could not install verified Psiphon 2.0.43 AAR")
+      }
+    }
+    ZipFile(target).use { aar ->
+      if (aar.getEntry("classes.jar") == null) throw GradleException("Psiphon AAR is missing classes.jar")
+      val names = mutableSetOf<String>()
+      val entries = aar.entries()
+      while (entries.hasMoreElements()) names.add(entries.nextElement().name)
+      for (abi in listOf("arm64-v8a", "armeabi-v7a", "x86_64")) {
+        if (names.none { it.startsWith("jni/$abi/") && it.endsWith(".so") }) {
+          throw GradleException("Psiphon 2.0.43 AAR is missing native libraries for $abi")
+        }
+      }
+    }
+    println("Verified official Psiphon 2.0.43 Android AAR (${target.length()} bytes)")
+  }
+}
+
 dependencies {
-  implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.aar", "*.jar"))))
+  implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.jar"))))
+  implementation(files(psiphonAarFile).builtBy(preparePsiphonAar))
   implementation(project(":composeApp"))
   implementation(platform(libs.androidx.compose.bom))
   implementation(libs.androidx.activity.compose)
