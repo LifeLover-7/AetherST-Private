@@ -1706,7 +1706,7 @@ class FirefoxVpnExitTunnel(
                     ds.receive(pkt)
                     val raw = pkt.data.copyOfRange(pkt.offset, pkt.offset + pkt.length)
                     val clientAddr = pkt.socketAddress
-                    submitWorker { handleSocks5UdpDatagram(ds, clientAddr, raw) }
+                    submitWorker(task = { handleSocks5UdpDatagram(ds, clientAddr, raw) })
                 } catch (_: Exception) {
                     if (!isRunning.get() || ds.isClosed) break
                 }
