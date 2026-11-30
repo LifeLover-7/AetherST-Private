@@ -639,9 +639,14 @@ class WireGuardExitTunnel(
     fun start(): Boolean {
         if (isRunning.get() && isHealthy()) return true
         stopInternalSync()
+        val startupStartedNs = System.nanoTime()
         isRunning.set(true)
         verifiedExitIp = null
         lastErrorMessage = null
+        LogRepository.i(
+            "[WgExit] Layer-2 startup started (endpoint=${config.endpoint}, sing-box candidate=${binaryPath != null}, Layer-1=$primarySocksHost:$primarySocksPort)",
+            "WgExit"
+        )
 
         if (!config.isValid()) {
             lastErrorMessage = "Invalid WireGuard config: check PrivateKey, PublicKey, Address, and Endpoint (host:port)"
@@ -749,7 +754,8 @@ class WireGuardExitTunnel(
                                 "[WgExit] Method 1A connected! ProtonVPN exit verified via Sing-box 1.14.4 Endpoint + 0.0.0.0:0 SOCKS5 UDP bridge ($endpointHost:$tryPort -> Exit IP: $verifiedExitIp)",
                                 "WgExit"
                             )
-                            return true
+                                                        LogRepository.i("[WgExit] Layer-2 startup completed via Method 1A in ${elapsedMs(startupStartedNs)}ms", "WgExit")
+return true
                         }
                         runCatching { bridge.close() }
                         socksUdpBridge = null
@@ -799,7 +805,8 @@ class WireGuardExitTunnel(
                         "[WgExit] Method 1B connected! ProtonVPN exit verified via Sing-box 1.14.4 Endpoint detour ($endpointHost:$tryPort -> Exit IP: $verifiedExitIp)",
                         "WgExit"
                     )
-                    return true
+                                        LogRepository.i("[WgExit] Layer-2 startup completed via Method 1B in ${elapsedMs(startupStartedNs)}ms", "WgExit")
+return true
                 }
                 runCatching { normalizer.close() }
                 socksNormalizer = null
@@ -870,7 +877,8 @@ class WireGuardExitTunnel(
                             "[WgExit] Method 2 connected! ProtonVPN exit verified via native Aether --upstream chain ($endpointHost:$tryPort -> Exit IP: $verifiedExitIp)",
                             "WgExit"
                         )
-                        return true
+                                                LogRepository.i("[WgExit] Layer-2 startup completed via Method 2 in ${elapsedMs(startupStartedNs)}ms", "WgExit")
+return true
                     }
                 }
             }
@@ -929,7 +937,8 @@ class WireGuardExitTunnel(
                             "[WgExit] Method 3 connected! ProtonVPN exit verified via Sing-box 1.14.4 Dual-Endpoint Wire-to-Wire chain ($endpointHost:$tryPort -> Exit IP: $verifiedExitIp)",
                             "WgExit"
                         )
-                        return true
+                                                LogRepository.i("[WgExit] Layer-2 startup completed via Method 3 in ${elapsedMs(startupStartedNs)}ms", "WgExit")
+return true
                     }
                 }
             }
@@ -940,15 +949,20 @@ class WireGuardExitTunnel(
                 "ProtonVPN WireGuard Layer-2 handshake failed across chained methods ($endpointHost) while Layer-1 proxy ($primarySocksHost:$primarySocksPort) was active. Verify your Proton WireGuard profile keys and endpoint."
             }
             LogRepository.e("[WgExit] $lastErrorMessage", "WgExit")
+            LogRepository.w("[WgExit] Layer-2 startup exhausted eligible methods after ${elapsedMs(startupStartedNs)}ms", "WgExit")
             stopInternalSync()
             false
         } catch (e: Exception) {
             lastErrorMessage = "Layer-2 WireGuard exception: ${e.message}"
+            LogRepository.w("[WgExit] Layer-2 startup aborted after ${elapsedMs(startupStartedNs)}ms", "WgExit")
             LogRepository.e("[WgExit] $lastErrorMessage", "WgExit")
             stopInternalSync()
             false
         }
     }
+
+    private fun elapsedMs(startedNs: Long): Long =
+        ((System.nanoTime() - startedNs).coerceAtLeast(0L) / 1_000_000L)
 
     private fun runSingBoxCheck(singBoxBin: String, configPath: String, workDir: File): String? {
         return runCatching {
@@ -978,17 +992,23 @@ class WireGuardExitTunnel(
         waitMs: Long,
         extraEnv: Map<String, String> = emptyMap()
     ): Boolean {
+        val attemptStartedNs = System.nanoTime()
+        val exeName = File(cmd.firstOrNull().orEmpty()).name
+        LogRepository.i("[WgExit] Starting $exeName candidate (verification budget=${waitMs}ms)", "WgExit")
         return try {
             stopChildProcessOnly()
             if (!isRunning.get()) return false
-            val exeName = File(cmd.firstOrNull().orEmpty()).name
             if (cmd.size >= 4 && exeName.contains("sing-box", ignoreCase = true) && cmd[1] == "run" && cmd[2] == "-c") {
+                val checkStartedNs = System.nanoTime()
                 val checkFailure = runSingBoxCheck(cmd[0], cmd[3], workDir)
+                val checkElapsedMs = elapsedMs(checkStartedNs)
                 if (checkFailure != null) {
+                    LogRepository.w("[WgExit] $exeName configuration check failed after ${checkElapsedMs}ms: $checkFailure", "WgExit")
                     lastErrorMessage = "sing-box config validation failed ($checkFailure)"
                     LogRepository.e("[WgExit] $lastErrorMessage", "WgExit")
                     return false
                 }
+                LogRepository.i("[WgExit] $exeName configuration check passed in ${checkElapsedMs}ms", "WgExit")
             }
             val pb = ProcessBuilder(cmd)
             pb.directory(workDir)
@@ -1042,7 +1062,7 @@ class WireGuardExitTunnel(
                         runCatching {
                             IpInfoRepository.updateFromExitLine(probe.ip, probe.country, "ProtonWG")
                         }
-                        LogRepository.i("[WgExit] Exit verification passed through local SOCKS: ${probe.ip} (${probe.country})", "WgExit")
+                        LogRepository.i("[WgExit] Exit verification passed through local SOCKS: ${probe.ip} (${probe.country}); candidate elapsed=${elapsedMs(attemptStartedNs)}ms", "WgExit")
                         return true
                     }
                     lastProbeSummary = "exit probe returned no valid non-primary exit IP"
@@ -1052,11 +1072,13 @@ class WireGuardExitTunnel(
             if (proc.isAlive) {
                 lastErrorMessage = "$exeName stayed alive on port $localListenPort but Layer-2 exit verification timed out ($lastProbeSummary)"
                 LogRepository.e("[WgExit] $lastErrorMessage", "WgExit")
+                LogRepository.w("[WgExit] $exeName verification candidate elapsed=${elapsedMs(attemptStartedNs)}ms", "WgExit")
             }
             false
         } catch (e: Exception) {
             lastErrorMessage = "Child launch/verification exception (${e.javaClass.simpleName}): ${e.message}"
             LogRepository.e("[WgExit] $lastErrorMessage", "WgExit")
+            LogRepository.w("[WgExit] $exeName launch candidate aborted after ${elapsedMs(attemptStartedNs)}ms", "WgExit")
             false
         }
     }
