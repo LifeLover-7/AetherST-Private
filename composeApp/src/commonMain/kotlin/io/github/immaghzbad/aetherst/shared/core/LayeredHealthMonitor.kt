@@ -87,9 +87,34 @@ object LayeredHealthMonitor {
         consecutiveIdleSamples: Int,
         healthCheckRemainingMs: Long? = null
     ): Long {
-        val normalIntervalMs = if (consecutiveIdleSamples >= 3) 8_000L else 2_000L
+        val normalIntervalMs = if (consecutiveIdleSamples >= 3) 12_000L else 3_000L
         val healthBudget = healthCheckRemainingMs?.coerceAtLeast(1L) ?: normalIntervalMs
         return minOf(normalIntervalMs, healthBudget)
+    }
+
+    /**
+     * Keep desktop's expensive Layer-2 WireGuard data-plane checks separate from the
+     * lightweight 4-second process/listener checks. Eight watchdog ticks are about 32s.
+     */
+    fun shouldRunDesktopWireGuardDataPlaneProbe(tick: Int, intervalTicks: Int = 8): Boolean =
+        tick > 0 && intervalTicks > 0 && tick % intervalTicks == 0
+
+    /**
+     * Run the additional end-to-end router probe only after a sustained idle period.
+     * A failed probe can be retried sooner by passing a shorter minimum interval.
+     * Callers supply elapsed (monotonic) milliseconds, never wall-clock time.
+     */
+    fun shouldRunDesktopIdleE2eProbe(
+        nowElapsedMs: Long,
+        lastTrafficElapsedMs: Long,
+        lastProbeElapsedMs: Long,
+        minIdleMs: Long = 60_000L,
+        minProbeIntervalMs: Long = 60_000L
+    ): Boolean {
+        if (nowElapsedMs < lastTrafficElapsedMs || lastProbeElapsedMs > nowElapsedMs) return false
+        if (nowElapsedMs - lastTrafficElapsedMs < minIdleMs.coerceAtLeast(1L)) return false
+        return lastProbeElapsedMs <= 0L ||
+            nowElapsedMs - lastProbeElapsedMs >= minProbeIntervalMs.coerceAtLeast(1L)
     }
 
     /**
