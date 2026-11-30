@@ -256,7 +256,7 @@ class DesktopBinaryManager : BinaryManager {
         searchedPaths: MutableList<String>
     ): Boolean {
         if (!isWin || dir == null) return true
-        return listOf("wintun.dll", "msys-2.0.dll").all { dll ->
+        return listOf("wintun.dll").all { dll ->
             val libFile = File(dir, dll)
             searchedPaths.add("${formatProbe(libFile)} [companion]")
             isValidBinaryFile(libFile, isWin = true)
