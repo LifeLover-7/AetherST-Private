@@ -364,27 +364,34 @@ class AetherVpnService : VpnService() {
         LogRepository.w("[VpnService] VPN revoked by system or other app")
         val config = AetherConfigRepository.getInstance(getSettings(PlatformContext(this))).config.value
         val attemptId = activeAttemptId.getAndSet(0)
-        runCatching { startupJob?.cancel() }
+        startupJob?.cancel()
         stopStatsJob()
+
+        // Abort Layer-2 immediately, then perform one ordered teardown. Do not race
+        // stopSelf()/onDestroy against a detached IO cleanup coroutine.
         runCatching { wgExitTunnel?.stop() }
         runCatching { firefoxVpnTunnel?.stop() }
         runCatching { customSocksRelay?.stop() }
         scope.launch(Dispatchers.IO) {
-            stateMutex.withLock {
-                hevEngine?.requestStop()
-                hevEngine = null
-                socksBridge?.stop()
-                socksBridge = null
-                closeVpnInterface(attemptId)
-                activeTunnelEngine = null
+            try {
+                withTimeoutOrNull(2_000L) { startupJob?.join() }
+                cleanupResources(attemptId, forceTeardown = true)
+                if (config.connectionMode != ConnectionMode.PROXY_ONLY) {
+                    getController().stop(caller = "system_vpn_revoke", reason = "vpn_revoked_by_system")
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                LogRepository.e("[VpnService] Ordered cleanup after VPN revoke failed: " + error.localizedMessage)
+                runCatching { hevEngine?.requestStop() }
+                runCatching { socksBridge?.stop() }
+                runCatching { closeVpnInterface(attemptId) }
+            } finally {
+                withContext(Dispatchers.Main) {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
             }
-        }
-        scope.launch {
-            if (config.connectionMode != ConnectionMode.PROXY_ONLY) {
-                getController().stop(caller = "system_vpn_revoke", reason = "vpn_revoked_by_system")
-            }
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
         }
     }
 
