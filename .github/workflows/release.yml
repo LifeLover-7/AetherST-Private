@@ -100,7 +100,7 @@ jobs:
             listing=$(unzip -l "$out")
             echo "$listing" | grep -E "lib/.*\.so|assets/iran-" || true
             for abi in $expected_abis; do
-              for lib in libaether.so libsing-box.so libhev-tun2socks-jni.so libgojni.so libcloak.so; do
+              for lib in libaether.so libsing-box.so libhev-socks5-tunnel.so libhev-tun2socks-jni.so libgojni.so libcloak.so; do
                 if ! echo "$listing" | grep -q "lib/${abi}/${lib}"; then
                   echo "ERROR: ${out} missing lib/${abi}/${lib}"
                   exit 1
