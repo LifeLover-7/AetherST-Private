@@ -302,7 +302,7 @@ compose.desktop {
         nativeDistributions {
             targetFormats(org.jetbrains.compose.desktop.application.dsl.TargetFormat.Msi, org.jetbrains.compose.desktop.application.dsl.TargetFormat.Exe)
             packageName = "AetherST-Tunnel"
-            packageVersion = "2.5.3"
+            packageVersion = "2.5.4"
             vendor = "AetherST"
             description = "AetherST secure proxy and VPN client"
 
