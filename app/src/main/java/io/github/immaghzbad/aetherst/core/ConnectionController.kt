@@ -1334,7 +1334,9 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
                 val coreStatus = runner.connectionStatus.value
                 if (coreStatus == ConnectionStatus.ERROR) throw IllegalStateException("Core reported error during startup")
                 if (coreStatus == ConnectionStatus.STOPPED) throw IllegalStateException("Core stopped unexpectedly during startup")
-                if (probeSocksReady("127.0.0.1", proxyPort) || isPortListening("127.0.0.1", proxyPort)) return@withTimeoutOrNull true
+                // A listening TCP port is not proof that the upstream tunnel can carry traffic.
+                // Require a successful SOCKS5 CONNECT probe before Layer-2/TUN startup.
+                if (probeSocksReady("127.0.0.1", proxyPort)) return@withTimeoutOrNull true
                 delay(250.milliseconds)
             }
             false
