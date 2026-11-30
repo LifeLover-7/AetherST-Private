@@ -70,18 +70,18 @@ jobs:
         run: |
           ./gradlew :composeApp:packageReleaseDistributionForCurrentOS -PskipAndroid=true --no-daemon --console=plain
 
-      - name: Verify HEV 2.20.0 Windows runtime
+      - name: Verify HEV snapshot Windows runtime
         shell: pwsh
         run: |
           $exe = "composeApp/src/desktopMain/resources/bin/hev-socks5-tunnel.exe"
           $marker = "composeApp/src/desktopMain/resources/bin/hev-socks5-tunnel.version"
           $wintun = "composeApp/src/desktopMain/resources/bin/wintun.dll"
-          if (!(Test-Path $exe) -or !(Test-Path $marker) -or !(Test-Path $wintun)) { throw "HEV 2.20.0 runtime, matching Wintun DLL, or version marker is missing" }
+          if (!(Test-Path $exe) -or !(Test-Path $marker) -or !(Test-Path $wintun)) { throw "HEV snapshot runtime, matching Wintun DLL, or version marker is missing" }
           if ((Get-Item $wintun).Length -le 100000) { throw "The bundled Wintun DLL is invalid" }
-          if ((Get-Content $marker -Raw).Trim() -ne "2.20.0") { throw "Unexpected HEV version marker" }
+          if ((Get-Content $marker -Raw).Trim() -ne "2.20.0-snap+2d5b099") { throw "Unexpected HEV version marker" }
           $versionOutput = (& $exe --version 2>&1 | Out-String)
           Write-Output $versionOutput
-          if ($versionOutput -notmatch "Version:\s+2\.20\.0") { throw "HEV executable does not report version 2.20.0" }
+          if ($versionOutput -notmatch "Version:\s+2\.20\.0") { throw "HEV executable does not report the pinned snapshot commit" }
 
       - name: Stop Gradle Daemon
         if: always()
