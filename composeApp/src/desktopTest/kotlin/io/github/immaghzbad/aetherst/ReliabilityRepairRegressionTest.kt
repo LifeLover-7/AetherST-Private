@@ -575,6 +575,11 @@ class ReliabilityRepairRegressionTest {
         assertEquals(12_000L, LayeredHealthMonitor.computeStatsPollIntervalMs(20))
         assertEquals(1_000L, LayeredHealthMonitor.computeStatsPollIntervalMs(20, 1_000L))
         assertEquals(1L, LayeredHealthMonitor.computeStatsPollIntervalMs(0, 0L))
+
+        assertTrue(LayeredHealthMonitor.shouldPublishTrafficSnapshot(null, 0L to 0L, false))
+        assertTrue(LayeredHealthMonitor.shouldPublishTrafficSnapshot(100L to 200L, 100L to 200L, false))
+        assertFalse(LayeredHealthMonitor.shouldPublishTrafficSnapshot(100L to 200L, 100L to 200L, true))
+        assertTrue(LayeredHealthMonitor.shouldPublishTrafficSnapshot(100L to 200L, 150L to 240L, true))
     }
 
     @Test
