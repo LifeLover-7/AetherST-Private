@@ -3,6 +3,7 @@ import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URI
 import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
 import java.util.zip.ZipInputStream
 import org.gradle.language.jvm.tasks.ProcessResources
 
@@ -243,8 +244,74 @@ val prepareHevWindowsRuntime = tasks.register("prepareHevWindowsRuntime") {
     }
 }
 
+val preparePsiphonWindowsRuntime = tasks.register("preparePsiphonWindowsRuntime") {
+    group = "build setup"
+    description = "Download and verify the latest official Psiphon Windows tunnel-core binary"
+    val binDir = project.file("src/desktopMain/resources/bin")
+    val exe = File(binDir, "psiphon-tunnel-core.exe")
+    val markerFile = File(binDir, "psiphon.version")
+    val version = "2.0.43+97c7eb11de"
+    val sourceCommit = "ef9ab04f41a2a127976e02ea5f70a813b9ae1446"
+    val expectedGitBlob = "d5c30f74b02cf74bb2991c0e1dd8950430108aef"
+    onlyIf { isWindowsHost }
+    inputs.property("psiphonCoreVersion", version)
+    outputs.files(exe, markerFile)
+    doLast {
+        fun gitBlobSha1(file: File): String {
+            val digest = MessageDigest.getInstance("SHA-1")
+            digest.update(("blob " + file.length() + "\u0000").toByteArray(Charsets.UTF_8))
+            file.inputStream().use { input ->
+                val buffer = ByteArray(65536)
+                while (true) {
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    digest.update(buffer, 0, count)
+                }
+            }
+            return digest.digest().joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
+        }
+        val current = exe.isFile && exe.length() == 28225536L &&
+            markerFile.isFile && markerFile.readText().trim() == version &&
+            gitBlobSha1(exe) == expectedGitBlob
+        if (current) {
+            println("Psiphon Windows core " + version + " already verified")
+        } else {
+            binDir.mkdirs()
+            val temp = File(binDir, "psiphon-tunnel-core.exe.tmp")
+            temp.delete()
+            try {
+                val url = URI("https://raw.githubusercontent.com/Psiphon-Labs/psiphon-tunnel-core-binaries/" + sourceCommit + "/windows/psiphon-tunnel-core-i686.exe").toURL()
+                val connection = (url.openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 20000
+                    readTimeout = 180000
+                    instanceFollowRedirects = true
+                }
+                try {
+                    connection.inputStream.use { input -> temp.outputStream().use { output -> input.copyTo(output) } }
+                } finally {
+                    connection.disconnect()
+                }
+                if (temp.length() != 28225536L || gitBlobSha1(temp) != expectedGitBlob) {
+                    throw IOException("Official Psiphon Windows binary Git blob verification failed")
+                }
+                if (temp.inputStream().use { it.read() != 0x4d || it.read() != 0x5a }) {
+                    throw IOException("Official Psiphon Windows binary is not a valid PE executable")
+                }
+                if (!temp.renameTo(exe)) throw IOException("Could not install official Psiphon Windows core")
+                markerFile.writeText(version)
+                println("Installed official Psiphon Windows core " + version + " (32-bit compatibility binary)")
+            } catch (e: Exception) {
+                temp.delete()
+                exe.delete()
+                markerFile.delete()
+                throw GradleException("Psiphon Windows runtime update failed: " + e.message, e)
+            }
+        }
+    }
+}
+
 val prepareDesktopAppResources = tasks.register<Sync>("prepareDesktopAppResources") {
-    dependsOn(buildCloakWindows, prepareHevWindowsRuntime)
+    dependsOn(buildCloakWindows, prepareHevWindowsRuntime, preparePsiphonWindowsRuntime)
     description = "Stage required Windows runtime binaries, DLLs, and routing SRS files for Compose Desktop distribution"
     into(preparedDesktopAppResourcesDir)
     from(desktopBinSourceDir) {
@@ -253,6 +320,7 @@ val prepareDesktopAppResources = tasks.register<Sync>("prepareDesktopAppResource
             "sing-box.exe",
             "hev-socks5-tunnel.exe",
             "psiphon-tunnel-core.exe",
+            "psiphon.version",
             "wintun.dll",
             "cloak.exe",
             "sing-box.version",
