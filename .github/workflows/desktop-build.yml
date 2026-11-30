@@ -91,7 +91,7 @@ jobs:
       - name: Upload EXE Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: AetherST-Tunnel-2.5.3-Windows-EXE
+          name: AetherST-Tunnel-2.5.4-Windows-EXE
           path: composeApp/build/compose/binaries/main-release/exe/*.exe
           if-no-files-found: error
           retention-days: 14
@@ -99,7 +99,7 @@ jobs:
       - name: Upload MSI Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: AetherST-Tunnel-2.5.3-Windows-MSI
+          name: AetherST-Tunnel-2.5.4-Windows-MSI
           path: composeApp/build/compose/binaries/main-release/msi/*.msi
           if-no-files-found: error
           retention-days: 14
