@@ -770,6 +770,9 @@ actual object ConnectionController {
                 var tick = 0
                 var lastObservedRx = _sessionTraffic.value.downloadedBytes
                 var lastObservedTx = _sessionTraffic.value.uploadedBytes
+                var lastTrafficProgressElapsedMs = System.nanoTime() / 1_000_000L
+                var lastEndToEndProbeElapsedMs = 0L
+                var lastEndToEndProbeSucceeded = true
                 var exitRecoveriesInWindow = 0
                 var routerRecoveriesInWindow = 0
                 while (isActive && !isUserInitiatedStop && activeAttemptId.get() == attemptId) {
@@ -784,12 +787,22 @@ actual object ConnectionController {
                         val routerAlive = DesktopRoutingManager.isActive() && probePort("127.0.0.1", userSocksPort)
                         val tunAlive = effectiveConfig.connectionMode != ConnectionMode.TUNNEL || TunHelper.isActive()
                         val exitRequired = effectiveConfig.exitNodeMode != ExitNodeMode.DIRECT || isPsiphonActive
+                        val snapTraffic = _sessionTraffic.value
+                        val trafficAdvanced = snapTraffic.downloadedBytes > lastObservedRx ||
+                            snapTraffic.uploadedBytes > lastObservedTx
+                        lastObservedRx = snapTraffic.downloadedBytes
+                        lastObservedTx = snapTraffic.uploadedBytes
+                        val nowElapsedMs = System.nanoTime() / 1_000_000L
+                        if (trafficAdvanced) lastTrafficProgressElapsedMs = nowElapsedMs
+                        val wgDataPlaneProbeDue =
+                            LayeredHealthMonitor.shouldRunDesktopWireGuardDataPlaneProbe(tick)
+
                         val exitAlive = when {
                             effectiveConfig.exitNodeMode == ExitNodeMode.PSIPHON_POOL || isPsiphonActive ->
                                 PsiphonController.isConnected() && probePort("127.0.0.1", PsiphonController.getPort())
                             effectiveConfig.exitNodeMode == ExitNodeMode.CUSTOM_WG -> {
                                 val wg = wgExitTunnel
-                                wg?.isHealthy() == true && (tick % 5 != 0 || wg.verifyDataPlane(3000))
+                                wg?.isHealthy() == true && (!wgDataPlaneProbeDue || wg.verifyDataPlane(3000))
                             }
                             effectiveConfig.exitNodeMode == ExitNodeMode.FIREFOX_VPN ->
                                 firefoxVpnTunnel?.isHealthy() == true
@@ -797,16 +810,24 @@ actual object ConnectionController {
                                 customSocksRelay?.isRunning() == true
                             else -> true
                         }
-                        val snapTraffic = _sessionTraffic.value
-                        val trafficAdvanced = snapTraffic.downloadedBytes > lastObservedRx ||
-                            snapTraffic.uploadedBytes > lastObservedTx
-                        lastObservedRx = snapTraffic.downloadedBytes
-                        lastObservedTx = snapTraffic.uploadedBytes
-
                         val e2eOk = if (coreAlive && routerAlive && tunAlive && exitAlive) {
-                            // Only run periodic data-plane check when session is idle (~20s) without tearing down healthy idle peers
-                            if (!trafficAdvanced && tick % 5 == 0) {
+                            // Avoid running the full router probe alongside a WG probe. Check healthy
+                            // idle paths once per minute; after a miss, retry after 8 seconds so the
+                            // existing soft-reprobe/escalation policy remains responsive.
+                            val e2eProbeIntervalMs = if (lastEndToEndProbeSucceeded) 60_000L else 8_000L
+                            val shouldProbeEndToEnd =
+                                !(effectiveConfig.exitNodeMode == ExitNodeMode.CUSTOM_WG && wgDataPlaneProbeDue) &&
+                                    LayeredHealthMonitor.shouldRunDesktopIdleE2eProbe(
+                                        nowElapsedMs = nowElapsedMs,
+                                        lastTrafficElapsedMs = lastTrafficProgressElapsedMs,
+                                        lastProbeElapsedMs = lastEndToEndProbeElapsedMs,
+                                        minIdleMs = 60_000L,
+                                        minProbeIntervalMs = e2eProbeIntervalMs
+                                    )
+                            if (shouldProbeEndToEnd) {
+                                lastEndToEndProbeElapsedMs = nowElapsedMs
                                 verifyEndToEndConnectivity("127.0.0.1", userSocksPort, timeoutMs = 4500L)
+                                    .also { lastEndToEndProbeSucceeded = it }
                             } else {
                                 true
                             }
