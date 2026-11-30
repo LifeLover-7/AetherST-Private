@@ -262,6 +262,7 @@ run {
           throw IOException("The verified HEV 2.20.0 Windows archive did not contain a valid Wintun DLL")
         }
         if (!hevTempExe.renameTo(hevExe)) throw IOException("Could not install HEV 2.20.0 Windows executable")
+        hevWintunDll.delete()
         if (!hevTempWintun.renameTo(hevWintunDll)) throw IOException("Could not install matching Wintun DLL")
         hevVersionMarker.writeText(hevVersion)
         println("Installed HEV $hevVersion Windows x64 and matching Wintun (" + hevExe.length() + " bytes)")
