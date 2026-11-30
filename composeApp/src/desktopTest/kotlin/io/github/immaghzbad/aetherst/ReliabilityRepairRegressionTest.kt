@@ -324,12 +324,40 @@ class ReliabilityRepairRegressionTest {
         assertTrue(LayeredHealthMonitor.computeWgStaleSecs(keepaliveEnabled = true, keepaliveSecs = 5) >= 45)
         assertEquals(90, LayeredHealthMonitor.computeWgStaleSecs(keepaliveEnabled = false, keepaliveSecs = 0))
 
+        // Old TX/RX timestamps during an idle session must not mark the bridge dead.
+        assertFalse(LayeredHealthMonitor.isUdpRelayStalled(200_000L, 100_000L, 50_000L, 100L, 90L))
+        // Recent outbound activity with no peer reply for >45s is a real stall.
+        assertTrue(LayeredHealthMonitor.isUdpRelayStalled(200_000L, 195_000L, 150_000L, 100L, 90L))
+        // Recent replies, no RX history, stale TX, or too few TX packets must not be classified as a stall.
+        assertFalse(LayeredHealthMonitor.isUdpRelayStalled(200_000L, 195_000L, 190_000L, 100L, 90L))
+        assertFalse(LayeredHealthMonitor.isUdpRelayStalled(200_000L, 195_000L, 0L, 100L, 0L))
+        assertFalse(LayeredHealthMonitor.isUdpRelayStalled(200_000L, 150_000L, 100_000L, 100L, 90L))
+        assertFalse(LayeredHealthMonitor.isUdpRelayStalled(200_000L, 195_000L, 150_000L, 5L, 90L))
+
         // Exponential backoff increases monotonically and stays bounded
         val b1 = LayeredHealthMonitor.computeBackoffMs(1, 0.0)
         val b2 = LayeredHealthMonitor.computeBackoffMs(2, 0.0)
         val b4 = LayeredHealthMonitor.computeBackoffMs(4, 0.0)
         assertTrue(b1 == 1200L && b2 == 2400L && b4 == 9600L)
         assertTrue(LayeredHealthMonitor.computeBackoffMs(10, 1.0) <= 18_750L)
+    }
+
+    @Test
+    fun firefoxGuardianFailureDiagnosticsAreActionableAndNeverExposeResponseBodies() {
+        assertTrue(FirefoxVpnExitTunnel.describeGuardianHttpFailure(403).contains("HTTP 403"))
+        assertTrue(FirefoxVpnExitTunnel.describeGuardianHttpFailure(429).contains("rate-limited"))
+        assertTrue(FirefoxVpnExitTunnel.describeGuardianHttpFailure(503).contains("service error"))
+
+        val secret = "SENSITIVE_RESPONSE_TOKEN_SHOULD_NOT_APPEAR"
+        val summary = FirefoxVpnExitTunnel.summarizeProxyPassFailure(
+            "Guardian ProxyPass", IllegalStateException("Guardian request failed (HTTP 403: $secret)")
+        )
+        assertTrue(summary.contains("HTTP 403"))
+        assertFalse(summary.contains(secret))
+        val timeout = FirefoxVpnExitTunnel.summarizeProxyPassFailure(
+            "Guardian ProxyPass", java.net.SocketTimeoutException("request timed out")
+        )
+        assertTrue(timeout.contains("timed out"))
     }
 
     @Test

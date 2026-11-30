@@ -80,19 +80,19 @@ jobs:
 
       - name: Upload EXE Artifact
         uses: actions/upload-artifact@v4
-        continue-on-error: true
         with:
-          name: AetherST-Tunnel-2.5.2-Windows-EXE
+          name: AetherST-Tunnel-2.5.3-Windows-EXE
           path: composeApp/build/compose/binaries/main-release/exe/*.exe
-          retention-days: 3
+          if-no-files-found: error
+          retention-days: 14
 
       - name: Upload MSI Artifact
         uses: actions/upload-artifact@v4
-        continue-on-error: true
         with:
-          name: AetherST-Tunnel-2.5.2-Windows-MSI
+          name: AetherST-Tunnel-2.5.3-Windows-MSI
           path: composeApp/build/compose/binaries/main-release/msi/*.msi
-          retention-days: 3
+          if-no-files-found: error
+          retention-days: 14
 
       - name: Attach Windows Binaries to GitHub Release (on tag)
         if: startsWith(github.ref, 'refs/tags/')
@@ -101,4 +101,3 @@ jobs:
           files: |
             composeApp/build/compose/binaries/main-release/exe/*.exe
             composeApp/build/compose/binaries/main-release/msi/*.msi
-        continue-on-error: true

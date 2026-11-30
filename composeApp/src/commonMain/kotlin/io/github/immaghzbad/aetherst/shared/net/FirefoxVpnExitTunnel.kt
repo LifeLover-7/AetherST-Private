@@ -145,14 +145,26 @@ class FirefoxVpnExitTunnel(
         return try {
             // [Step 1] Mint a fresh 10-minute Guardian ProxyPass JWT through Aether's Layer-1 SOCKS5 proxy
             LogRepository.i("[FirefoxVpn] [1/10] Minting Guardian ProxyPass JWT via Layer-1 SOCKS5 $primarySocksHost:$primarySocksPort...", "FirefoxVpn")
-            val proxyPass = resolveLiveProxyPassJwt(cleanToken, primarySocksHost, primarySocksPort)
+            val proxyPass = resolveLiveProxyPassJwt(
+                rawTokenOrBundle = cleanToken,
+                socksHost = primarySocksHost,
+                socksPort = primarySocksPort,
+                diagnosticSink = { diagnostic -> lastErrorMessage = diagnostic }
+            )
             if (!isRunning.get()) {
                 lastErrorMessage = "Firefox VPN startup cancelled by user"
                 stopInternal()
                 return false
             }
             if (proxyPass.isNullOrBlank()) {
-                lastErrorMessage = "Failed to obtain Mozilla Guardian ProxyPass JWT (check Firefox Account VPN entitlement or region)"
+                val diagnostic = lastErrorMessage?.takeIf {
+                    it.startsWith("Guardian ProxyPass") || it.startsWith("Firefox Account OAuth")
+                }
+                lastErrorMessage = if (diagnostic != null) {
+                    "Failed to obtain Mozilla Guardian ProxyPass JWT: $diagnostic"
+                } else {
+                    "Failed to obtain Mozilla Guardian ProxyPass JWT (check Firefox Account VPN entitlement or region)"
+                }
                 LogRepository.e("[FirefoxVpn] [1/10] FAILED: $lastErrorMessage", "FirefoxVpn")
                 stopInternal()
                 return false
@@ -2268,7 +2280,8 @@ class FirefoxVpnExitTunnel(
             rawTokenOrBundle: String,
             socksHost: String = "127.0.0.1",
             socksPort: Int = 2020,
-            forceRefresh: Boolean = false
+            forceRefresh: Boolean = false,
+            diagnosticSink: ((String) -> Unit)? = null
         ): String? {
             val trimmed = rawTokenOrBundle.trim()
                 .removePrefix("Guardian-Proxy-Pass ")
@@ -2279,6 +2292,7 @@ class FirefoxVpnExitTunnel(
             var sessionTokenHex: String? = null
             var oauthAccessToken: String? = null
             var cachedJwt: String? = null
+            var lastFailure: String? = null
 
             when {
                 trimmed.startsWith("fxa:", ignoreCase = true) -> {
@@ -2311,7 +2325,9 @@ class FirefoxVpnExitTunnel(
 
             val currentOAuth = oauthAccessToken
             if (!currentOAuth.isNullOrBlank()) {
-                val jwt = runCatching { requestGuardianProxyPass(client, currentOAuth) }.getOrNull()
+                val jwt = runCatching { requestGuardianProxyPass(client, currentOAuth) }
+                    .onFailure { lastFailure = summarizeProxyPassFailure("Guardian ProxyPass", it) }
+                    .getOrNull()
                 if (!jwt.isNullOrBlank()) {
                     jwtClockPolicy.calibrateFromJwtIfDrifted(jwt)
                     return jwt
@@ -2320,9 +2336,13 @@ class FirefoxVpnExitTunnel(
 
             val currentSession = sessionTokenHex
             if (!currentSession.isNullOrBlank()) {
-                val mintedOAuth = runCatching { exchangeSessionTokenForOAuth(client, currentSession) }.getOrNull()
+                val mintedOAuth = runCatching { exchangeSessionTokenForOAuth(client, currentSession) }
+                    .onFailure { lastFailure = summarizeProxyPassFailure("Firefox Account OAuth", it) }
+                    .getOrNull()
                 if (!mintedOAuth.isNullOrBlank()) {
-                    val jwt = runCatching { requestGuardianProxyPass(client, mintedOAuth) }.getOrNull()
+                    val jwt = runCatching { requestGuardianProxyPass(client, mintedOAuth) }
+                        .onFailure { lastFailure = summarizeProxyPassFailure("Guardian ProxyPass", it) }
+                        .getOrNull()
                     if (!jwt.isNullOrBlank()) {
                         jwtClockPolicy.calibrateFromJwtIfDrifted(jwt)
                         return jwt
@@ -2330,7 +2350,49 @@ class FirefoxVpnExitTunnel(
                 }
             }
 
-            return cachedJwt?.takeIf { isJwtFresh(it, 10) }
+            val brieflyUsableCachedJwt = cachedJwt?.takeIf { isJwtFresh(it, 10) }
+            if (brieflyUsableCachedJwt != null) return brieflyUsableCachedJwt
+
+            val diagnostic = lastFailure ?: "Firefox Account credential bundle contains no usable session/OAuth credential"
+            diagnosticSink?.invoke(diagnostic)
+            LogRepository.e("[FirefoxVpn] ProxyPass acquisition failed: $diagnostic", "FirefoxVpn")
+            return null
+        }
+
+        internal fun summarizeProxyPassFailure(stage: String, error: Throwable): String {
+            val status = Regex("""(?i)\\bHTTP\\s+(\\d{3})\\b""")
+                .find(error.message.orEmpty())?.groupValues?.getOrNull(1)?.toIntOrNull()
+            if (status != null) {
+                if (stage == "Guardian ProxyPass") return describeGuardianHttpFailure(status)
+                val summary = when (status) {
+                    401, 403 -> "rejected the saved Firefox Account session (HTTP $status)"
+                    429 -> "was rate limited (HTTP 429)"
+                    in 500..599 -> "service error (HTTP $status)"
+                    else -> "request failed (HTTP $status)"
+                }
+                return "$stage $summary"
+            }
+            val cause = generateSequence(error) { it.cause }.firstOrNull {
+                it is java.net.SocketTimeoutException || it is java.net.UnknownHostException ||
+                    it is java.net.ConnectException || it is javax.net.ssl.SSLException || it is java.io.IOException
+            } ?: error
+            val reason = when (cause) {
+                is java.net.SocketTimeoutException -> "timed out"
+                is java.net.UnknownHostException -> "DNS lookup failed"
+                is java.net.ConnectException -> "connection could not be established"
+                is javax.net.ssl.SSLException -> "TLS certificate/handshake verification failed"
+                is java.io.IOException -> "network I/O failed"
+                else -> "request failed (" + cause.javaClass.simpleName + ")"
+            }
+            return "$stage $reason"
+        }
+
+        internal fun describeGuardianHttpFailure(status: Int): String = when (status) {
+            401, 403 -> "Guardian ProxyPass rejected the OAuth credential or account entitlement (HTTP $status)"
+            429 -> "Guardian ProxyPass rate-limited the request (HTTP 429)"
+            in 500..599 -> "Guardian ProxyPass service error (HTTP $status)"
+            in 200..299 -> "Guardian ProxyPass returned HTTP $status without a usable token"
+            else -> "Guardian ProxyPass request was rejected (HTTP $status)"
         }
 
         private val jwtClockPolicy = FirefoxJwtClockPolicy()
@@ -2711,7 +2773,8 @@ class FirefoxVpnExitTunnel(
             val activateUrl = "$GUARDIAN_API_BASE/api/v1/fpn/activate"
 
             var lastStatus = -1
-            var lastBody = ""
+            var activationStatus: Int? = null
+            var lastTransportFailure: Throwable? = null
 
             for (attempt in 1..2) {
                 val req = Request.Builder()
@@ -2726,15 +2789,15 @@ class FirefoxVpnExitTunnel(
                     client.newCall(req).execute().use { resp ->
                         jwtClockPolicy.calibrateFromHttpDate(resp.header("Date"))
                         lastStatus = resp.code
-                        lastBody = resp.body?.string().orEmpty()
+                        val responseBody = resp.body?.string().orEmpty()
                         if (resp.isSuccessful) {
-                            val obj = jsonParser.parseToJsonElement(lastBody).jsonObject
+                            val obj = jsonParser.parseToJsonElement(responseBody).jsonObject
                             obj["token"]?.jsonPrimitive?.content
                                 ?: obj["proxypass"]?.jsonPrimitive?.content
                                 ?: obj["proxy_pass"]?.jsonPrimitive?.content
                         } else null
                     }
-                }.getOrNull()
+                }.onFailure { lastTransportFailure = it }.getOrNull()
 
                 if (!jwt.isNullOrBlank()) {
                     jwtClockPolicy.calibrateFromJwtIfDrifted(jwt)
@@ -2742,7 +2805,7 @@ class FirefoxVpnExitTunnel(
                 }
 
                 if ((lastStatus == 401 || lastStatus == 403) && attempt == 1) {
-                    LogRepository.i("[FirefoxVpn] Guardian returned HTTP $lastStatus; activating Firefox VPN entitlement via POST /api/v1/fpn/activate...", "FirefoxVpn")
+                    LogRepository.i("[FirefoxVpn] Guardian returned HTTP $lastStatus; attempting entitlement activation...", "FirefoxVpn")
                     val actReq = Request.Builder()
                         .url(activateUrl)
                         .header("Authorization", "Bearer $fxaAccessToken")
@@ -2750,15 +2813,25 @@ class FirefoxVpnExitTunnel(
                         .header("Accept", "application/json")
                         .post("{}".toRequestBody(mediaJson))
                         .build()
-                    runCatching { client.newCall(actReq).execute().close() }
+                    val activation = runCatching {
+                        client.newCall(actReq).execute().use { it.code }
+                    }.onFailure { lastTransportFailure = it }.getOrNull()
+                    activationStatus = activation
                     continue
                 }
                 break
             }
 
-            throw IllegalStateException("Guardian /api/v1/fpn/token rejected request (HTTP $lastStatus: ${lastBody.take(120)})")
+            if (lastStatus in 100..599) {
+                val statusFailure = describeGuardianHttpFailure(lastStatus)
+                val activationDetail = activationStatus?.let { "; entitlement activation returned HTTP $it" }.orEmpty()
+                throw IllegalStateException(statusFailure + activationDetail, lastTransportFailure)
+            }
+            val safeFailure = lastTransportFailure?.let {
+                summarizeProxyPassFailure("Guardian ProxyPass", it)
+            } ?: "Guardian ProxyPass request failed before an HTTP response was received"
+            throw IllegalStateException(safeFailure, lastTransportFailure)
         }
-
         private class Socks5RemoteDnsSocket(
             private val socksHost: String,
             private val socksPort: Int

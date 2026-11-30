@@ -93,6 +93,27 @@ object LayeredHealthMonitor {
     }
 
     /**
+     * Detects a stalled SOCKS5 UDP relay only while outbound packets are still recent,
+     * but no reply has arrived for longer than the stale-response window. Both timestamps
+     * must come from a monotonic clock (for example System.nanoTime converted to ms).
+     */
+    fun isUdpRelayStalled(
+        nowElapsedMs: Long,
+        lastTxElapsedMs: Long,
+        lastRxElapsedMs: Long,
+        txPackets: Long,
+        rxPackets: Long,
+        activeTxWindowMs: Long = 30_000L,
+        staleRxAfterMs: Long = 45_000L
+    ): Boolean {
+        if (txPackets <= 5L || rxPackets <= 0L || lastTxElapsedMs <= 0L || lastRxElapsedMs <= 0L) return false
+        if (nowElapsedMs < lastTxElapsedMs || nowElapsedMs < lastRxElapsedMs) return false
+        val txAgeMs = nowElapsedMs - lastTxElapsedMs
+        val rxAgeMs = nowElapsedMs - lastRxElapsedMs
+        return txAgeMs <= activeTxWindowMs.coerceAtLeast(1L) && rxAgeMs > staleRxAfterMs.coerceAtLeast(1L)
+    }
+
+    /**
      * Computes bounded exponential backoff in milliseconds (`1.2s .. 15s`) plus deterministic-bounded jitter.
      */
     fun computeBackoffMs(attempt: Int, jitterUnit: Double): Long {
