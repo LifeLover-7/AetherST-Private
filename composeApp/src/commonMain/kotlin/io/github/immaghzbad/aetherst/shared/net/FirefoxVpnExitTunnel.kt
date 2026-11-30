@@ -2763,6 +2763,29 @@ class FirefoxVpnExitTunnel(
         }
 
         /**
+         * Mozilla IP Protection retries transient Guardian 5xx responses after 500ms.
+         * Keep retries bounded; authentication, quota, and certificate failures are not retried.
+         */
+        internal fun guardianRetryDelayMs(status: Int, attempt: Int): Long? =
+            if (attempt in 1 until 3 && status in 500..599) 500L else null
+
+        internal fun shouldRetryGuardianTransportFailure(error: Throwable?, attempt: Int): Boolean {
+            if (attempt !in 1 until 3 || error == null) return false
+            val causes = generateSequence(error) { it.cause }.toList()
+            if (causes.any { it is javax.net.ssl.SSLException }) return false
+            return causes.any { it is java.io.IOException }
+        }
+
+        private fun waitForGuardianRetry(delayMs: Long) {
+            try {
+                Thread.sleep(delayMs.coerceIn(1L, 500L))
+            } catch (interrupted: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw IllegalStateException("Guardian ProxyPass retry interrupted", interrupted)
+            }
+        }
+
+        /**
          * Mints the 10-minute Guardian ProxyPass JWT from `GET https://vpn.mozilla.org/api/v1/fpn/token`
          * using `User-Agent: MozillaVPN/2.35.0 (sys:linux; iap:true)` and auto-activating via
          * `POST https://vpn.mozilla.org/api/v1/fpn/activate` on HTTP 401/403.
@@ -2776,7 +2799,9 @@ class FirefoxVpnExitTunnel(
             var activationStatus: Int? = null
             var lastTransportFailure: Throwable? = null
 
-            for (attempt in 1..2) {
+            for (attempt in 1..3) {
+                lastStatus = -1
+                lastTransportFailure = null
                 val req = Request.Builder()
                     .url(tokenUrl)
                     .header("Authorization", "Bearer $fxaAccessToken")
@@ -2817,6 +2842,19 @@ class FirefoxVpnExitTunnel(
                         client.newCall(actReq).execute().use { it.code }
                     }.onFailure { lastTransportFailure = it }.getOrNull()
                     activationStatus = activation
+                    continue
+                }
+
+                val retryDelayMs = guardianRetryDelayMs(lastStatus, attempt)
+                    ?: if (lastStatus == -1 && shouldRetryGuardianTransportFailure(lastTransportFailure, attempt)) 500L else null
+                if (retryDelayMs != null) {
+                    val reason = if (lastStatus in 500..599) "HTTP $lastStatus" else "temporary network error"
+                    LogRepository.w(
+                        "[FirefoxVpn] Guardian ProxyPass " + reason + "; retrying (" +
+                            (attempt + 1) + "/3) after " + retryDelayMs + "ms",
+                        "FirefoxVpn"
+                    )
+                    waitForGuardianRetry(retryDelayMs)
                     continue
                 }
                 break
