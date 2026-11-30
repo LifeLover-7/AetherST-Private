@@ -754,8 +754,8 @@ class WireGuardExitTunnel(
                                 "[WgExit] Method 1A connected! ProtonVPN exit verified via Sing-box 1.14.4 Endpoint + 0.0.0.0:0 SOCKS5 UDP bridge ($endpointHost:$tryPort -> Exit IP: $verifiedExitIp)",
                                 "WgExit"
                             )
-                                                        LogRepository.i("[WgExit] Layer-2 startup completed via Method 1A in ${elapsedMs(startupStartedNs)}ms", "WgExit")
-return true
+                            LogRepository.i("[WgExit] Layer-2 startup completed via Method 1A in ${elapsedMs(startupStartedNs)}ms", "WgExit")
+                            return true
                         }
                         runCatching { bridge.close() }
                         socksUdpBridge = null
@@ -805,8 +805,8 @@ return true
                         "[WgExit] Method 1B connected! ProtonVPN exit verified via Sing-box 1.14.4 Endpoint detour ($endpointHost:$tryPort -> Exit IP: $verifiedExitIp)",
                         "WgExit"
                     )
-                                        LogRepository.i("[WgExit] Layer-2 startup completed via Method 1B in ${elapsedMs(startupStartedNs)}ms", "WgExit")
-return true
+                    LogRepository.i("[WgExit] Layer-2 startup completed via Method 1B in ${elapsedMs(startupStartedNs)}ms", "WgExit")
+                    return true
                 }
                 runCatching { normalizer.close() }
                 socksNormalizer = null
@@ -877,8 +877,8 @@ return true
                             "[WgExit] Method 2 connected! ProtonVPN exit verified via native Aether --upstream chain ($endpointHost:$tryPort -> Exit IP: $verifiedExitIp)",
                             "WgExit"
                         )
-                                                LogRepository.i("[WgExit] Layer-2 startup completed via Method 2 in ${elapsedMs(startupStartedNs)}ms", "WgExit")
-return true
+                        LogRepository.i("[WgExit] Layer-2 startup completed via Method 2 in ${elapsedMs(startupStartedNs)}ms", "WgExit")
+                        return true
                     }
                 }
             }
@@ -937,8 +937,8 @@ return true
                             "[WgExit] Method 3 connected! ProtonVPN exit verified via Sing-box 1.14.4 Dual-Endpoint Wire-to-Wire chain ($endpointHost:$tryPort -> Exit IP: $verifiedExitIp)",
                             "WgExit"
                         )
-                                                LogRepository.i("[WgExit] Layer-2 startup completed via Method 3 in ${elapsedMs(startupStartedNs)}ms", "WgExit")
-return true
+                        LogRepository.i("[WgExit] Layer-2 startup completed via Method 3 in ${elapsedMs(startupStartedNs)}ms", "WgExit")
+                        return true
                     }
                 }
             }
