@@ -3,6 +3,7 @@ package io.github.immaghzbad.aetherst.shared.data
 import io.github.immaghzbad.aetherst.platform.isDesktop
 import io.github.immaghzbad.aetherst.shared.core.NetworkClient
 import io.github.immaghzbad.aetherst.shared.model.IpInfoProvider
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -28,7 +29,9 @@ object IpInfoRepository {
 
     private val json = Json { ignoreUnknownKeys = true }
     private val jobMutex = kotlinx.coroutines.sync.Mutex()
-    private var activeFetchJob: kotlinx.coroutines.Job? = null
+    @Volatile private var activeFetchJob: kotlinx.coroutines.Job? = null
+    @Volatile private var activeFetchKey: String? = null
+    private val fetchResetGeneration = java.util.concurrent.atomic.AtomicLong(0)
     private val probeTimeoutMs: Long get() = if (isDesktop) 3500L else 8000L
 
     data class ExitCountry(val ip: String, val countryCode: String, val source: String)
@@ -111,70 +114,77 @@ object IpInfoRepository {
     }
 
     suspend fun fetchIpInfo(socksHost: String = "127.0.0.1", socksPort: Int = 2020, useProxy: Boolean = true, provider: IpInfoProvider = IpInfoProvider.AUTO) {
-        val oldJob = jobMutex.withLock {
-            val job = activeFetchJob
-            activeFetchJob = null
-            job
-        }
-        oldJob?.cancel()
+        val fetchKey = socksHost + "|" + socksPort + "|" + useProxy + "|" + provider.name + "|" + fetchResetGeneration.get()
 
         coroutineScope {
-            val currentJob = launch {
-                _ipInfo.value = _ipInfo.value.copy(isLoading = true, error = null)
-                withContext(Dispatchers.Default) {
-                    if (!useProxy) {
-                        LogRepository.i("Querying public IP (direct)...", "IpWhois")
-                        val rawResult = fetchParallelDirect(provider)
-                        val result = enrichCountryIfMissing(rawResult)
-                        if (result != null) {
-                            _ipInfo.value = result
-                            LogRepository.i("Direct IP: ${result.ip} (${result.country})", "IpWhois")
-                            return@withContext
+            // Several lifecycle/UI observers can request the same exit-IP refresh at once.
+            // Share the in-flight lookup for an identical target instead of cancelling it and
+            // launching another parallel wave of public-IP providers.
+            val selectedJob = jobMutex.withLock {
+                val runningJob = activeFetchJob
+                if (runningJob?.isActive == true && activeFetchKey == fetchKey) {
+                    runningJob
+                } else {
+                    runningJob?.cancel()
+                    val createdJob = launch(start = CoroutineStart.LAZY) {
+                        _ipInfo.value = _ipInfo.value.copy(isLoading = true, error = null)
+                        withContext(Dispatchers.Default) {
+                            if (!useProxy) {
+                                LogRepository.i("Querying public IP (direct)...", "IpWhois")
+                                val rawResult = fetchParallelDirect(provider)
+                                val result = enrichCountryIfMissing(rawResult)
+                                if (result != null) {
+                                    _ipInfo.value = result
+                                    LogRepository.i("Direct IP: \${result.ip} (\${result.country})", "IpWhois")
+                                    return@withContext
+                                }
+                            } else {
+                                val maxAttempts = if (isDesktop) 2 else 4
+                                for (attempt in 1..maxAttempts) {
+                                    if (!isActive || !isProxyPortReachable(socksHost, socksPort)) {
+                                        LogRepository.i("Aborting proxy IP lookup because $socksHost:$socksPort is no longer listening", "IpWhois")
+                                        break
+                                    }
+                                    LogRepository.i("Querying public IP via tunnel ($socksHost:$socksPort) attempt $attempt/$maxAttempts...", "IpWhois")
+                                    val rawResult = fetchParallelViaProxy(socksHost, socksPort, provider)
+                                    val result = enrichCountryIfMissing(rawResult, socksHost, socksPort)
+                                    if (result != null && result.ip.isNotEmpty()) {
+                                        _ipInfo.value = result.copy(isLoading = false, error = null)
+                                        LogRepository.i("Tunnel IP: \${result.ip} (\${result.country}) [\${result.countryCode}]", "IpWhois")
+                                        return@withContext
+                                    }
+                                    if (attempt < maxAttempts) {
+                                        delay(450.milliseconds)
+                                    }
+                                }
+                                LogRepository.w("SOCKS proxy lookup stopped without response.", "IpWhois")
+                            }
+                            LogRepository.w("\${if (useProxy) "SOCKS proxy" else "Direct"} IP lookup failed after all attempts.", "IpWhois")
+                            val prev = _ipInfo.value
+                            if (prev.ip.isNotEmpty()) {
+                                _ipInfo.value = prev.copy(isLoading = false, error = null)
+                            } else {
+                                _ipInfo.value = prev.copy(
+                                    isLoading = false,
+                                    error = if (useProxy) "Proxy Lookup Failed" else "Direct Lookup Failed"
+                                )
+                            }
                         }
-                    } else {
-                        val maxAttempts = if (isDesktop) 2 else 4
-                        for (attempt in 1..maxAttempts) {
-                            if (!isActive || !isProxyPortReachable(socksHost, socksPort)) {
-                                LogRepository.i("Aborting proxy IP lookup because $socksHost:$socksPort is no longer listening", "IpWhois")
-                                break
-                            }
-                            LogRepository.i("Querying public IP via tunnel ($socksHost:$socksPort) attempt $attempt/$maxAttempts...", "IpWhois")
-                            val rawResult = fetchParallelViaProxy(socksHost, socksPort, provider)
-                            val result = enrichCountryIfMissing(rawResult, socksHost, socksPort)
-                            if (result != null && result.ip.isNotEmpty()) {
-                                _ipInfo.value = result.copy(isLoading = false, error = null)
-                                LogRepository.i("Tunnel IP: ${result.ip} (${result.country}) [${result.countryCode}]", "IpWhois")
-                                return@withContext
-                            }
-                            if (attempt < maxAttempts) {
-                                delay(450.milliseconds)
-                            }
-                        }
-                        LogRepository.w("SOCKS proxy lookup stopped without response.", "IpWhois")
                     }
-                    LogRepository.w("${if (useProxy) "SOCKS proxy" else "Direct"} IP lookup failed after all attempts.", "IpWhois")
-                    val prev = _ipInfo.value
-                    if (prev.ip.isNotEmpty()) {
-                        _ipInfo.value = prev.copy(isLoading = false, error = null)
-                    } else {
-                        _ipInfo.value = prev.copy(
-                            isLoading = false,
-                            error = if (useProxy) "Proxy Lookup Failed" else "Direct Lookup Failed"
-                        )
-                    }
+                    activeFetchJob = createdJob
+                    activeFetchKey = fetchKey
+                    createdJob.start()
+                    createdJob
                 }
             }
 
-            jobMutex.withLock {
-                activeFetchJob = currentJob
-            }
-
             try {
-                currentJob.join()
+                selectedJob.join()
             } finally {
                 jobMutex.withLock {
-                    if (activeFetchJob === currentJob) {
+                    if (activeFetchJob === selectedJob) {
                         activeFetchJob = null
+                        activeFetchKey = null
                     }
                 }
             }
@@ -855,7 +865,13 @@ object IpInfoRepository {
         LogRepository.i("Instant exit location updated: ${ip.trim()} ($upperCountry - $displayCountry)", "IpWhois")
     }
 
-    fun reset() { _ipInfo.value = IpInfo() }
+    fun reset() {
+        fetchResetGeneration.incrementAndGet()
+        activeFetchJob?.cancel()
+        activeFetchJob = null
+        activeFetchKey = null
+        _ipInfo.value = IpInfo()
+    }
 
     private fun getFlagEmoji(countryCode: String): String {
         if (countryCode.length != 2) return "\uD83C\uDF10"
