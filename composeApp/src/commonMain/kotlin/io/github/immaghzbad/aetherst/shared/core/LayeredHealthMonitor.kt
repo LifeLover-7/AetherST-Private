@@ -80,6 +80,17 @@ object LayeredHealthMonitor {
     }
 
     /**
+     * Avoid re-publishing unchanged Android traffic counters to Compose. After activity
+     * becomes idle, allow exactly one unchanged sample so instantaneous throughput is
+     * reset to zero, then suppress identical snapshots until counters advance again.
+     */
+    fun shouldPublishTrafficSnapshot(
+        previousCounters: Pair<Long, Long>?,
+        currentCounters: Pair<Long, Long>,
+        idleZeroSnapshotPublished: Boolean
+    ): Boolean = previousCounters != currentCounters || !idleZeroSnapshotPublished
+
+    /**
      * Adaptive Android traffic-stat polling: retain a responsive interval under traffic,
      * back off when counters stay unchanged, and never sleep beyond the next health check.
      */
