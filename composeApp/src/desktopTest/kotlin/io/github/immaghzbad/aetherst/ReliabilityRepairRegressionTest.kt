@@ -381,7 +381,7 @@ class ReliabilityRepairRegressionTest {
         )
         assertTrue(exhausted?.quotaExhausted == true)
         assertNull(exhausted?.quotaLimitBytes)
-        assertNull(exhausted?.quotaRemainingBytes?.takeIf { it < 0L })
+        assertEquals(0L, exhausted?.quotaRemainingBytes)
     }
 
     @Test
