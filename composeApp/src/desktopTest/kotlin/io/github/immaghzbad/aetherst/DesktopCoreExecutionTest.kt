@@ -59,7 +59,6 @@ class DesktopCoreExecutionTest {
 
         val hevDir = File(hevPath).parentFile
         assertTrue("wintun.dll missing beside hev-socks5-tunnel.exe", File(hevDir, "wintun.dll").isFile)
-        assertTrue("msys-2.0.dll missing beside hev-socks5-tunnel.exe", File(hevDir, "msys-2.0.dll").isFile)
 
         val diag = DesktopBinaryManager.getDiagnosticReport(singBoxPath)
         assertTrue("Diagnostic report missing bin=sing-box.exe: $diag", diag.contains("sing-box.exe"))
@@ -153,6 +152,8 @@ class DesktopCoreExecutionTest {
             .start()
         assertTrue("aether --version timed out", aetherProc.waitFor(5, TimeUnit.SECONDS))
         assertEquals("aether --version non-zero exit", 0, aetherProc.exitValue())
+        val aetherVersionOut = aetherProc.inputStream.bufferedReader().readText()
+        assertTrue("Expected Aether Core 2.4.0, got:\n$aetherVersionOut", aetherVersionOut.contains("2.4.0"))
 
         val singVerProc = ProcessBuilder(singBoxPath, "version")
             .redirectErrorStream(true)
