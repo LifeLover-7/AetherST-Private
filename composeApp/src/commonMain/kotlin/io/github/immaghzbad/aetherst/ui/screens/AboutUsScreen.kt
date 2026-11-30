@@ -141,7 +141,7 @@ private fun AboutHero(appVersion: String) {
             verticalAlignment = Alignment.CenterVertically
         ) {
             VersionChip(label = strings.ABOUT_VERSION_APP, value = appVersion)
-            VersionChip(label = strings.ABOUT_VERSION_HEV, value = "2.17.1")
+            VersionChip(label = strings.ABOUT_VERSION_SINGBOX, value = "1.14.4")
         }
     }
 }
