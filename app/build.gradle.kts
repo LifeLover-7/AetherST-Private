@@ -190,9 +190,9 @@ run {
 
 
   if (System.getProperty("os.name").orEmpty().lowercase().contains("win")) {
-    // Pin the official HEV 2.20.0 Windows x64 archive and verify its published SHA-256.
-    val hevVersion = "2.20.0"
-    val hevZipSha256 = "34fb2bef8000c2c6f948694caeaaf90ee0c307a124e8e436485953804b06c99d"
+    // Pin the official HEV 2.20.0 snapshot Windows x64 archive and verify its published SHA-256.
+    val hevVersion = "2.20.0-snap+2d5b099"
+    val hevZipSha256 = "8879b8e4ba7a415c06345e0551bc4f42e30cdbe120d388768b1ceef7f81d3d5b"
     val hevExe = File(desktopBinDir, "hev-socks5-tunnel.exe")
     val hevWintunDll = File(desktopBinDir, "wintun.dll")
     val hevVersionMarker = File(desktopBinDir, "hev-socks5-tunnel.version")
@@ -204,12 +204,12 @@ run {
       hevVersionMarker.delete()
       val hevTempExe = File(desktopBinDir, "hev-socks5-tunnel.exe.tmp")
       val hevTempWintun = File(desktopBinDir, "wintun.dll.tmp")
-      val hevZip = File(buildDir, "hev-socks5-tunnel-win-x64-2.20.0.zip")
+      val hevZip = File(buildDir, "hev-socks5-tunnel-win-x64-snapshot-2d5b099.zip")
       hevTempExe.delete()
       hevTempWintun.delete()
       hevZip.parentFile.mkdirs()
       try {
-        val hevUrl = URI("https://github.com/heiher/hev-socks5-tunnel/releases/download/2.20.0/hev-socks5-tunnel-win-x64.zip").toURL()
+        val hevUrl = URI("https://github.com/heiher/hev-socks5-tunnel/releases/download/snapshot/hev-socks5-tunnel-win-x64.zip").toURL()
         val hevConn = (hevUrl.openConnection() as HttpURLConnection).apply {
           connectTimeout = 20000
           readTimeout = 90000
@@ -220,7 +220,7 @@ run {
         val actualSha256 = MessageDigest.getInstance("SHA-256").digest(hevZip.readBytes())
             .joinToString("") { "%02x".format(it) }
         if (actualSha256 != hevZipSha256) {
-          throw IOException("HEV 2.20.0 Windows archive SHA-256 mismatch: $actualSha256")
+          throw IOException("HEV snapshot Windows archive SHA-256 mismatch: $actualSha256")
         }
         var foundExe = false
         var foundWintun = false
@@ -256,12 +256,12 @@ run {
           }
         }
         if (!foundExe || hevTempExe.length() <= 100_000L) {
-          throw IOException("The verified HEV 2.20.0 Windows archive did not contain a valid executable")
+          throw IOException("The verified HEV snapshot Windows archive did not contain a valid executable")
         }
         if (!foundWintun || hevTempWintun.length() <= 100_000L) {
-          throw IOException("The verified HEV 2.20.0 Windows archive did not contain a valid Wintun DLL")
+          throw IOException("The verified HEV snapshot Windows archive did not contain a valid Wintun DLL")
         }
-        if (!hevTempExe.renameTo(hevExe)) throw IOException("Could not install HEV 2.20.0 Windows executable")
+        if (!hevTempExe.renameTo(hevExe)) throw IOException("Could not install HEV snapshot Windows executable")
         hevWintunDll.delete()
         if (!hevTempWintun.renameTo(hevWintunDll)) throw IOException("Could not install matching Wintun DLL")
         hevVersionMarker.writeText(hevVersion)
@@ -378,10 +378,10 @@ android {
 // The upstream Android AAR is built for API 29; compiling source here preserves Android 7 compatibility.
 val prepareHevSource by tasks.registering {
   group = "build setup"
-  description = "Fetch and pin upstream HEV 2.20.0 source and submodules for Android NDK builds"
-  val sourceDir = layout.buildDirectory.dir("generated/hev-socks5-tunnel-2.20.0").get().asFile
-  val expectedCommit = "75dbc1e9ace6c70d3d1b94df7c283efe1de7effc"
-  inputs.property("hevVersion", "2.20.0")
+  description = "Fetch and pin upstream HEV snapshot source and submodules for Android NDK builds"
+  val sourceDir = layout.buildDirectory.dir("generated/hev-socks5-tunnel-snapshot-2d5b099").get().asFile
+  val expectedCommit = "2d5b09931813c91e79df08682c388b295fd6a5e4"
+  inputs.property("hevVersion", "2.20.0-snap+2d5b099")
   outputs.dir(sourceDir)
   doLast {
     if (!File(sourceDir, ".git").isDirectory) {
@@ -404,7 +404,7 @@ val prepareHevSource by tasks.registering {
     }
     val actualCommit = revisionOutput.toString().trim()
     if (actualCommit != expectedCommit) {
-      throw GradleException("Unexpected HEV source revision: $actualCommit (expected $expectedCommit)")
+      throw GradleException("Unexpected HEV snapshot source revision: $actualCommit (expected $expectedCommit)")
     }
     val upstreamAndroidMk = File(sourceDir, "Android.mk")
     val upstreamText = upstreamAndroidMk.readText()
@@ -413,9 +413,9 @@ val prepareHevSource by tasks.registering {
     if (upstreamText.contains(originalSourceList)) {
       upstreamAndroidMk.writeText(upstreamText.replace(originalSourceList, filteredSourceList))
     } else if (!upstreamText.contains(filteredSourceList)) {
-      throw GradleException("HEV 2.20.0 Android.mk layout changed; refusing an unsafe JNI patch")
+      throw GradleException("HEV snapshot Android.mk layout changed; refusing an unsafe JNI patch")
     }
-    println("Prepared HEV 2.20.0 source at pinned commit " + actualCommit)
+    println("Prepared HEV snapshot source at pinned commit " + actualCommit)
   }
 }
 
