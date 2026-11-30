@@ -344,6 +344,47 @@ class ReliabilityRepairRegressionTest {
     }
 
     @Test
+    fun firefoxGuardianQuotaHeadersAreParsedWithoutInventingMissingValues() {
+        val usage = FirefoxVpnExitTunnel.parseGuardianQuotaHeaders(
+            limitHeader = "50000000000",
+            remainingHeader = "12500000000",
+            resetHeader = "1796083200",
+            httpStatus = 200
+        )
+        assertEquals(50_000_000_000L, usage?.quotaLimitBytes)
+        assertEquals(12_500_000_000L, usage?.quotaRemainingBytes)
+        assertEquals("1796083200", usage?.quotaResetAt)
+        assertFalse(usage?.quotaExhausted == true)
+
+        assertNull(
+            FirefoxVpnExitTunnel.parseGuardianQuotaHeaders(
+                limitHeader = "not-a-number",
+                remainingHeader = "-1",
+                resetHeader = null,
+                httpStatus = 200
+            )
+        )
+        assertNull(
+            FirefoxVpnExitTunnel.parseGuardianQuotaHeaders(
+                limitHeader = null,
+                remainingHeader = null,
+                resetHeader = null,
+                httpStatus = 503
+            )
+        )
+
+        val exhausted = FirefoxVpnExitTunnel.parseGuardianQuotaHeaders(
+            limitHeader = null,
+            remainingHeader = "0",
+            resetHeader = null,
+            httpStatus = 429
+        )
+        assertTrue(exhausted?.quotaExhausted == true)
+        assertNull(exhausted?.quotaLimitBytes)
+        assertNull(exhausted?.quotaRemainingBytes?.takeIf { it < 0L })
+    }
+
+    @Test
     fun firefoxGuardianTransientFailuresRetryOnlyWithinBoundedBudget() {
         assertEquals(500L, FirefoxVpnExitTunnel.guardianRetryDelayMs(500, 1))
         assertEquals(500L, FirefoxVpnExitTunnel.guardianRetryDelayMs(503, 2))
