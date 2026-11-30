@@ -310,13 +310,134 @@ val preparePsiphonWindowsRuntime = tasks.register("preparePsiphonWindowsRuntime"
     }
 }
 
+val prepareAetherWindowsRuntime = tasks.register("prepareAetherWindowsRuntime") {
+    group = "build setup"
+    description = "Download and verify the official Aether Core 2.4.0 Windows x64 runtime"
+    val binDir = project.file("src/desktopMain/resources/bin")
+    val exe = File(binDir, "aether.exe")
+    val ptDir = File(binDir, "pt")
+    val licensesDir = File(binDir, "LICENSES")
+    val markerFile = File(binDir, "aether.version")
+    val version = "2.4.0"
+    val archiveSha256 = "21b1444628d37121e873878e2eddd7932215418af1a2a12470caee5809026f1a"
+    val archive = layout.buildDirectory.file("aether-windows-x86_64-v2.4.0.zip").get().asFile
+    onlyIf { isWindowsHost }
+    inputs.property("aetherCoreVersion", version)
+    outputs.files(exe, markerFile, ptDir, licensesDir)
+    doLast {
+        fun verifyVersion() {
+            val process = ProcessBuilder(exe.absolutePath, "--version").redirectErrorStream(true).start()
+            val output = process.inputStream.bufferedReader().use { it.readText() }
+            if (!process.waitFor(10, TimeUnit.SECONDS)) {
+                process.destroyForcibly()
+                throw IOException("Aether Core --version probe timed out")
+            }
+            if (process.exitValue() != 0 || !output.contains(version)) {
+                throw IOException("Aether Core version probe mismatch (exit=" + process.exitValue() + "): " + output)
+            }
+        }
+        val current = exe.isFile && exe.length() > 1000000L &&
+            markerFile.isFile && markerFile.readText().trim() == version &&
+            ptDir.isDirectory && ptDir.walkTopDown().any { it.isFile }
+        if (current) {
+            verifyVersion()
+            println("Aether Core " + version + " Windows x64 runtime verified")
+        } else {
+            binDir.mkdirs()
+            exe.delete()
+            markerFile.delete()
+            ptDir.deleteRecursively()
+            licensesDir.deleteRecursively()
+            archive.parentFile.mkdirs()
+            val tempExe = File(binDir, "aether.exe.tmp")
+            try {
+                val url = URI("https://github.com/CluvexStudio/Aether/releases/download/v2.4.0/aether-windows-x86_64.zip").toURL()
+                val connection = (url.openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 20000
+                    readTimeout = 180000
+                    instanceFollowRedirects = true
+                }
+                try {
+                    connection.inputStream.use { input -> archive.outputStream().use { output -> input.copyTo(output) } }
+                } finally {
+                    connection.disconnect()
+                }
+                val actualSha256 = MessageDigest.getInstance("SHA-256")
+                    .digest(archive.readBytes())
+                    .joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
+                if (actualSha256 != archiveSha256) throw IOException("Aether Core archive SHA-256 mismatch: " + actualSha256)
+                var foundExe = false
+                var ptFiles = 0
+                ZipInputStream(archive.inputStream()).use { zip ->
+                    var entry = zip.nextEntry
+                    while (entry != null) {
+                        val name = entry.name
+                        if (!entry.isDirectory) {
+                            when {
+                                name.substringAfterLast('/') == "aether.exe" -> {
+                                    tempExe.outputStream().use { output -> zip.copyTo(output) }
+                                    foundExe = true
+                                }
+                                name.contains("pt/") -> {
+                                    val relative = name.substring(name.indexOf("pt/") + 3)
+                                    if (relative.isNotBlank()) {
+                                        val out = File(ptDir, relative)
+                                        if (!out.canonicalPath.startsWith(ptDir.canonicalPath + File.separator)) {
+                                            throw IOException("Unsafe Aether PT archive path: " + name)
+                                        }
+                                        out.parentFile.mkdirs()
+                                        out.outputStream().use { output -> zip.copyTo(output) }
+                                        ptFiles++
+                                    }
+                                }
+                                name.contains("LICENSES/") -> {
+                                    val relative = name.substring(name.indexOf("LICENSES/") + "LICENSES/".length)
+                                    if (relative.isNotBlank()) {
+                                        val out = File(licensesDir, relative)
+                                        if (!out.canonicalPath.startsWith(licensesDir.canonicalPath + File.separator)) {
+                                            throw IOException("Unsafe Aether license archive path: " + name)
+                                        }
+                                        out.parentFile.mkdirs()
+                                        out.outputStream().use { output -> zip.copyTo(output) }
+                                    }
+                                }
+                            }
+                        }
+                        zip.closeEntry()
+                        entry = zip.nextEntry
+                    }
+                }
+                if (!foundExe || tempExe.length() <= 1000000L) throw IOException("Aether v2.4.0 archive is missing a valid aether.exe")
+                if (ptFiles == 0) throw IOException("Aether v2.4.0 archive is missing its pluggable transports")
+                if (!tempExe.renameTo(exe)) throw IOException("Could not install Aether Core v2.4.0")
+                if (exe.length() < 64L || exe.inputStream().use { it.read() != 0x4d || it.read() != 0x5a }) {
+                    throw IOException("Downloaded Aether Core is not a valid Windows PE executable")
+                }
+                markerFile.writeText(version)
+                verifyVersion()
+                println("Installed and verified Aether Core " + version + " Windows x64 with " + ptFiles + " PT files")
+            } catch (e: Exception) {
+                tempExe.delete()
+                exe.delete()
+                markerFile.delete()
+                ptDir.deleteRecursively()
+                licensesDir.deleteRecursively()
+                throw GradleException("Aether Core Windows runtime update failed: " + e.message, e)
+            } finally {
+                archive.delete()
+            }
+        }
+    }
+}
+
 val prepareDesktopAppResources = tasks.register<Sync>("prepareDesktopAppResources") {
-    dependsOn(buildCloakWindows, prepareHevWindowsRuntime, preparePsiphonWindowsRuntime)
+    dependsOn(buildCloakWindows, prepareHevWindowsRuntime, preparePsiphonWindowsRuntime, prepareAetherWindowsRuntime)
     description = "Stage required Windows runtime binaries, DLLs, and routing SRS files for Compose Desktop distribution"
     into(preparedDesktopAppResourcesDir)
     from(desktopBinSourceDir) {
         include(
             "aether.exe",
+            "aether.version",
             "sing-box.exe",
             "hev-socks5-tunnel.exe",
             "psiphon-tunnel-core.exe",
