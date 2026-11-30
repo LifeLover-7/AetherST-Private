@@ -4,7 +4,6 @@ MY_LOCAL_PATH := $(LOCAL_PATH)
 include $(MY_LOCAL_PATH)/cloak/Android.mk
 
 # 1. Include the upstream hev-socks5-tunnel
-# This will define modules: libyaml, liblwip, libhev-task-system, and hev-socks5-tunnel (static)
 # Build the pinned upstream HEV 2.20.0 source tree prepared under app/build/generated.
 HEV_SOURCE_DIR ?= $(MY_LOCAL_PATH)/../../../build/generated/hev-socks5-tunnel-2.20.0
 include $(HEV_SOURCE_DIR)/Android.mk
@@ -18,7 +17,7 @@ LOCAL_SRC_FILES := hev_tun2socks_jni.c
 
 LOCAL_C_INCLUDES := \
     $(LOCAL_PATH) \
-    $(HEV_SOCKS5_TUNNEL_PATH)/src \
+    $(HEV_SOURCE_DIR)/src \
     $(HEV_SOCKS5_TUNNEL_PATH)/src/misc \
     $(HEV_SOCKS5_TUNNEL_PATH)/src/core/include
 
