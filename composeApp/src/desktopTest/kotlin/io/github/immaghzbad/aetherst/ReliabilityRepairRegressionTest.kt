@@ -344,6 +344,25 @@ class ReliabilityRepairRegressionTest {
     }
 
     @Test
+    fun firefoxGuardianTransientFailuresRetryOnlyWithinBoundedBudget() {
+        assertEquals(500L, FirefoxVpnExitTunnel.guardianRetryDelayMs(500, 1))
+        assertEquals(500L, FirefoxVpnExitTunnel.guardianRetryDelayMs(503, 2))
+        assertNull(FirefoxVpnExitTunnel.guardianRetryDelayMs(500, 3))
+        assertNull(FirefoxVpnExitTunnel.guardianRetryDelayMs(429, 1))
+        assertNull(FirefoxVpnExitTunnel.guardianRetryDelayMs(403, 1))
+
+        assertTrue(
+            FirefoxVpnExitTunnel.shouldRetryGuardianTransportFailure(java.net.SocketTimeoutException(), 1)
+        )
+        assertFalse(
+            FirefoxVpnExitTunnel.shouldRetryGuardianTransportFailure(javax.net.ssl.SSLException("certificate"), 1)
+        )
+        assertFalse(
+            FirefoxVpnExitTunnel.shouldRetryGuardianTransportFailure(java.net.SocketTimeoutException(), 3)
+        )
+    }
+
+    @Test
     fun firefoxGuardianFailureDiagnosticsAreActionableAndNeverExposeResponseBodies() {
         assertTrue(FirefoxVpnExitTunnel.describeGuardianHttpFailure(403).contains("HTTP 403"))
         assertTrue(FirefoxVpnExitTunnel.describeGuardianHttpFailure(429).contains("rate-limited"))
@@ -509,12 +528,36 @@ class ReliabilityRepairRegressionTest {
 
     @Test
     fun adaptiveTrafficStatsPollingBacksOffOnlyWhenIdleAndHonorsHealthDeadline() {
-        assertEquals(2_000L, LayeredHealthMonitor.computeStatsPollIntervalMs(0))
-        assertEquals(2_000L, LayeredHealthMonitor.computeStatsPollIntervalMs(2))
-        assertEquals(8_000L, LayeredHealthMonitor.computeStatsPollIntervalMs(3))
-        assertEquals(8_000L, LayeredHealthMonitor.computeStatsPollIntervalMs(20))
+        assertEquals(3_000L, LayeredHealthMonitor.computeStatsPollIntervalMs(0))
+        assertEquals(3_000L, LayeredHealthMonitor.computeStatsPollIntervalMs(2))
+        assertEquals(12_000L, LayeredHealthMonitor.computeStatsPollIntervalMs(3))
+        assertEquals(12_000L, LayeredHealthMonitor.computeStatsPollIntervalMs(20))
         assertEquals(1_000L, LayeredHealthMonitor.computeStatsPollIntervalMs(20, 1_000L))
         assertEquals(1L, LayeredHealthMonitor.computeStatsPollIntervalMs(0, 0L))
+    }
+
+    @Test
+    fun desktopWatchdogSpacesExpensiveDataPlaneProbesAndRetriesIdleFailuresPromptly() {
+        assertFalse(LayeredHealthMonitor.shouldRunDesktopWireGuardDataPlaneProbe(5))
+        assertTrue(LayeredHealthMonitor.shouldRunDesktopWireGuardDataPlaneProbe(8))
+        assertTrue(LayeredHealthMonitor.shouldRunDesktopWireGuardDataPlaneProbe(16))
+        assertFalse(LayeredHealthMonitor.shouldRunDesktopWireGuardDataPlaneProbe(8, 0))
+
+        assertFalse(LayeredHealthMonitor.shouldRunDesktopIdleE2eProbe(59_999L, 0L, 0L))
+        assertTrue(LayeredHealthMonitor.shouldRunDesktopIdleE2eProbe(60_000L, 0L, 0L))
+        assertFalse(LayeredHealthMonitor.shouldRunDesktopIdleE2eProbe(119_999L, 0L, 60_000L))
+        assertTrue(LayeredHealthMonitor.shouldRunDesktopIdleE2eProbe(120_000L, 0L, 60_000L))
+        assertFalse(
+            LayeredHealthMonitor.shouldRunDesktopIdleE2eProbe(
+                67_999L, 0L, 60_000L, minProbeIntervalMs = 8_000L
+            )
+        )
+        assertTrue(
+            LayeredHealthMonitor.shouldRunDesktopIdleE2eProbe(
+                68_000L, 0L, 60_000L, minProbeIntervalMs = 8_000L
+            )
+        )
+        assertFalse(LayeredHealthMonitor.shouldRunDesktopIdleE2eProbe(70_000L, 20_000L, 0L))
     }
 
 }
