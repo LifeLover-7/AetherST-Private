@@ -2360,7 +2360,7 @@ class FirefoxVpnExitTunnel(
         }
 
         internal fun summarizeProxyPassFailure(stage: String, error: Throwable): String {
-            val status = Regex("""(?i)\\bHTTP\\s+(\\d{3})\\b""")
+            val status = Regex("""(?i)\bHTTP\s+(\d{3})\b""")
                 .find(error.message.orEmpty())?.groupValues?.getOrNull(1)?.toIntOrNull()
             if (status != null) {
                 if (stage == "Guardian ProxyPass") return describeGuardianHttpFailure(status)
