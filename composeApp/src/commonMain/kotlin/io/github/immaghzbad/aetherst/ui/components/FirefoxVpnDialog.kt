@@ -64,6 +64,9 @@ fun FirefoxVpnDialog(
     var isSigningIn by remember { mutableStateOf(false) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
     var isErrorStatus by remember { mutableStateOf(false) }
+    var usageSnapshot by remember(token) { mutableStateOf<io.github.immaghzbad.aetherst.shared.net.FirefoxAccountUsage?>(null) }
+    var isRefreshingUsage by remember { mutableStateOf(false) }
+    var usageError by remember { mutableStateOf<String?>(null) }
 
     var serverOptions by remember { mutableStateOf(FirefoxVpnExitTunnel.BUILTIN_SERVER_OPTIONS) }
     var isFetchingServers by remember { mutableStateOf(false) }
@@ -317,6 +320,149 @@ fun FirefoxVpnDialog(
                     )
                 }
 
+                Spacer(modifier = Modifier.height(12.dp))
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFF151A24))
+                ) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(7.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = if (isFa) "مصرف و سهمیه حساب فایرفاکس" else "Firefox account usage",
+                                color = Color.White,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 12.sp
+                            )
+                            TextButton(
+                                onClick = {
+                                    if (isRefreshingUsage || token.isBlank()) return@TextButton
+                                    isRefreshingUsage = true
+                                    usageError = null
+                                    scope.launch {
+                                        try {
+                                            FirefoxVpnExitTunnel.fetchAccountUsage(
+                                                rawTokenOrBundle = token,
+                                                socksHost = controlPlaneSocksHost,
+                                                socksPort = controlPlaneSocksPort
+                                            ).onSuccess { usageSnapshot = it }
+                                                .onFailure { usageError = it.message ?: "Guardian account usage could not be fetched." }
+                                        } finally {
+                                            isRefreshingUsage = false
+                                        }
+                                    }
+                                },
+                                enabled = !isRefreshingUsage && token.isNotBlank(),
+                                contentPadding = PaddingValues(horizontal = 7.dp, vertical = 2.dp)
+                            ) {
+                                if (isRefreshingUsage) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(14.dp),
+                                        color = Color(0xFF38BDF8),
+                                        strokeWidth = 2.dp
+                                    )
+                                } else {
+                                    Icon(
+                                        Icons.Default.Refresh,
+                                        contentDescription = null,
+                                        tint = Color(0xFF38BDF8),
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = if (isFa) "به‌روزرسانی" else "Refresh",
+                                    color = Color(0xFF38BDF8),
+                                    fontSize = 11.sp
+                                )
+                            }
+                        }
+
+                        val snapshot = usageSnapshot
+                        if (snapshot != null) {
+                            val limit = snapshot.quotaLimitBytes ?: snapshot.maxBytes
+                            val remaining = snapshot.quotaRemainingBytes
+                            if (limit != null && remaining != null) {
+                                val used = (limit - remaining).coerceAtLeast(0L)
+                                Text(
+                                    text = if (isFa) {
+                                        "مصرف‌شده: ${formatFirefoxDataSize(used)} از ${formatFirefoxDataSize(limit)}"
+                                    } else {
+                                        "Used: ${formatFirefoxDataSize(used)} of ${formatFirefoxDataSize(limit)}"
+                                    },
+                                    color = Color.White,
+                                    fontSize = 12.sp
+                                )
+                                Text(
+                                    text = if (isFa) "باقی‌مانده: ${formatFirefoxDataSize(remaining)}" else "Remaining: ${formatFirefoxDataSize(remaining)}",
+                                    color = Color(0xFF4ADE80),
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            } else {
+                                Text(
+                                    text = if (isFa) {
+                                        "اطلاعات دقیق مصرف در پاسخ سرور موجود نبود؛ مقدار مصرف محلی جایگزین نمی‌شود."
+                                    } else {
+                                        "The server did not provide a complete quota snapshot; local traffic is not substituted."
+                                    },
+                                    color = AppPalette.textSecondary,
+                                    fontSize = 11.sp
+                                )
+                            }
+                            if (snapshot.quotaExhausted) {
+                                Text(
+                                    text = if (isFa) "سهمیه ماهانه تمام شده است." else "The monthly allowance is exhausted.",
+                                    color = Color(0xFFF87171),
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                            snapshot.quotaResetAt?.let { reset ->
+                                Text(
+                                    text = if (isFa) "زمان بازنشانی اعلام‌شده توسط سرور: $reset" else "Server quota reset: $reset",
+                                    color = AppPalette.textSecondary,
+                                    fontSize = 10.sp
+                                )
+                            }
+                            if (snapshot.limitedBandwidth == true) {
+                                Text(
+                                    text = if (isFa) "این حساب دارای محدودیت پهنای‌باند است." else "This account has limited bandwidth.",
+                                    color = Color(0xFFFBBF24),
+                                    fontSize = 10.sp
+                                )
+                            }
+                            Text(
+                                text = if (isFa) "آخرین بررسی: ${java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date(snapshot.fetchedAtEpochMs))}" else "Last checked: ${java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date(snapshot.fetchedAtEpochMs))}",
+                                color = AppPalette.textSecondary,
+                                fontSize = 10.sp
+                            )
+                        } else if (usageError == null) {
+                            Text(
+                                text = if (isFa) "برای مشاهدهٔ اطلاعات واقعی حساب، دکمهٔ به‌روزرسانی را بزنید." else "Tap Refresh to retrieve the account's server-reported allowance.",
+                                color = AppPalette.textSecondary,
+                                fontSize = 11.sp
+                            )
+                        }
+                        usageError?.let { error ->
+                            Text(
+                                text = if (usageSnapshot != null) {
+                                    if (isFa) "به‌روزرسانی ناموفق؛ اطلاعات قبلی حفظ شده است: $error" else "Refresh failed; previous values are preserved: $error"
+                                } else error,
+                                color = Color(0xFFF87171),
+                                fontSize = 10.sp
+                            )
+                        }
+                    }
+                }
+
                 Spacer(modifier = Modifier.height(16.dp))
                 HorizontalDivider(color = Color(0xFF1E293B), thickness = 1.dp)
                 Spacer(modifier = Modifier.height(14.dp))
@@ -519,4 +665,9 @@ fun FirefoxVpnDialog(
             }
         }
     }
+}
+
+private fun formatFirefoxDataSize(bytes: Long): String {
+    val gigabytes = bytes.coerceAtLeast(0L).toDouble() / 1_000_000_000.0
+    return String.format(java.util.Locale.US, "%.2f GB", gigabytes)
 }
