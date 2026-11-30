@@ -646,6 +646,8 @@ actual object ConnectionController {
             val noProgressBudgetMs = if (isNestedHop) 30_000L else 20_000L
             var observedOutputAt = runner.lastOutputTimestampMs
             var lastProgressAt = System.currentTimeMillis()
+            var lastLayer1EgressProbeAtMs = 0L
+            var layer1EgressProbeAttempts = 0
             for (i in 0..maxIterations) {
                 ensureAttemptActive(attemptId)
                 val now = System.currentTimeMillis()
@@ -655,14 +657,29 @@ actual object ConnectionController {
                     lastProgressAt = now
                 }
                 val currentRunnerStatus = runner.connectionStatus.value
-                if (currentRunnerStatus == ConnectionStatus.RUNNING ||
+                val runnerReportsReady = currentRunnerStatus == ConnectionStatus.RUNNING ||
                     currentRunnerStatus == ConnectionStatus.DATAPLANE_VALIDATED ||
                     currentRunnerStatus == ConnectionStatus.SOCKS_READY
-                ) {
-                    if (probePort("127.0.0.1", internalCoreSocks)) return true
-                }
-                if (attemptConfig.noDataCheck && i > 15 && !isNestedHop && probePort("127.0.0.1", internalCoreSocks)) {
-                    return true
+                val allowEarlyNoDataCheck = attemptConfig.noDataCheck && i > 15 && !isNestedHop
+                if ((runnerReportsReady || allowEarlyNoDataCheck) && probePort("127.0.0.1", internalCoreSocks)) {
+                    val nowElapsedMs = System.nanoTime() / 1_000_000L
+                    if (nowElapsedMs - lastLayer1EgressProbeAtMs >= 1_500L) {
+                        lastLayer1EgressProbeAtMs = nowElapsedMs
+                        layer1EgressProbeAttempts++
+                        if (verifyLayer1EgressConnectivity("127.0.0.1", internalCoreSocks, timeoutMs = 1_800L)) {
+                            LogRepository.i(
+                                "[Controller] Layer-1 SOCKS5 egress verified before starting the Layer-2 exit (port=$internalCoreSocks, probes=$layer1EgressProbeAttempts)",
+                                "Controller"
+                            )
+                            return true
+                        }
+                        if (layer1EgressProbeAttempts == 1) {
+                            LogRepository.w(
+                                "[Controller] Layer-1 SOCKS5 listener is open but end-to-end egress is not ready yet; waiting for a verified data path before starting Layer-2.",
+                                "Controller"
+                            )
+                        }
+                    }
                 }
                 if (i > 12 && currentRunnerStatus == ConnectionStatus.ERROR) {
                     runner.stop()
@@ -1220,6 +1237,28 @@ actual object ConnectionController {
                     doStop(clearKillSwitch = !(effectiveConfig.killSwitch && effectiveConfig.strictKillSwitch))
                 }
             }
+        }
+
+        /**
+         * Verifies actual Layer-1 egress through the core SOCKS5 listener before allowing
+         * a Layer-2 exit to consume it. A listening TCP port alone is not proof that the
+         * underlying WARP/WireGuard data plane has completed its handshake.
+         */
+        private suspend fun verifyLayer1EgressConnectivity(
+            socksHost: String,
+            socksPort: Int,
+            timeoutMs: Long = 1800L
+        ): Boolean = withContext(Dispatchers.IO) {
+            val targets = listOf(
+                "cp.cloudflare.com" to "/generate_204",
+                "www.gstatic.com" to "/generate_204"
+            )
+            for ((host, path) in targets) {
+                if (probeHttpViaSocks5(socksHost, socksPort, host, 80, path, timeoutMs.toInt().coerceIn(1000, 2500))) {
+                    return@withContext true
+                }
+            }
+            false
         }
 
         private suspend fun verifyEndToEndConnectivity(
