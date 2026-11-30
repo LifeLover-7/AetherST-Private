@@ -333,7 +333,7 @@ val prepareHevSource by tasks.registering {
 }
 
 tasks.matching { it.name == "preBuild" }.configureEach {
-  dependsOn(prepareHevSource, preparePsiphonAar)
+  dependsOn(prepareHevSource, preparePsiphonAar, prepareAetherAndroidCore)
 }
 tasks.configureEach {
   if (name.startsWith("configureNdkBuild") || name.startsWith("buildNdkBuild")) {
@@ -389,6 +389,176 @@ val preparePsiphonAar = tasks.register("preparePsiphonAar") {
       }
     }
     println("Verified official Psiphon 2.0.43 Android AAR (${target.length()} bytes)")
+  }
+}
+
+val prepareAetherAndroidCore = tasks.register("prepareAetherAndroidCore") {
+  group = "build setup"
+  description = "Fetch and verify Aether Core 2.4.0 Android API-29 binaries while preserving the API-24 legacy fallback"
+  val specs = listOf(
+    listOf("arm64-v8a", "arm64", "183", "02f1a1d673cf2f3e5592c90ce7ef4d6f03e218d41a333bdd175e0da92ce2073c"),
+    listOf("armeabi-v7a", "armv7", "40", "13a170d175eab5a64d69cfa3c174430754f01171d616a00eba0b3598315da1d"),
+    listOf("x86_64", "x86_64", "62", "b8d18baf6b1efe120d04109f819d08ca822c1fafeb3d61297b0e035cf095ae07")
+  )
+  inputs.property("aetherCoreVersion", "2.4.0")
+  outputs.files(specs.map { spec ->
+    listOf(
+      File(projectDir, "src/main/jniLibs/" + spec[0] + "/libaether_api29.so"),
+      File(projectDir, "src/main/assets/aether/pt/" + spec[0]),
+      File(projectDir, "src/main/assets/aether/LICENSES/" + spec[0])
+    )
+  }.flatten())
+  doLast {
+    fun hasValidElfMachine(file: File, expectedMachine: Int): Boolean {
+      if (!file.isFile || file.length() <= 1024 * 1024) return false
+      return file.inputStream().use { input ->
+        val header = ByteArray(20)
+        var read = 0
+        while (read < header.size) {
+          val count = input.read(header, read, header.size - read)
+          if (count <= 0) break
+          read += count
+        }
+        if (read < 20) return@use false
+        val isElf = header[0] == 0x7f.toByte() && header[1] == 'E'.code.toByte() &&
+          header[2] == 'L'.code.toByte() && header[3] == 'F'.code.toByte()
+        val machine = (header[18].toInt() and 0xff) or ((header[19].toInt() and 0xff) shl 8)
+        isElf && machine == expectedMachine
+      }
+    }
+    fun sha256(file: File): String = MessageDigest.getInstance("SHA-256")
+      .digest(file.readBytes())
+      .joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
+    fun readExact(input: java.io.InputStream, buffer: ByteArray, length: Int): Int {
+      var total = 0
+      while (total < length) {
+        val count = input.read(buffer, total, length - total)
+        if (count <= 0) break
+        total += count
+      }
+      return total
+    }
+    for (spec in specs) {
+      val abi = spec[0]
+      val archiveArch = spec[1]
+      val expectedMachine = spec[2].toInt()
+      val expectedSha256 = spec[3]
+      val jniDir = File(projectDir, "src/main/jniLibs/" + abi).apply { mkdirs() }
+      val target = File(jniDir, "libaether_api29.so")
+      val ptDir = File(projectDir, "src/main/assets/aether/pt/" + abi)
+      val licensesDir = File(projectDir, "src/main/assets/aether/LICENSES/" + abi)
+      val hasPtFiles = ptDir.isDirectory && ptDir.walkTopDown().any { it.isFile }
+      if (hasValidElfMachine(target, expectedMachine) && hasPtFiles) {
+        println("Aether Core 2.4.0 Android API-29 binary already verified for " + abi)
+        continue
+      }
+      val archive = layout.buildDirectory.file("aether-android-" + archiveArch + "-v2.4.0.tar.gz").get().asFile
+      val tempCore = File(jniDir, "libaether_api29.so.tmp")
+      target.delete()
+      ptDir.deleteRecursively()
+      licensesDir.deleteRecursively()
+      tempCore.delete()
+      archive.parentFile.mkdirs()
+      try {
+        val url = URI("https://github.com/CluvexStudio/Aether/releases/download/v2.4.0/aether-android-" + archiveArch + ".tar.gz").toURL()
+        val connection = (url.openConnection() as HttpURLConnection).apply {
+          connectTimeout = 20000
+          readTimeout = 240000
+          instanceFollowRedirects = true
+        }
+        try {
+          connection.inputStream.use { input -> archive.outputStream().use { output -> input.copyTo(output) } }
+        } finally {
+          connection.disconnect()
+        }
+        if (sha256(archive) != expectedSha256) throw IOException("Aether Core 2.4.0 Android archive SHA-256 mismatch for " + abi)
+        GZIPInputStream(archive.inputStream()).use { input ->
+          val header = ByteArray(512)
+          val copyBuffer = ByteArray(32768)
+          var foundCore = false
+          var ptCount = 0
+          var licenseCount = 0
+          while (readExact(input, header, 512) == 512) {
+            if (header.all { it == 0.toByte() }) break
+            val nameEnd = header.indexOfFirst { it == 0.toByte() }.let { if (it in 0..100) it else 100 }
+            val rawName = String(header, 0, nameEnd, Charsets.UTF_8)
+            val prefixEnd = header.indexOfFirstFrom(345) { it == 0.toByte() }.let { if (it in 345..500) it else 500 }
+            val prefix = if (prefixEnd > 345) String(header, 345, prefixEnd - 345, Charsets.UTF_8) else ""
+            val entryName = if (prefix.isBlank()) rawName else prefix + "/" + rawName
+            val sizeText = String(header, 124, 12, Charsets.UTF_8).substringBefore('\u0000').trim()
+            val entrySize = sizeText.toLongOrNull(8) ?: 0L
+            val typeFlag = header[156].toInt().toChar()
+            val coreEntry = rawName == "aether" || rawName.endsWith("/aether")
+            val ptIndex = entryName.indexOf("pt/")
+            val licensesIndex = entryName.indexOf("LICENSES/")
+            val destination = when {
+              (typeFlag == '0' || typeFlag == '\u0000') && coreEntry -> tempCore
+              (typeFlag == '0' || typeFlag == '\u0000') && ptIndex >= 0 -> File(ptDir, entryName.substring(ptIndex + 3))
+              (typeFlag == '0' || typeFlag == '\u0000') && licensesIndex >= 0 -> File(licensesDir, entryName.substring(licensesIndex + "LICENSES/".length))
+              else -> null
+            }
+            if (destination != null) {
+              if (destination == tempCore) {
+                tempCore.outputStream().use { output ->
+                  var remaining = entrySize
+                  while (remaining > 0) {
+                    val count = input.read(copyBuffer, 0, minOf(copyBuffer.size.toLong(), remaining).toInt())
+                    if (count <= 0) throw EOFException("Truncated Aether Core entry for " + abi)
+                    output.write(copyBuffer, 0, count)
+                    remaining -= count
+                  }
+                }
+                foundCore = true
+              } else {
+                destination.parentFile.mkdirs()
+                if (!destination.canonicalPath.startsWith((if (ptIndex >= 0) ptDir else licensesDir).canonicalPath + File.separator)) {
+                  throw IOException("Unsafe Aether archive path: " + entryName)
+                }
+                destination.outputStream().use { output ->
+                  var remaining = entrySize
+                  while (remaining > 0) {
+                    val count = input.read(copyBuffer, 0, minOf(copyBuffer.size.toLong(), remaining).toInt())
+                    if (count <= 0) throw EOFException("Truncated Aether resource entry for " + abi)
+                    output.write(copyBuffer, 0, count)
+                    remaining -= count
+                  }
+                }
+                if (ptIndex >= 0) ptCount++ else licenseCount++
+              }
+            } else {
+              var remaining = entrySize
+              while (remaining > 0) {
+                val count = input.read(copyBuffer, 0, minOf(copyBuffer.size.toLong(), remaining).toInt())
+                if (count <= 0) throw EOFException("Truncated Aether archive entry for " + abi)
+                remaining -= count
+              }
+            }
+            val padding = (512L - (entrySize % 512L)) % 512L
+            var paddingRemaining = padding
+            while (paddingRemaining > 0) {
+              val count = input.read(copyBuffer, 0, minOf(copyBuffer.size.toLong(), paddingRemaining).toInt())
+              if (count <= 0) throw EOFException("Truncated Aether archive padding for " + abi)
+              paddingRemaining -= count
+            }
+          }
+          if (!foundCore || tempCore.length() <= 1024 * 1024) throw IOException("Aether 2.4.0 archive has no usable Android executable for " + abi)
+          if (ptCount == 0) throw IOException("Aether 2.4.0 archive has no pluggable transport files for " + abi)
+          if (!hasValidElfMachine(tempCore, expectedMachine)) throw IOException("Aether 2.4.0 ELF architecture mismatch for " + abi)
+          tempCore.setReadable(true, false)
+          tempCore.setExecutable(true, false)
+          if (!tempCore.renameTo(target)) throw IOException("Could not install Aether Core 2.4.0 for " + abi)
+          println("Installed Aether Core 2.4.0 Android API-29 for " + abi + " (" + target.length() + " bytes; PT=" + ptCount + "; licenses=" + licenseCount + ")")
+        }
+      } catch (e: Exception) {
+        tempCore.delete()
+        target.delete()
+        ptDir.deleteRecursively()
+        licensesDir.deleteRecursively()
+        throw GradleException("Aether Core 2.4.0 Android update failed for " + abi + ": " + e.message, e)
+      } finally {
+        archive.delete()
+      }
+    }
   }
 }
 
