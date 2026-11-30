@@ -339,6 +339,7 @@ object StringsFa : AppStrings {
     override val ABOUT_ARCHITECTURE = "چطوری ساخته شده"
     override val ABOUT_LINKS = "لینک‌ها"
     override val ABOUT_VERSION_APP = "اپ"
+    override val ABOUT_VERSION_HEV = "HEV"
     override val ABOUT_VERSION_SINGBOX = "SING-BOX"
     override val ABOUT_OVERVIEW_DESC = "AetherST یه کلاینت جمع‌وجور و مدرنه برای Aether؛ همه اون تنظیمات سخت پروتکل رو ساده کرده، آمار لحظه‌ای می‌ده، پیش‌فرض‌های هوشمند داره و هیچ شلوغی نداره."
     override val ABOUT_WHY_CENSORSHIP = "جلوی فیلتر کم نمیاره"
