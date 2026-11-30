@@ -184,8 +184,8 @@ class AndroidSystemUtils(private val context: Context) : SystemUtils {
         } else {
             @Suppress("DEPRECATION") pm.getPackageInfo(context.packageName, 0)
         }
-        info.versionName ?: "2.5.2"
-    } catch (_: Exception) { "2.5.2" }
+        info.versionName ?: "2.5.3"
+    } catch (_: Exception) { "2.5.3" }
     override fun getAppVersionCode(): Int = try {
         val pm = context.packageManager
         val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -198,7 +198,7 @@ class AndroidSystemUtils(private val context: Context) : SystemUtils {
         } else {
             @Suppress("DEPRECATION") info.versionCode
         }
-    } catch (_: Exception) { 37 }
+    } catch (_: Exception) { 39 }
     override fun exitApp() { Process.killProcess(Process.myPid()) }
 
     override fun readLastCrashLog(): String? {
