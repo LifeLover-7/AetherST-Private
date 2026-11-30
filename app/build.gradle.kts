@@ -307,7 +307,7 @@ android {
     }
   }
 
-  ndkVersion = "30.0.15729638"
+  ndkVersion = "27.3.13750724"
 
   signingConfigs {
     create("release") {
