@@ -135,7 +135,7 @@ object IpInfoRepository {
                                 val result = enrichCountryIfMissing(rawResult)
                                 if (result != null) {
                                     _ipInfo.value = result
-                                    LogRepository.i("Direct IP: \${result.ip} (\${result.country})", "IpWhois")
+                                    LogRepository.i("Direct IP: ${result.ip} (${result.country})", "IpWhois")
                                     return@withContext
                                 }
                             } else {
@@ -150,7 +150,7 @@ object IpInfoRepository {
                                     val result = enrichCountryIfMissing(rawResult, socksHost, socksPort)
                                     if (result != null && result.ip.isNotEmpty()) {
                                         _ipInfo.value = result.copy(isLoading = false, error = null)
-                                        LogRepository.i("Tunnel IP: \${result.ip} (\${result.country}) [\${result.countryCode}]", "IpWhois")
+                                        LogRepository.i("Tunnel IP: ${result.ip} (${result.country}) [${result.countryCode}]", "IpWhois")
                                         return@withContext
                                     }
                                     if (attempt < maxAttempts) {
@@ -159,7 +159,7 @@ object IpInfoRepository {
                                 }
                                 LogRepository.w("SOCKS proxy lookup stopped without response.", "IpWhois")
                             }
-                            LogRepository.w("\${if (useProxy) "SOCKS proxy" else "Direct"} IP lookup failed after all attempts.", "IpWhois")
+                            LogRepository.w("${if (useProxy) "SOCKS proxy" else "Direct"} IP lookup failed after all attempts.", "IpWhois")
                             val prev = _ipInfo.value
                             if (prev.ip.isNotEmpty()) {
                                 _ipInfo.value = prev.copy(isLoading = false, error = null)
