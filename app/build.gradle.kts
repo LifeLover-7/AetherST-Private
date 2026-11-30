@@ -390,7 +390,7 @@ val prepareHevSource by tasks.registering {
       exec {
         commandLine(
           "git", "clone", "--recursive", "--depth", "1", "--shallow-submodules",
-          "--branch", "2.20.0",
+          "--branch", "snapshot",
           "https://github.com/heiher/hev-socks5-tunnel.git",
           sourceDir.absolutePath
         )
