@@ -189,73 +189,75 @@ run {
   }
 
 
-  // 3. Pin the official HEV 2.20.0 Windows x64 release binary and verify its published SHA-256.
-  val hevVersion = "2.20.0"
-  val hevZipSha256 = "34fb2bef8000c2c6f948694caeaaf90ee0c307a124e8e436485953804b06c99d"
-  val hevExe = File(desktopBinDir, "hev-socks5-tunnel.exe")
-  val hevVersionMarker = File(desktopBinDir, "hev-socks5-tunnel.version")
-  val hevBundleIsCurrent = hevExe.isFile && hevExe.length() > 100_000L &&
-      hevVersionMarker.isFile && hevVersionMarker.readText().trim() == hevVersion
-  if (!hevBundleIsCurrent) {
-    hevExe.delete()
-    hevVersionMarker.delete()
-    val hevTempExe = File(desktopBinDir, "hev-socks5-tunnel.exe.tmp")
-    val hevZip = File(buildDir, "hev-socks5-tunnel-win-x64-2.20.0.zip")
-    hevTempExe.delete()
-    hevZip.parentFile.mkdirs()
-    try {
-      val hevUrl = URI("https://github.com/heiher/hev-socks5-tunnel/releases/download/2.20.0/hev-socks5-tunnel-win-x64.zip").toURL()
-      val hevConn = (hevUrl.openConnection() as HttpURLConnection).apply {
-        connectTimeout = 20000
-        readTimeout = 90000
-        instanceFollowRedirects = true
-      }
-      hevConn.inputStream.use { input -> hevZip.outputStream().use { output -> input.copyTo(output) } }
-      hevConn.disconnect()
-      val actualSha256 = MessageDigest.getInstance("SHA-256").digest(hevZip.readBytes())
-          .joinToString("") { "%02x".format(it) }
-      if (actualSha256 != hevZipSha256) {
-        throw IOException("HEV 2.20.0 Windows archive SHA-256 mismatch: $actualSha256")
-      }
-      var found = false
-      ZipInputStream(hevZip.inputStream()).use { zis ->
-        var entry = zis.nextEntry
-        while (entry != null) {
-          if (!entry.isDirectory && entry.name.substringAfterLast('/') == "hev-socks5-tunnel.exe") {
-            hevTempExe.outputStream().use { output ->
-              val buffer = ByteArray(32768)
-              while (true) {
-                val n = zis.read(buffer)
-                if (n < 0) break
-                output.write(buffer, 0, n)
-              }
-            }
-            found = true
-            break
-          }
-          zis.closeEntry()
-          entry = zis.nextEntry
-        }
-      }
-      if (!found || hevTempExe.length() <= 100_000L) {
-        throw IOException("The verified HEV 2.20.0 Windows archive did not contain a valid executable")
-      }
-      if (!hevTempExe.renameTo(hevExe)) throw IOException("Could not install HEV 2.20.0 Windows executable")
-      hevVersionMarker.writeText(hevVersion)
-      println("Installed HEV $hevVersion Windows x64 (" + hevExe.length() + " bytes)")
-    } catch (e: Exception) {
-      hevTempExe.delete()
+  if (System.getProperty("os.name").orEmpty().lowercase().contains("win")) {
+    // 3. Pin the official HEV 2.20.0 Windows x64 release binary and verify its published SHA-256.
+    val hevVersion = "2.20.0"
+    val hevZipSha256 = "34fb2bef8000c2c6f948694caeaaf90ee0c307a124e8e436485953804b06c99d"
+    val hevExe = File(desktopBinDir, "hev-socks5-tunnel.exe")
+    val hevVersionMarker = File(desktopBinDir, "hev-socks5-tunnel.version")
+    val hevBundleIsCurrent = hevExe.isFile && hevExe.length() > 100_000L &&
+        hevVersionMarker.isFile && hevVersionMarker.readText().trim() == hevVersion
+    if (!hevBundleIsCurrent) {
       hevExe.delete()
       hevVersionMarker.delete()
-      if (System.getenv("CI") == "true") {
-        throw GradleException("HEV $hevVersion Windows binary download/verification failed: " + e.message, e)
+      val hevTempExe = File(desktopBinDir, "hev-socks5-tunnel.exe.tmp")
+      val hevZip = File(buildDir, "hev-socks5-tunnel-win-x64-2.20.0.zip")
+      hevTempExe.delete()
+      hevZip.parentFile.mkdirs()
+      try {
+        val hevUrl = URI("https://github.com/heiher/hev-socks5-tunnel/releases/download/2.20.0/hev-socks5-tunnel-win-x64.zip").toURL()
+        val hevConn = (hevUrl.openConnection() as HttpURLConnection).apply {
+          connectTimeout = 20000
+          readTimeout = 90000
+          instanceFollowRedirects = true
+        }
+        hevConn.inputStream.use { input -> hevZip.outputStream().use { output -> input.copyTo(output) } }
+        hevConn.disconnect()
+        val actualSha256 = MessageDigest.getInstance("SHA-256").digest(hevZip.readBytes())
+            .joinToString("") { "%02x".format(it) }
+        if (actualSha256 != hevZipSha256) {
+          throw IOException("HEV 2.20.0 Windows archive SHA-256 mismatch: $actualSha256")
+        }
+        var found = false
+        ZipInputStream(hevZip.inputStream()).use { zis ->
+          var entry = zis.nextEntry
+          while (entry != null) {
+            if (!entry.isDirectory && entry.name.substringAfterLast('/') == "hev-socks5-tunnel.exe") {
+              hevTempExe.outputStream().use { output ->
+                val buffer = ByteArray(32768)
+                while (true) {
+                  val n = zis.read(buffer)
+                  if (n < 0) break
+                  output.write(buffer, 0, n)
+                }
+              }
+              found = true
+              break
+            }
+            zis.closeEntry()
+            entry = zis.nextEntry
+          }
+        }
+        if (!found || hevTempExe.length() <= 100_000L) {
+          throw IOException("The verified HEV 2.20.0 Windows archive did not contain a valid executable")
+        }
+        if (!hevTempExe.renameTo(hevExe)) throw IOException("Could not install HEV 2.20.0 Windows executable")
+        hevVersionMarker.writeText(hevVersion)
+        println("Installed HEV $hevVersion Windows x64 (" + hevExe.length() + " bytes)")
+      } catch (e: Exception) {
+        hevTempExe.delete()
+        hevExe.delete()
+        hevVersionMarker.delete()
+        if (System.getenv("CI") == "true") {
+          throw GradleException("HEV $hevVersion Windows binary download/verification failed: " + e.message, e)
+        }
+        println("HEV $hevVersion Windows binary download/verification failed: " + e.message)
+      } finally {
+        hevZip.delete()
       }
-      println("HEV $hevVersion Windows binary download/verification failed: " + e.message)
-    } finally {
-      hevZip.delete()
     }
+  
   }
-
 }
 
 android {
