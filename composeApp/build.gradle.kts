@@ -1,4 +1,9 @@
 import com.android.build.api.dsl.LibraryExtension
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URI
+import java.security.MessageDigest
+import java.util.zip.ZipInputStream
 import org.gradle.language.jvm.tasks.ProcessResources
 
 plugins {
@@ -147,8 +152,99 @@ val desktopBinSourceDir = project.layout.projectDirectory.dir("src/desktopMain/r
 val desktopRoutingSourceDir = project.layout.projectDirectory.dir("src/desktopMain/resources/routing")
 val preparedDesktopAppResourcesDir = project.layout.buildDirectory.dir("desktopAppResources")
 
+val prepareHevWindowsRuntime = tasks.register("prepareHevWindowsRuntime") {
+    group = "build setup"
+    description = "Download and verify the pinned HEV snapshot Windows x64 runtime and matching Wintun DLL"
+    val binDir = project.file("src/desktopMain/resources/bin")
+    val hevExe = File(binDir, "hev-socks5-tunnel.exe")
+    val wintunDll = File(binDir, "wintun.dll")
+    val versionMarker = File(binDir, "hev-socks5-tunnel.version")
+    val version = "2.20.0-snap+2d5b099"
+    val archiveSha256 = "8879b8e4ba7a415c06345e0551bc4f42e30cdbe120d388768b1ceef7f81d3d5b"
+    val archiveFile = layout.buildDirectory.file("hev-socks5-tunnel-win-x64-snapshot-2d5b099.zip").get().asFile
+    val tempExe = File(binDir, "hev-socks5-tunnel.exe.tmp")
+    val tempWintun = File(binDir, "wintun.dll.tmp")
+    onlyIf { isWindowsHost }
+    inputs.property("hevVersion", version)
+    outputs.files(hevExe, wintunDll, versionMarker)
+    doLast {
+        val current = hevExe.isFile && hevExe.length() > 100_000L &&
+            wintunDll.isFile && wintunDll.length() > 100_000L &&
+            versionMarker.isFile && versionMarker.readText().trim() == version
+        if (current) {
+            println("HEV $version Windows runtime already verified")
+        } else {
+            binDir.mkdirs()
+            hevExe.delete()
+            versionMarker.delete()
+            tempExe.delete()
+            tempWintun.delete()
+            archiveFile.parentFile.mkdirs()
+            try {
+                val url = URI("https://github.com/heiher/hev-socks5-tunnel/releases/download/snapshot/hev-socks5-tunnel-win-x64.zip").toURL()
+                val connection = (url.openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 20000
+                    readTimeout = 90000
+                    instanceFollowRedirects = true
+                }
+                try {
+                    connection.inputStream.use { input ->
+                        archiveFile.outputStream().use { output -> input.copyTo(output) }
+                    }
+                } finally {
+                    connection.disconnect()
+                }
+                val actualSha256 = MessageDigest.getInstance("SHA-256")
+                    .digest(archiveFile.readBytes())
+                    .joinToString("") { "%02x".format(it) }
+                if (actualSha256 != archiveSha256) {
+                    throw IOException("HEV snapshot archive SHA-256 mismatch: " + actualSha256)
+                }
+                var foundExe = false
+                var foundWintun = false
+                ZipInputStream(archiveFile.inputStream()).use { zip ->
+                    var entry = zip.nextEntry
+                    while (entry != null) {
+                        when {
+                            !entry.isDirectory && entry.name.substringAfterLast('/') == "hev-socks5-tunnel.exe" -> {
+                                tempExe.outputStream().use { output -> zip.copyTo(output) }
+                                foundExe = true
+                            }
+                            !entry.isDirectory && entry.name.substringAfterLast('/') == "wintun.dll" -> {
+                                tempWintun.outputStream().use { output -> zip.copyTo(output) }
+                                foundWintun = true
+                            }
+                        }
+                        zip.closeEntry()
+                        entry = zip.nextEntry
+                    }
+                }
+                if (!foundExe || tempExe.length() <= 100_000L) {
+                    throw IOException("HEV snapshot archive is missing a valid Windows executable")
+                }
+                if (!foundWintun || tempWintun.length() <= 100_000L) {
+                    throw IOException("HEV snapshot archive is missing a valid matching Wintun DLL")
+                }
+                if (!tempExe.renameTo(hevExe)) throw IOException("Could not install HEV snapshot executable")
+                wintunDll.delete()
+                if (!tempWintun.renameTo(wintunDll)) throw IOException("Could not install matching Wintun DLL")
+                versionMarker.writeText(version)
+                println("Installed HEV $version Windows x64 and matching Wintun")
+            } catch (e: Exception) {
+                tempExe.delete()
+                tempWintun.delete()
+                hevExe.delete()
+                versionMarker.delete()
+                throw GradleException("HEV snapshot Windows runtime download/verification failed: " + e.message, e)
+            } finally {
+                archiveFile.delete()
+            }
+        }
+    }
+}
+
 val prepareDesktopAppResources = tasks.register<Sync>("prepareDesktopAppResources") {
-    dependsOn(buildCloakWindows)
+    dependsOn(buildCloakWindows, prepareHevWindowsRuntime)
     description = "Stage required Windows runtime binaries, DLLs, and routing SRS files for Compose Desktop distribution"
     into(preparedDesktopAppResourcesDir)
     from(desktopBinSourceDir) {
