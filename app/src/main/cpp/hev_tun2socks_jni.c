@@ -4,6 +4,7 @@
 #include <android/log.h>
 
 #include "hev-main.h"
+#include "hev-config-const.h"
 #include "jni_package_config.h"
 
 #define TAG "HevTun2SocksJNI"
@@ -56,8 +57,7 @@ native_get_stats (JNIEnv *env, jobject thiz)
 static jint
 native_get_version (JNIEnv *env, jobject thiz)
 {
-    /* Return a constant for smoke test validation */
-    return 2171;
+    return MAJOR_VERSION * 1000 + MINOR_VERSION * 10 + MICRO_VERSION;
 }
 
 static JNINativeMethod g_methods[] = {
