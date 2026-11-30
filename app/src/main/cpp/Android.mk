@@ -18,8 +18,8 @@ LOCAL_SRC_FILES := hev_tun2socks_jni.c
 LOCAL_C_INCLUDES := \
     $(LOCAL_PATH) \
     $(HEV_SOURCE_DIR)/src \
-    $(HEV_SOCKS5_TUNNEL_PATH)/src/misc \
-    $(HEV_SOCKS5_TUNNEL_PATH)/src/core/include
+    $(HEV_SOURCE_DIR)/src/misc \
+    $(HEV_SOURCE_DIR)/src/core/include
 
 LOCAL_CFLAGS := -DFD_SET_DEFINED -DSOCKLEN_T_DEFINED -DENABLE_LIBRARY
 LOCAL_CFLAGS += -DCOMMIT_ID=\"9a06bc6\"
