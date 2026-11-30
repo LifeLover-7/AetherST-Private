@@ -64,6 +64,21 @@ class FxaVerificationRequiredException(
 ) : IllegalStateException(message)
 
 /**
+ * Server-reported Firefox IP Protection account allowance. A null field means
+ * Guardian did not provide that value; callers must never render it as zero.
+ */
+data class FirefoxAccountUsage(
+    val quotaLimitBytes: Long?,
+    val quotaRemainingBytes: Long?,
+    val quotaResetAt: String?,
+    val subscribed: Boolean?,
+    val maxBytes: Long?,
+    val limitedBandwidth: Boolean?,
+    val quotaExhausted: Boolean,
+    val fetchedAtEpochMs: Long
+)
+
+/**
  * Two-stage chained tunnel: Aether (Stage 1 anti-censorship) -> Firefox VPN / Mozilla Fastly (Stage 2 exit node).
  *
  * Implements the verified Mozilla Firefox VPN / FoxyVPN / Kumiho protocol specification:
@@ -2786,6 +2801,131 @@ class FirefoxVpnExitTunnel(
          * Mozilla IP Protection retries transient Guardian 5xx responses after 500ms.
          * Keep retries bounded; authentication, quota, and certificate failures are not retried.
          */
+        internal fun parseGuardianQuotaHeaders(
+            limitHeader: String?,
+            remainingHeader: String?,
+            resetHeader: String?,
+            httpStatus: Int
+        ): FirefoxAccountUsage? {
+            if (httpStatus !in 200..299 && httpStatus != 429) return null
+            val limit = limitHeader?.trim()?.toLongOrNull()?.takeIf { it >= 0L }
+            val remaining = remainingHeader?.trim()?.toLongOrNull()?.takeIf { it >= 0L }
+            val reset = resetHeader?.trim()?.takeIf { it.isNotEmpty() }
+            val exhausted = httpStatus == 429 || remaining == 0L
+            if (limit == null && remaining == null && reset == null && !exhausted) return null
+            return FirefoxAccountUsage(
+                quotaLimitBytes = limit,
+                quotaRemainingBytes = remaining,
+                quotaResetAt = reset,
+                subscribed = null,
+                maxBytes = null,
+                limitedBandwidth = null,
+                quotaExhausted = exhausted,
+                fetchedAtEpochMs = 0L
+            )
+        }
+
+        private data class GuardianAccountStatus(
+            val subscribed: Boolean?,
+            val maxBytes: Long?,
+            val limitedBandwidth: Boolean?
+        )
+
+        private fun requestGuardianAccountStatus(
+            client: OkHttpClient,
+            fxaAccessToken: String
+        ): GuardianAccountStatus? {
+            val request = Request.Builder()
+                .url("$GUARDIAN_API_BASE/api/v1/fpn/status")
+                .header("Authorization", "Bearer $fxaAccessToken")
+                .header("User-Agent", MOZILLA_VPN_UA)
+                .header("Accept", "application/json")
+                .get()
+                .build()
+            return client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return@use null
+                val body = response.body?.string().orEmpty()
+                if (body.isBlank()) return@use null
+                val json = runCatching { jsonParser.parseToJsonElement(body).jsonObject }.getOrNull()
+                    ?: return@use null
+                GuardianAccountStatus(
+                    subscribed = json["subscribed"]?.jsonPrimitive?.booleanOrNull,
+                    maxBytes = json["maxBytes"]?.jsonPrimitive?.content?.toLongOrNull(),
+                    limitedBandwidth = json["limited_bandwidth"]?.jsonPrimitive?.booleanOrNull
+                )
+            }
+        }
+
+        suspend fun fetchAccountUsage(
+            rawTokenOrBundle: String,
+            socksHost: String = "127.0.0.1",
+            socksPort: Int = 2020
+        ): Result<FirefoxAccountUsage> = withContext(Dispatchers.IO) {
+            runCatching {
+                val trimmed = rawTokenOrBundle.trim()
+                require(trimmed.isNotEmpty()) { "Firefox Account credential is empty" }
+
+                var sessionTokenHex: String? = null
+                var oauthAccessToken: String? = null
+                when {
+                    trimmed.startsWith("fxa:", ignoreCase = true) -> {
+                        val parts = trimmed.split(":")
+                        sessionTokenHex = parts.getOrNull(1)
+                            ?.takeIf { it.matches(Regex("""^[0-9a-fA-F]{64}$""")) }
+                        oauthAccessToken = parts.getOrNull(2)?.takeIf { it.isNotBlank() }
+                    }
+                    trimmed.startsWith("{") -> {
+                        val json = runCatching { jsonParser.parseToJsonElement(trimmed).jsonObject }.getOrNull()
+                        sessionTokenHex = json?.get("sessionToken")?.jsonPrimitive?.content
+                            ?.takeIf { it.matches(Regex("""^[0-9a-fA-F]{64}$""")) }
+                        oauthAccessToken = json?.get("access_token")?.jsonPrimitive?.content
+                            ?.takeIf { it.isNotBlank() }
+                    }
+                    trimmed.matches(Regex("""^[0-9a-fA-F]{64}$""")) -> {
+                        sessionTokenHex = trimmed
+                    }
+                    trimmed.startsWith("eyJ") && trimmed.count { it == '.' } == 2 -> {
+                        throw IllegalArgumentException(
+                            "This saved value contains only a short-lived Guardian ProxyPass. Sign in again to refresh the Firefox Account session before checking allowance."
+                        )
+                    }
+                    else -> oauthAccessToken = trimmed.removePrefix("Bearer ").removePrefix("bearer ").trim()
+                }
+
+                val client = buildClient(socksHost, socksPort, timeoutSec = 15)
+                if (oauthAccessToken.isNullOrBlank() && !sessionTokenHex.isNullOrBlank()) {
+                    oauthAccessToken = exchangeSessionTokenForOAuth(client, sessionTokenHex!!)
+                }
+                val oauth = oauthAccessToken?.takeIf { it.isNotBlank() }
+                    ?: throw IllegalArgumentException(
+                        "The saved Firefox credential does not contain an OAuth account session. Sign in with Firefox WebView or email/password again."
+                    )
+
+                var quotaSnapshot: FirefoxAccountUsage? = null
+                val tokenFailure = runCatching {
+                    requestGuardianProxyPass(client, oauth) { quotaSnapshot = it }
+                }.exceptionOrNull()
+                val accountStatus = runCatching {
+                    requestGuardianAccountStatus(client, oauth)
+                }.getOrNull()
+
+                if (quotaSnapshot == null && accountStatus == null) {
+                    throw tokenFailure ?: IllegalStateException("Guardian did not return account allowance information")
+                }
+
+                FirefoxAccountUsage(
+                    quotaLimitBytes = quotaSnapshot?.quotaLimitBytes,
+                    quotaRemainingBytes = quotaSnapshot?.quotaRemainingBytes,
+                    quotaResetAt = quotaSnapshot?.quotaResetAt,
+                    subscribed = accountStatus?.subscribed,
+                    maxBytes = accountStatus?.maxBytes,
+                    limitedBandwidth = accountStatus?.limitedBandwidth,
+                    quotaExhausted = quotaSnapshot?.quotaExhausted == true,
+                    fetchedAtEpochMs = System.currentTimeMillis()
+                )
+            }
+        }
+
         internal fun guardianRetryDelayMs(status: Int, attempt: Int): Long? =
             if (attempt in 1 until 3 && status in 500..599) 500L else null
 
@@ -2810,7 +2950,11 @@ class FirefoxVpnExitTunnel(
          * using `User-Agent: MozillaVPN/2.35.0 (sys:linux; iap:true)` and auto-activating via
          * `POST https://vpn.mozilla.org/api/v1/fpn/activate` on HTTP 401/403.
          */
-        private fun requestGuardianProxyPass(client: OkHttpClient, fxaAccessToken: String): String {
+        private fun requestGuardianProxyPass(
+            client: OkHttpClient,
+            fxaAccessToken: String,
+            quotaSink: ((FirefoxAccountUsage) -> Unit)? = null
+        ): String {
             val mediaJson = "application/json; charset=utf-8".toMediaType()
             val tokenUrl = "$GUARDIAN_API_BASE/api/v1/fpn/token"
             val activateUrl = "$GUARDIAN_API_BASE/api/v1/fpn/activate"
@@ -2834,6 +2978,12 @@ class FirefoxVpnExitTunnel(
                     client.newCall(req).execute().use { resp ->
                         jwtClockPolicy.calibrateFromHttpDate(resp.header("Date"))
                         lastStatus = resp.code
+                        parseGuardianQuotaHeaders(
+                            limitHeader = resp.header("X-Quota-Limit"),
+                            remainingHeader = resp.header("X-Quota-Remaining"),
+                            resetHeader = resp.header("X-Quota-Reset"),
+                            httpStatus = resp.code
+                        )?.let { quotaSink?.invoke(it) }
                         val responseBody = resp.body?.string().orEmpty()
                         if (resp.isSuccessful) {
                             val obj = jsonParser.parseToJsonElement(responseBody).jsonObject
