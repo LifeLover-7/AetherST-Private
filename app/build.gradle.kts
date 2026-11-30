@@ -352,7 +352,7 @@ val preparePsiphonAar = tasks.register("preparePsiphonAar") {
     val expectedSha1 = "fa63003718d3569b4c07d520ccaaa326eb8d742a"
     fun sha1(file: File): String = MessageDigest.getInstance("SHA-1")
       .digest(file.readBytes())
-      .joinToString("") { "%02x".format(it) }
+      .joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
     if (!target.isFile || sha1(target) != expectedSha1) {
       target.parentFile.mkdirs()
       val temp = File(target.parentFile, target.name + ".tmp")
