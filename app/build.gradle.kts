@@ -3,7 +3,6 @@ import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URI
-import java.security.MessageDigest
 import java.util.zip.GZIPInputStream
 import java.util.zip.ZipInputStream
 
@@ -189,97 +188,6 @@ run {
   }
 
 
-  if (System.getProperty("os.name").orEmpty().lowercase().contains("win")) {
-    // Pin the official HEV 2.20.0 snapshot Windows x64 archive and verify its published SHA-256.
-    val hevVersion = "2.20.0-snap+2d5b099"
-    val hevZipSha256 = "8879b8e4ba7a415c06345e0551bc4f42e30cdbe120d388768b1ceef7f81d3d5b"
-    val hevExe = File(desktopBinDir, "hev-socks5-tunnel.exe")
-    val hevWintunDll = File(desktopBinDir, "wintun.dll")
-    val hevVersionMarker = File(desktopBinDir, "hev-socks5-tunnel.version")
-    val hevBundleIsCurrent = hevExe.isFile && hevExe.length() > 100_000L &&
-        hevWintunDll.isFile && hevWintunDll.length() > 100_000L &&
-        hevVersionMarker.isFile && hevVersionMarker.readText().trim() == hevVersion
-    if (!hevBundleIsCurrent) {
-      hevExe.delete()
-      hevVersionMarker.delete()
-      val hevTempExe = File(desktopBinDir, "hev-socks5-tunnel.exe.tmp")
-      val hevTempWintun = File(desktopBinDir, "wintun.dll.tmp")
-      val hevZip = File(buildDir, "hev-socks5-tunnel-win-x64-snapshot-2d5b099.zip")
-      hevTempExe.delete()
-      hevTempWintun.delete()
-      hevZip.parentFile.mkdirs()
-      try {
-        val hevUrl = URI("https://github.com/heiher/hev-socks5-tunnel/releases/download/snapshot/hev-socks5-tunnel-win-x64.zip").toURL()
-        val hevConn = (hevUrl.openConnection() as HttpURLConnection).apply {
-          connectTimeout = 20000
-          readTimeout = 90000
-          instanceFollowRedirects = true
-        }
-        hevConn.inputStream.use { input -> hevZip.outputStream().use { output -> input.copyTo(output) } }
-        hevConn.disconnect()
-        val actualSha256 = MessageDigest.getInstance("SHA-256").digest(hevZip.readBytes())
-            .joinToString("") { "%02x".format(it) }
-        if (actualSha256 != hevZipSha256) {
-          throw IOException("HEV snapshot Windows archive SHA-256 mismatch: $actualSha256")
-        }
-        var foundExe = false
-        var foundWintun = false
-        ZipInputStream(hevZip.inputStream()).use { zis ->
-          var entry = zis.nextEntry
-          while (entry != null) {
-            when {
-              !entry.isDirectory && entry.name.substringAfterLast('/') == "hev-socks5-tunnel.exe" -> {
-                hevTempExe.outputStream().use { output ->
-                  val buffer = ByteArray(32768)
-                  while (true) {
-                    val n = zis.read(buffer)
-                    if (n < 0) break
-                    output.write(buffer, 0, n)
-                  }
-                }
-                foundExe = true
-              }
-              !entry.isDirectory && entry.name.substringAfterLast('/') == "wintun.dll" -> {
-                hevTempWintun.outputStream().use { output ->
-                  val buffer = ByteArray(32768)
-                  while (true) {
-                    val n = zis.read(buffer)
-                    if (n < 0) break
-                    output.write(buffer, 0, n)
-                  }
-                }
-                foundWintun = true
-              }
-            }
-            zis.closeEntry()
-            entry = zis.nextEntry
-          }
-        }
-        if (!foundExe || hevTempExe.length() <= 100_000L) {
-          throw IOException("The verified HEV snapshot Windows archive did not contain a valid executable")
-        }
-        if (!foundWintun || hevTempWintun.length() <= 100_000L) {
-          throw IOException("The verified HEV snapshot Windows archive did not contain a valid Wintun DLL")
-        }
-        if (!hevTempExe.renameTo(hevExe)) throw IOException("Could not install HEV snapshot Windows executable")
-        hevWintunDll.delete()
-        if (!hevTempWintun.renameTo(hevWintunDll)) throw IOException("Could not install matching Wintun DLL")
-        hevVersionMarker.writeText(hevVersion)
-        println("Installed HEV $hevVersion Windows x64 and matching Wintun (" + hevExe.length() + " bytes)")
-      } catch (e: Exception) {
-        hevTempExe.delete()
-        hevTempWintun.delete()
-        hevExe.delete()
-        hevVersionMarker.delete()
-        if (System.getenv("CI") == "true") {
-          throw GradleException("HEV $hevVersion Windows binary download/verification failed: " + e.message, e)
-        }
-        println("HEV $hevVersion Windows binary download/verification failed: " + e.message)
-      } finally {
-        hevZip.delete()
-      }
-    }
-  }
 }
 
 android {
