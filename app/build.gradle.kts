@@ -3,6 +3,7 @@ import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URI
+import java.security.MessageDigest
 import java.util.zip.GZIPInputStream
 import java.util.zip.ZipInputStream
 
@@ -187,6 +188,74 @@ run {
     }
   }
 
+
+  // 3. Pin the official HEV 2.20.0 Windows x64 release binary and verify its published SHA-256.
+  val hevVersion = "2.20.0"
+  val hevZipSha256 = "34fb2bef8000c2c6f948694caeaaf90ee0c307a124e8e436485953804b06c99d"
+  val hevExe = File(desktopBinDir, "hev-socks5-tunnel.exe")
+  val hevVersionMarker = File(desktopBinDir, "hev-socks5-tunnel.version")
+  val hevBundleIsCurrent = hevExe.isFile && hevExe.length() > 100_000L &&
+      hevVersionMarker.isFile && hevVersionMarker.readText().trim() == hevVersion
+  if (!hevBundleIsCurrent) {
+    hevExe.delete()
+    hevVersionMarker.delete()
+    val hevTempExe = File(desktopBinDir, "hev-socks5-tunnel.exe.tmp")
+    val hevZip = File(buildDir, "hev-socks5-tunnel-win-x64-2.20.0.zip")
+    hevTempExe.delete()
+    hevZip.parentFile.mkdirs()
+    try {
+      val hevUrl = URI("https://github.com/heiher/hev-socks5-tunnel/releases/download/2.20.0/hev-socks5-tunnel-win-x64.zip").toURL()
+      val hevConn = (hevUrl.openConnection() as HttpURLConnection).apply {
+        connectTimeout = 20000
+        readTimeout = 90000
+        instanceFollowRedirects = true
+      }
+      hevConn.inputStream.use { input -> hevZip.outputStream().use { output -> input.copyTo(output) } }
+      hevConn.disconnect()
+      val actualSha256 = MessageDigest.getInstance("SHA-256").digest(hevZip.readBytes())
+          .joinToString("") { "%02x".format(it) }
+      if (actualSha256 != hevZipSha256) {
+        throw IOException("HEV 2.20.0 Windows archive SHA-256 mismatch: $actualSha256")
+      }
+      var found = false
+      ZipInputStream(hevZip.inputStream()).use { zis ->
+        var entry = zis.nextEntry
+        while (entry != null) {
+          if (!entry.isDirectory && entry.name.substringAfterLast('/') == "hev-socks5-tunnel.exe") {
+            hevTempExe.outputStream().use { output ->
+              val buffer = ByteArray(32768)
+              while (true) {
+                val n = zis.read(buffer)
+                if (n < 0) break
+                output.write(buffer, 0, n)
+              }
+            }
+            found = true
+            break
+          }
+          zis.closeEntry()
+          entry = zis.nextEntry
+        }
+      }
+      if (!found || hevTempExe.length() <= 100_000L) {
+        throw IOException("The verified HEV 2.20.0 Windows archive did not contain a valid executable")
+      }
+      if (!hevTempExe.renameTo(hevExe)) throw IOException("Could not install HEV 2.20.0 Windows executable")
+      hevVersionMarker.writeText(hevVersion)
+      println("Installed HEV $hevVersion Windows x64 (" + hevExe.length() + " bytes)")
+    } catch (e: Exception) {
+      hevTempExe.delete()
+      hevExe.delete()
+      hevVersionMarker.delete()
+      if (System.getenv("CI") == "true") {
+        throw GradleException("HEV $hevVersion Windows binary download/verification failed: " + e.message, e)
+      }
+      println("HEV $hevVersion Windows binary download/verification failed: " + e.message)
+    } finally {
+      hevZip.delete()
+    }
+  }
+
 }
 
 android {
@@ -277,6 +346,61 @@ android {
     jniLibs {
       useLegacyPackaging = true
     }
+  }
+}
+
+
+// Build the official HEV 2.20.0 source with this app's API-24 floor and custom JNI bridge.
+// The upstream Android AAR is built for API 29; compiling source here preserves Android 7 compatibility.
+val prepareHevSource by tasks.registering {
+  group = "build setup"
+  description = "Fetch and pin upstream HEV 2.20.0 source and submodules for Android NDK builds"
+  val sourceDir = layout.buildDirectory.dir("generated/hev-socks5-tunnel-2.20.0").get().asFile
+  val expectedCommit = "75dbc1e9ace6c70d3d1b94df7c283efe1de7effc"
+  inputs.property("hevVersion", "2.20.0")
+  outputs.dir(sourceDir)
+  doLast {
+    if (!File(sourceDir, ".git").isDirectory) {
+      sourceDir.deleteRecursively()
+      sourceDir.parentFile.mkdirs()
+      exec {
+        commandLine(
+          "git", "clone", "--recursive", "--depth", "1", "--shallow-submodules",
+          "--branch", "2.20.0",
+          "https://github.com/heiher/hev-socks5-tunnel.git",
+          sourceDir.absolutePath
+        )
+      }
+    }
+    val revisionOutput = java.io.ByteArrayOutputStream()
+    exec {
+      workingDir(sourceDir)
+      commandLine("git", "rev-parse", "HEAD")
+      standardOutput = revisionOutput
+    }
+    val actualCommit = revisionOutput.toString().trim()
+    if (actualCommit != expectedCommit) {
+      throw GradleException("Unexpected HEV source revision: $actualCommit (expected $expectedCommit)")
+    }
+    val upstreamAndroidMk = File(sourceDir, "Android.mk")
+    val upstreamText = upstreamAndroidMk.readText()
+    val originalSourceList = "HEV_SOCKS5_TUNNEL_SRC := \$(patsubst \$(SRCDIR)/%,src/%,\$(SRCFILES))"
+    val filteredSourceList = "HEV_SOCKS5_TUNNEL_SRC := \$(filter-out src/hev-jni.c,\$(patsubst \$(SRCDIR)/%,src/%,\$(SRCFILES)))"
+    if (upstreamText.contains(originalSourceList)) {
+      upstreamAndroidMk.writeText(upstreamText.replace(originalSourceList, filteredSourceList))
+    } else if (!upstreamText.contains(filteredSourceList)) {
+      throw GradleException("HEV 2.20.0 Android.mk layout changed; refusing an unsafe JNI patch")
+    }
+    println("Prepared HEV 2.20.0 source at pinned commit " + actualCommit)
+  }
+}
+
+tasks.matching { it.name == "preBuild" }.configureEach {
+  dependsOn(prepareHevSource)
+}
+tasks.configureEach {
+  if (name.startsWith("configureNdkBuild") || name.startsWith("buildNdkBuild")) {
+    dependsOn(prepareHevSource)
   }
 }
 
