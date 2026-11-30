@@ -108,7 +108,6 @@ fun AboutUsScreen(
                     )
                 }
             }
-            item { AboutFooter() }
         }
     }
 }
@@ -142,7 +141,6 @@ private fun AboutHero(appVersion: String) {
             verticalAlignment = Alignment.CenterVertically
         ) {
             VersionChip(label = strings.ABOUT_VERSION_APP, value = appVersion)
-            VersionChip(label = strings.ABOUT_VERSION_AETHER, value = "2.0.0")
             VersionChip(label = strings.ABOUT_VERSION_HEV, value = "2.17.1")
         }
     }
@@ -216,47 +214,4 @@ private fun SectionTitle(text: String) {
         letterSpacing = 0.5.sp,
         modifier = Modifier.padding(bottom = 8.dp)
     )
-}
-
-@Composable
-private fun AboutFooter() {
-    val strings = LocalAppStrings.current
-    val colors = appColors()
-    Column(
-        modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
-        horizontalAlignment = Alignment.CenterHorizontally
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                text = strings.ABOUT_FOOTER_BUILT,
-                style = MaterialTheme.typography.bodySmall,
-                color = colors.textSecondary,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Medium
-            )
-            Icon(
-                imageVector = Icons.Default.Favorite,
-                contentDescription = null,
-                tint = Color(0xFFFF375F),
-                modifier = Modifier.size(14.dp)
-            )
-            Text(
-                text = strings.ABOUT_FOOTER_BY,
-                style = MaterialTheme.typography.bodySmall,
-                color = colors.textSecondary,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Medium
-            )
-        }
-        Spacer(Modifier.height(8.dp))
-        Text(
-            text = strings.ABOUT_FOOTER_DESC,
-            style = MaterialTheme.typography.bodySmall,
-            color = colors.textSecondary.copy(alpha = 0.7f),
-            textAlign = TextAlign.Center,
-            fontSize = 11.sp,
-            lineHeight = 16.sp,
-            modifier = Modifier.padding(horizontal = 24.dp)
-        )
-    }
 }
