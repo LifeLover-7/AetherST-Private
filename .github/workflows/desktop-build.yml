@@ -81,7 +81,7 @@ jobs:
           if ((Get-Content $marker -Raw).Trim() -ne "2.20.0-snap+2d5b099") { throw "Unexpected HEV version marker" }
           $versionOutput = (& $exe --version 2>&1 | Out-String)
           Write-Output $versionOutput
-          if ($versionOutput -notmatch "Version:\s+2\.20\.0") { throw "HEV executable does not report the pinned snapshot commit" }
+          if ($versionOutput -notmatch "Version:\s+2\.20\.0\s+2d5b099") { throw "HEV executable does not report the pinned snapshot commit" }
 
       - name: Stop Gradle Daemon
         if: always()
