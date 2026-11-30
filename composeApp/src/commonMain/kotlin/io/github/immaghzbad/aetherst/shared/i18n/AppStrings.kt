@@ -342,8 +342,7 @@ interface AppStrings {
     val ABOUT_ARCHITECTURE: String
     val ABOUT_LINKS: String
     val ABOUT_VERSION_APP: String
-    val ABOUT_VERSION_AETHER: String
-    val ABOUT_VERSION_HEV: String
+    val ABOUT_VERSION_SINGBOX: String
     val ABOUT_OVERVIEW_DESC: String
     val ABOUT_WHY_CENSORSHIP: String
     val ABOUT_WHY_CENSORSHIP_DESC: String
