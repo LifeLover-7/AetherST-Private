@@ -1198,18 +1198,32 @@ class AetherVpnService : VpnService() {
         lastStatsHealthCheckMs = android.os.SystemClock.elapsedRealtime()
         statsJob = scope.launch {
             var previousCounters: Pair<Long, Long>? = null
+            var idleZeroSnapshotPublished = false
             var consecutiveIdleSamples = 0
             while (isActive) {
-                val counters = updateTraffic()
+                val counters = readTrafficCounters()
                 if (counters != null) {
-                    if (counters == previousCounters) {
+                    val countersUnchanged = counters == previousCounters
+                    if (io.github.immaghzbad.aetherst.shared.core.LayeredHealthMonitor.shouldPublishTrafficSnapshot(
+                            previousCounters, counters, idleZeroSnapshotPublished
+                        )
+                    ) {
+                        getController().setTraffic(counters.first, counters.second)
+                        // Send one idle sample to reset throughput to zero, then stop
+                        // generating identical StateFlow/Compose updates.
+                        idleZeroSnapshotPublished = countersUnchanged
+                    }
+                    if (countersUnchanged) {
                         consecutiveIdleSamples++
                     } else {
                         consecutiveIdleSamples = 0
+                        idleZeroSnapshotPublished = false
                     }
                     previousCounters = counters
                 } else {
                     consecutiveIdleSamples = 0
+                    previousCounters = null
+                    idleZeroSnapshotPublished = false
                 }
 
                 val now = android.os.SystemClock.elapsedRealtime()
@@ -1229,7 +1243,7 @@ class AetherVpnService : VpnService() {
                     }
                 }
 
-                // Keep live throughput responsive under load, but back off to 8 seconds
+                // Keep live throughput responsive under load, then back off to 12 seconds
                 // after sustained idleness. Never sleep past the next Layer-2 health deadline.
                 val healthRemainingMs = if (wgExitTunnel != null || firefoxVpnTunnel != null) {
                     (30_000L - (android.os.SystemClock.elapsedRealtime() - lastStatsHealthCheckMs)).coerceAtLeast(1L)
@@ -1291,14 +1305,12 @@ class AetherVpnService : VpnService() {
         statsJob = null
     }
 
-    private fun updateTraffic(): Pair<Long, Long>? {
-        val counters = if (activeTunnelEngine == TunnelEngine.HEV_TUN2SOCKS) {
+    private fun readTrafficCounters(): Pair<Long, Long>? {
+        return if (activeTunnelEngine == TunnelEngine.HEV_TUN2SOCKS) {
             hevEngine?.stats?.value?.let { it.txBytes to it.rxBytes }
         } else {
             socksBridge?.getStats()?.let { it.txBytes to it.rxBytes }
-        } ?: return null
-        getController().setTraffic(counters.first, counters.second)
-        return counters
+        }
     }
 
     private fun showInitialNotification() {
