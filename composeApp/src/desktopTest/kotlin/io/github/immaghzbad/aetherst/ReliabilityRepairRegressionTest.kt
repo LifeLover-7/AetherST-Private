@@ -14,6 +14,7 @@ import io.github.immaghzbad.aetherst.shared.data.SpeedTestRepository
 import io.github.immaghzbad.aetherst.shared.model.*
 import io.github.immaghzbad.aetherst.shared.net.ProtonConfigImportPolicy
 import io.github.immaghzbad.aetherst.shared.net.WireGuardExitTunnel
+import io.github.immaghzbad.aetherst.shared.net.FirefoxVpnExitTunnel
 import io.github.immaghzbad.aetherst.shared.util.WireGuardConfigParser
 import io.github.immaghzbad.aetherst.shared.net.matchStrictRfc6125Hostname
 import io.github.immaghzbad.aetherst.shared.net.verifyPeerCertificateHostname
