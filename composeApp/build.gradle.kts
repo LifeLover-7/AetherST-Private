@@ -160,7 +160,8 @@ val prepareDesktopAppResources = tasks.register<Sync>("prepareDesktopAppResource
             "msys-2.0.dll",
             "wintun.dll",
             "cloak.exe",
-            "sing-box.version"
+            "sing-box.version",
+            "hev-socks5-tunnel.version"
         )
         into("windows/bin")
     }
