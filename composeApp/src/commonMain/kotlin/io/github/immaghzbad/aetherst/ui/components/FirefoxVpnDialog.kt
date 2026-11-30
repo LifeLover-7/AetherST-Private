@@ -426,8 +426,9 @@ fun FirefoxVpnDialog(
                                 )
                             }
                             snapshot.quotaResetAt?.let { reset ->
+                                val resetLabel = formatFirefoxQuotaReset(reset)
                                 Text(
-                                    text = if (isFa) "زمان بازنشانی اعلام‌شده توسط سرور: $reset" else "Server quota reset: $reset",
+                                    text = if (isFa) "زمان بازنشانی اعلام‌شده توسط سرور: $resetLabel" else "Server quota reset: $resetLabel",
                                     color = AppPalette.textSecondary,
                                     fontSize = 10.sp
                                 )
@@ -665,6 +666,14 @@ fun FirefoxVpnDialog(
             }
         }
     }
+}
+
+private fun formatFirefoxQuotaReset(rawValue: String): String {
+    val epoch = rawValue.toLongOrNull() ?: return rawValue
+    val millis = if (epoch >= 100_000_000_000L) epoch else epoch * 1_000L
+    val formatter = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm 'UTC'", java.util.Locale.US)
+    formatter.timeZone = java.util.TimeZone.getTimeZone("UTC")
+    return runCatching { formatter.format(java.util.Date(millis)) }.getOrDefault(rawValue)
 }
 
 private fun formatFirefoxDataSize(bytes: Long): String {
