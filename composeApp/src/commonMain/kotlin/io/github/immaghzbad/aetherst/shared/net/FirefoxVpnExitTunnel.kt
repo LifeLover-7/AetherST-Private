@@ -332,16 +332,16 @@ class FirefoxVpnExitTunnel(
     private fun stopInternalAsync() {
         val wasRunning = isRunning.getAndSet(false)
         verifiedExitIp = null
-        val stoppedExecutor: ThreadPoolExecutor
-        val clientsToClose: List<Socket>
-        synchronized(workerLifecycleLock) {
-            stoppedExecutor = executor
+        val stopSnapshot = synchronized(workerLifecycleLock) {
+            val oldExecutor = executor
             executor = createWorkerExecutor()
-            clientsToClose = activeClientSockets.toList()
+            val clients = activeClientSockets.toList()
             activeClientSockets.clear()
-            stoppedExecutor.shutdownNow()
+            oldExecutor.shutdownNow()
+            oldExecutor to clients
         }
-        clientsToClose.forEach { runCatching { it.close() } }
+        val stoppedExecutor = stopSnapshot.first
+        stopSnapshot.second.forEach { runCatching { it.close() } }
         val ren = renewalThread; renewalThread = null
         val ss = socksServerSocket; socksServerSocket = null
         val hs = httpServerSocket; httpServerSocket = null
@@ -350,13 +350,17 @@ class FirefoxVpnExitTunnel(
         val udpStreams = udpConnectStreams.values.toList()
         udpConnectStreams.clear()
         passRefresher.reset()
+
+        // Close listeners before a replacement tunnel can bind the same ports or
+        // let an old accept loop submit work into the replacement executor.
+        runCatching { ren?.interrupt() }
+        runCatching { ss?.close() }
+        runCatching { hs?.close() }
+        runCatching { us?.close() }
+        runCatching { warmHttp1Pool.closeAll() }
+
         Thread({
-            runCatching { ren?.interrupt() }
-            runCatching { ss?.close() }
-            runCatching { hs?.close() }
-            runCatching { us?.close() }
             udpStreams.forEach { runCatching { it.close() } }
-            runCatching { warmHttp1Pool.closeAll() }
             runCatching { h2?.close() }
             runCatching { stoppedExecutor.awaitTermination(500L, TimeUnit.MILLISECONDS) }
         }, "FirefoxVpn-AsyncStop").apply { isDaemon = true; start() }
