@@ -46,7 +46,7 @@ jobs:
           fi
 
           # Keep verified upstream binaries byte-for-byte; avoid repacking signed/runtime executables.
-          echo "=== Check bin folder after UPX compression ==="
+          echo "=== Check verified runtime binaries before packaging ==="
           ls -la composeApp/src/desktopMain/resources/bin
 
       - name: Run Desktop Test Suite
