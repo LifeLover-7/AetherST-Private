@@ -154,6 +154,7 @@ val desktopRoutingSourceDir = project.layout.projectDirectory.dir("src/desktopMa
 val preparedDesktopAppResourcesDir = project.layout.buildDirectory.dir("desktopAppResources")
 
 val prepareHevWindowsRuntime = tasks.register("prepareHevWindowsRuntime") {
+    notCompatibleWithConfigurationCache("Downloads and stages the pinned HEV Windows runtime")
     group = "build setup"
     description = "Download and verify the pinned HEV snapshot Windows x64 runtime and matching Wintun DLL"
     val binDir = project.file("src/desktopMain/resources/bin")
@@ -319,6 +320,7 @@ val preparePsiphonWindowsRuntime = tasks.register("preparePsiphonWindowsRuntime"
 }
 
 val prepareAetherWindowsRuntime = tasks.register("prepareAetherWindowsRuntime") {
+    notCompatibleWithConfigurationCache("Downloads and stages the pinned Aether Windows runtime")
     group = "build setup"
     description = "Download and verify the official Aether Core 2.4.0 Windows x64 runtime"
     val binDir = project.file("src/desktopMain/resources/bin")
