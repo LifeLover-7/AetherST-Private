@@ -343,6 +343,7 @@ tasks.configureEach {
 
 val psiphonAarFile = layout.buildDirectory.file("generated/psiphon/psiphontunnel-2.0.43.aar")
 val preparePsiphonAar = tasks.register("preparePsiphonAar") {
+  notCompatibleWithConfigurationCache("Downloads and cryptographically verifies an external Android runtime")
   group = "build setup"
   description = "Fetch and verify the official Psiphon 2.0.43 Android library"
   inputs.property("psiphonVersion", "2.0.43")
@@ -393,6 +394,7 @@ val preparePsiphonAar = tasks.register("preparePsiphonAar") {
 }
 
 val prepareAetherAndroidCore = tasks.register("prepareAetherAndroidCore") {
+  notCompatibleWithConfigurationCache("Downloads, verifies, and stages external Aether Android runtime files")
   group = "build setup"
   description = "Fetch and verify Aether Core 2.4.0 Android API-29 binaries while preserving the API-24 legacy fallback"
   val specs = listOf(
@@ -453,25 +455,64 @@ val prepareAetherAndroidCore = tasks.register("prepareAetherAndroidCore") {
         continue
       }
       val archive = layout.buildDirectory.file("aether-android-" + archiveArch + "-v2.4.0.tar.gz").get().asFile
+      val downloadTemp = File(archive.parentFile, archive.name + ".download")
       val tempCore = File(jniDir, "libaether_api29.so.tmp")
       target.delete()
       ptDir.deleteRecursively()
       licensesDir.deleteRecursively()
       tempCore.delete()
       archive.parentFile.mkdirs()
+      archive.delete()
+      downloadTemp.delete()
       try {
-        val url = URI("https://github.com/CluvexStudio/Aether/releases/download/v2.4.0/aether-android-" + archiveArch + ".tar.gz").toURL()
-        val connection = (url.openConnection() as HttpURLConnection).apply {
-          connectTimeout = 20000
-          readTimeout = 240000
-          instanceFollowRedirects = true
+        var verifiedDownload = false
+        var lastDownloadFailure: Exception? = null
+        for (attempt in 1..3) {
+          downloadTemp.delete()
+          try {
+            val url = URI("https://github.com/CluvexStudio/Aether/releases/download/v2.4.0/aether-android-" + archiveArch + ".tar.gz").toURL()
+            val connection = (url.openConnection() as HttpURLConnection).apply {
+              connectTimeout = 20000
+              readTimeout = 240000
+              instanceFollowRedirects = true
+            }
+            try {
+              val responseCode = connection.responseCode
+              if (responseCode !in 200..299) {
+                throw IOException("HTTP " + responseCode + " while downloading Aether Core for " + abi)
+              }
+              val advertisedLength = connection.contentLengthLong
+              connection.inputStream.use { input ->
+                downloadTemp.outputStream().use { output -> input.copyTo(output) }
+              }
+              if (advertisedLength >= 0L && downloadTemp.length() != advertisedLength) {
+                throw IOException("Incomplete Aether Core download for " + abi + ": received " +
+                  downloadTemp.length() + " of " + advertisedLength + " bytes")
+              }
+            } finally {
+              connection.disconnect()
+            }
+            val actualSha256 = sha256(downloadTemp)
+            if (actualSha256 != expectedSha256) {
+              throw IOException("Aether Core 2.4.0 Android archive SHA-256 mismatch for " + abi +
+                " (expected " + expectedSha256 + ", received " + actualSha256 + ")")
+            }
+            if (!downloadTemp.renameTo(archive)) {
+              throw IOException("Could not stage verified Aether Core archive for " + abi)
+            }
+            verifiedDownload = true
+            break
+          } catch (downloadError: Exception) {
+            lastDownloadFailure = downloadError
+            downloadTemp.delete()
+            println("Aether Core " + abi + " download attempt " + attempt + "/3 failed: " + downloadError.message)
+            if (attempt < 3) Thread.sleep(750L * attempt)
+          }
         }
-        try {
-          connection.inputStream.use { input -> archive.outputStream().use { output -> input.copyTo(output) } }
-        } finally {
-          connection.disconnect()
+        if (!verifiedDownload) {
+          throw IOException("Aether Core 2.4.0 download for " + abi + " failed after 3 attempts: " +
+            (lastDownloadFailure?.message ?: "unknown download error"), lastDownloadFailure)
         }
-        if (sha256(archive) != expectedSha256) throw IOException("Aether Core 2.4.0 Android archive SHA-256 mismatch for " + abi)
         GZIPInputStream(archive.inputStream()).use { input ->
           val header = ByteArray(512)
           val copyBuffer = ByteArray(32768)
@@ -557,6 +598,7 @@ val prepareAetherAndroidCore = tasks.register("prepareAetherAndroidCore") {
         throw GradleException("Aether Core 2.4.0 Android update failed for " + abi + ": " + e.message, e)
       } finally {
         archive.delete()
+        downloadTemp.delete()
       }
     }
   }
