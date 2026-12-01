@@ -51,11 +51,11 @@ jobs:
 
       - name: Run Desktop Test Suite
         run: |
-          ./gradlew :composeApp:desktopTest -PskipAndroid=true --no-daemon --console=plain
+          ./gradlew :composeApp:desktopTest -PskipAndroid=true --no-daemon --no-configuration-cache --console=plain
 
       - name: Build EXE and MSI
         run: |
-          ./gradlew :composeApp:packageReleaseDistributionForCurrentOS -PskipAndroid=true --no-daemon --console=plain
+          ./gradlew :composeApp:packageReleaseDistributionForCurrentOS -PskipAndroid=true --no-daemon --no-configuration-cache --console=plain
 
       - name: Verify HEV snapshot Windows runtime
         shell: pwsh
