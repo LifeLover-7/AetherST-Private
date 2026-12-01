@@ -18,6 +18,9 @@ plugins {
 val generatedSingBoxJniDir = layout.buildDirectory.dir("generated/singbox/jniLibs")
 val generatedAetherJniDir = layout.buildDirectory.dir("generated/aether/jniLibs")
 val generatedAetherAssetsDir = layout.buildDirectory.dir("generated/aether/assets")
+val generatedSingBoxJniFile = generatedSingBoxJniDir.get().asFile
+val generatedAetherJniFile = generatedAetherJniDir.get().asFile
+val generatedAetherAssetsFile = generatedAetherAssetsDir.get().asFile
 
 android {
   namespace = "io.github.immaghzbad.aetherst"
@@ -111,8 +114,19 @@ android {
 
   sourceSets {
     getByName("main") {
-      jniLibs.srcDirs("src/main/jniLibs", generatedSingBoxJniDir, generatedAetherJniDir)
-      assets.srcDirs("src/main/assets", generatedAetherAssetsDir)
+      jniLibs.directories.addAll(
+        listOf(
+          "src/main/jniLibs",
+          generatedSingBoxJniFile.absolutePath,
+          generatedAetherJniFile.absolutePath
+        )
+      )
+      assets.directories.addAll(
+        listOf(
+          "src/main/assets",
+          generatedAetherAssetsFile.absolutePath
+        )
+      )
     }
   }
 }
