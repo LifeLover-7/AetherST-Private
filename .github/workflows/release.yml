@@ -57,11 +57,11 @@ jobs:
             --tests "*PortAlignmentConfigTest*" \
             --tests "*BackupRestoreConfigTest*" \
             --tests "*ZeroTrustConfigTest*" \
-            --no-daemon --console=plain
+            --no-daemon --no-configuration-cache --console=plain
 
       - name: Build Android Release APKs
         run: |
-          ./gradlew assembleRelease --no-daemon --console=plain
+          ./gradlew assembleRelease --no-daemon --no-configuration-cache --console=plain
 
       - name: Verify APK native libraries and standardize filenames
         run: |
