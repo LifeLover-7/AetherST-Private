@@ -203,28 +203,35 @@ val prepareHevWindowsRuntime = tasks.register("prepareHevWindowsRuntime") {
                 }
                 var foundExe = false
                 var foundWintun = false
+                val archiveEntries = mutableListOf<String>()
                 ZipInputStream(archiveFile.inputStream()).use { zip ->
                     var entry = zip.nextEntry
                     while (entry != null) {
-                        when {
-                            !entry.isDirectory && entry.name.substringAfterLast('/') == "hev-socks5-tunnel.exe" -> {
-                                tempExe.outputStream().use { output -> zip.copyTo(output) }
-                                foundExe = true
-                            }
-                            !entry.isDirectory && entry.name.substringAfterLast('/') == "wintun.dll" -> {
-                                tempWintun.outputStream().use { output -> zip.copyTo(output) }
-                                foundWintun = true
+                        if (!entry.isDirectory) {
+                            val leaf = entry.name.substringAfterLast('/').lowercase()
+                            archiveEntries.add(entry.name + " (" + entry.size + " bytes)")
+                            when {
+                                leaf == "hev-socks5-tunnel.exe" || leaf == "hev-socks5-tunnel" -> {
+                                    tempExe.outputStream().use { output -> zip.copyTo(output) }
+                                    foundExe = true
+                                }
+                                leaf == "wintun.dll" -> {
+                                    tempWintun.outputStream().use { output -> zip.copyTo(output) }
+                                    foundWintun = true
+                                }
                             }
                         }
                         zip.closeEntry()
                         entry = zip.nextEntry
                     }
                 }
-                if (!foundExe || tempExe.length() <= 100_000L) {
-                    throw IOException("HEV snapshot archive is missing a valid Windows executable")
+                if (!foundExe || tempExe.length() <= 100_000L ||
+                    tempExe.inputStream().use { it.read() != 0x4d || it.read() != 0x5a }) {
+                    throw IOException("HEV snapshot archive is missing a valid Windows PE executable. Entries: " + archiveEntries.joinToString("; "))
                 }
-                if (!foundWintun || tempWintun.length() <= 100_000L) {
-                    throw IOException("HEV snapshot archive is missing a valid matching Wintun DLL")
+                if (!foundWintun || tempWintun.length() <= 100_000L ||
+                    tempWintun.inputStream().use { it.read() != 0x4d || it.read() != 0x5a }) {
+                    throw IOException("HEV snapshot archive is missing a valid matching Wintun PE DLL. Entries: " + archiveEntries.joinToString("; "))
                 }
                 if (!tempExe.renameTo(hevExe)) throw IOException("Could not install HEV snapshot executable")
                 wintunDll.delete()
@@ -245,6 +252,7 @@ val prepareHevWindowsRuntime = tasks.register("prepareHevWindowsRuntime") {
 }
 
 val preparePsiphonWindowsRuntime = tasks.register("preparePsiphonWindowsRuntime") {
+    notCompatibleWithConfigurationCache("Downloads and verifies a platform runtime during packaging")
     group = "build setup"
     description = "Download and verify the latest official Psiphon Windows tunnel-core binary"
     val binDir = project.file("src/desktopMain/resources/bin")
