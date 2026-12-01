@@ -482,7 +482,7 @@ val prepareAetherAndroidCore = tasks.register("prepareAetherAndroidCore") {
             if (header.all { it == 0.toByte() }) break
             val nameEnd = header.indexOfFirst { it == 0.toByte() }.let { if (it in 0..100) it else 100 }
             val rawName = String(header, 0, nameEnd, Charsets.UTF_8)
-            val prefixEnd = header.indexOfFirstFrom(345) { it == 0.toByte() }.let { if (it in 345..500) it else 500 }
+            val prefixEnd = (345 until 500).firstOrNull { header[it] == 0.toByte() } ?: 500
             val prefix = if (prefixEnd > 345) String(header, 345, prefixEnd - 345, Charsets.UTF_8) else ""
             val entryName = if (prefix.isBlank()) rawName else prefix + "/" + rawName
             val sizeText = String(header, 124, 12, Charsets.UTF_8).substringBefore('\u0000').trim()
