@@ -453,7 +453,8 @@ class AetherVpnService : VpnService() {
 
                 // گام ۱.۵: راه‌اندازی سایفون در صورت فعال بودن ExitNodeMode.PSIPHON_POOL
                 if (config.exitNodeMode == ExitNodeMode.PSIPHON_POOL && !PsiphonController.isRunning()) {
-                    val httpUpstream = "http://127.0.0.1:${config.httpPort.ifBlank { "2021" }}"
+                    val layer1Http = ActiveProxyProvider.layer1HttpPort ?: config.httpPort.toIntOrNull() ?: 2021
+                    val httpUpstream = "http://127.0.0.1:$layer1Http"
                     LogRepository.i("[VpnService] Starting Psiphon core over primary core (upstream=$httpUpstream)")
                     PsiphonController.start(this@AetherVpnService, config, upstream = httpUpstream)
                     var wait = 0
@@ -544,6 +545,9 @@ class AetherVpnService : VpnService() {
 
                 wasEverRunning = true
                 consecutiveExitRecoveries.set(0)
+                if (getController().isUnifiedFrontendRequiredForSession()) {
+                    getController().ensureFrontendProxy(config, targetHost, targetPort, vpnService = this@AetherVpnService)
+                }
                 getController().promoteToRunning()
                 startStatsJob()
                 LogRepository.i("[VpnService] VPN tunnel active on $targetHost:$targetPort (MTU=$effectiveMtu)")
@@ -854,6 +858,7 @@ class AetherVpnService : VpnService() {
                     ActiveProxyProvider.firefoxVpnPort = null
                     customSocksRelay?.stop()
                     customSocksRelay = null
+                    ActiveProxyProvider.customSocks5Port = null
                 }
                 try { PsiphonController.stop() } catch (_: Throwable) {}
                 ActiveProxyProvider.psiphonProxyUrl = null
@@ -912,6 +917,12 @@ class AetherVpnService : VpnService() {
                 SocksGate.setReady(SocksReadiness.PROBED_OK)
 
                 val effectiveMtu = activeTunMtu
+
+                if (getController().isUnifiedFrontendRequiredForSession()) {
+                    runCatching {
+                        getController().ensureFrontendProxy(cfg, targetHost, targetPort, vpnService = this@AetherVpnService)
+                    }
+                }
 
                 when (activeTunnelEngine) {
                     TunnelEngine.HEV_TUN2SOCKS -> {
@@ -1006,6 +1017,12 @@ class AetherVpnService : VpnService() {
     private suspend fun switchHevInternal(host: String, port: Int) {
         val target = "$host:$port"
         SocksGate.setReady(SocksReadiness.PROBED_OK)
+        if (getController().isUnifiedFrontendRequiredForSession()) {
+            val currentCfg = AetherConfigRepository.getInstance(getSettings(PlatformContext(this@AetherVpnService))).config.value
+            runCatching {
+                getController().ensureFrontendProxy(currentCfg, host, port, vpnService = this@AetherVpnService)
+            }
+        }
         if (activeTunnelEngine == TunnelEngine.SOCKS_TUN_BRIDGE) {
             if (lastBridgeUpstream == target || socksBridge == null || vpnInterface == null) return
             socksBridge?.updateUpstream(host, port)
@@ -1063,7 +1080,7 @@ class AetherVpnService : VpnService() {
         when (config.exitNodeMode) {
             ExitNodeMode.DIRECT -> {
                 val host = config.socksHost.ifBlank { "127.0.0.1" }
-                val port = config.socksPort.toIntOrNull() ?: 2020
+                val port = ActiveProxyProvider.layer1SocksPort ?: config.socksPort.toIntOrNull() ?: 2020
                 return host to port
             }
             ExitNodeMode.PSIPHON_POOL -> {
@@ -1073,7 +1090,7 @@ class AetherVpnService : VpnService() {
                 return "127.0.0.1" to poolPort
             }
             ExitNodeMode.CUSTOM_WG -> {
-                val localPort = 10805
+                val localPort = getController().resolveNonConflictingExitPort(10805, config)
                 val targetWgCfg = if (config.customWgAutoSelect && config.customWgProfiles.isNotEmpty()) {
                     WireGuardExitTunnel.selectFastestProfile(config.customWgProfiles, config.customWgConfig)
                 } else {
@@ -1083,7 +1100,7 @@ class AetherVpnService : VpnService() {
                     if (forceRefresh || wgExitTunnel == null || wgExitTunnel?.isHealthy() != true) {
                         runCatching { wgExitTunnel?.stop() }
                         wgExitTunnel = null
-                        val primaryPort = config.socksPort.toIntOrNull() ?: 2020
+                        val primaryPort = ActiveProxyProvider.layer1SocksPort ?: config.socksPort.toIntOrNull() ?: 2020
                         val binaryFile = io.github.immaghzbad.aetherst.core.BinaryManager.prepareSingBoxBinary(this@AetherVpnService)
                         val forceV4ExitDns = config.ipv6Leak ||
                             config.effectiveIpMode() == AetherIpMode.IPV4 ||
@@ -1117,19 +1134,19 @@ class AetherVpnService : VpnService() {
                             throw IllegalStateException(err)
                         }
                     }
-                    ActiveProxyProvider.customWgPort = localPort
-                    return "127.0.0.1" to localPort
+                    ActiveProxyProvider.customWgPort = wgExitTunnel?.activePort() ?: localPort
+                    return "127.0.0.1" to (wgExitTunnel?.activePort() ?: localPort)
                 } else {
                     throw IllegalStateException("Custom WireGuard config is incomplete or missing")
                 }
             }
             ExitNodeMode.CUSTOM_SOCKS5 -> {
-                val localPort = 10806
+                val localPort = getController().resolveNonConflictingExitPort(10806, config)
                 if (config.customSocks5Host.isNotBlank()) {
                     if (forceRefresh || customSocksRelay == null) {
                         runCatching { customSocksRelay?.stop() }
                         customSocksRelay = null
-                        val primaryPort = config.socksPort.toIntOrNull() ?: 2020
+                        val primaryPort = ActiveProxyProvider.layer1SocksPort ?: config.socksPort.toIntOrNull() ?: 2020
                         val relay = CustomSocks5Relay(
                             listenPort = localPort,
                             primarySocksHost = "127.0.0.1",
@@ -1142,22 +1159,24 @@ class AetherVpnService : VpnService() {
                         val started = runCatching { relay.start() }.getOrDefault(false)
                         if (started) {
                             customSocksRelay = relay
+                            ActiveProxyProvider.customSocks5Port = localPort
                             return "127.0.0.1" to localPort
                         } else {
                             throw IllegalStateException("Custom SOCKS5 relay failed to connect")
                         }
                     }
+                    ActiveProxyProvider.customSocks5Port = localPort
                     return "127.0.0.1" to localPort
                 } else {
                     throw IllegalStateException("Custom SOCKS5 host is blank")
                 }
             }
             ExitNodeMode.FIREFOX_VPN -> {
-                val localPort = config.firefoxVpnPort
+                val localPort = getController().resolveNonConflictingExitPort(config.firefoxVpnPort, config)
                 if (forceRefresh || firefoxVpnTunnel == null || firefoxVpnTunnel?.isHealthy() != true) {
                     runCatching { firefoxVpnTunnel?.stop() }
                     firefoxVpnTunnel = null
-                    val primaryPort = config.socksPort.toIntOrNull() ?: 2020
+                    val primaryPort = ActiveProxyProvider.layer1SocksPort ?: config.socksPort.toIntOrNull() ?: 2020
                     val binaryFile = io.github.immaghzbad.aetherst.core.BinaryManager.prepareSingBoxBinary(this@AetherVpnService)
                     val tunnel = io.github.immaghzbad.aetherst.shared.net.FirefoxVpnExitTunnel(
                         token = config.firefoxVpnToken,

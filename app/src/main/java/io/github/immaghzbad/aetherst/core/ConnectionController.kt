@@ -7,7 +7,14 @@ import android.os.Process
 import io.github.immaghzbad.aetherst.platform.PlatformContext
 import io.github.immaghzbad.aetherst.platform.getSettings
 import io.github.immaghzbad.aetherst.shared.data.AetherConfigRepository
+import android.net.VpnService
 import io.github.immaghzbad.aetherst.shared.data.ActiveProxyProvider
+import io.github.immaghzbad.aetherst.shared.net.CustomSocks5Relay
+import io.github.immaghzbad.aetherst.shared.net.FirefoxVpnExitTunnel
+import io.github.immaghzbad.aetherst.shared.net.LocalHttpToSocks5Bridge
+import io.github.immaghzbad.aetherst.shared.net.WireGuardExitTunnel
+import java.net.InetAddress
+import java.net.ServerSocket
 import io.github.immaghzbad.aetherst.shared.data.IpInfoRepository
 import io.github.immaghzbad.aetherst.shared.data.LogRepository
 import io.github.immaghzbad.aetherst.shared.model.SessionTraffic
@@ -61,6 +68,16 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
     private var prevTotalRx = 0L
     private var hasManualTraffic = false
     private var useTrafficStatsFallback = true
+    private val proxyLock = Any()
+    @Volatile private var frontendSocksServer: LocalSocksProxyServer? = null
+    @Volatile private var frontendHttpBridge: LocalHttpToSocks5Bridge? = null
+    @Volatile private var frontendConfigSnapshot: AetherConfig? = null
+    @Volatile private var wgExitTunnel: WireGuardExitTunnel? = null
+    @Volatile private var firefoxVpnTunnel: FirefoxVpnExitTunnel? = null
+    @Volatile private var customSocksRelay: CustomSocks5Relay? = null
+    @Volatile private var userConfigForSession: AetherConfig? = null
+    @Volatile private var layer1ConfigForSession: AetherConfig? = null
+    @Volatile private var layer1IsolatedForSession: Boolean = false
 
     private val neighborCountries = setOf("TR", "AZ", "AM", "GE", "AE", "OM", "IQ", "BH", "KW", "QA")
 
@@ -201,6 +218,8 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
                     LogRepository.i("[Controller] Cloak active, routing MASQUE via ${effectiveConfig.peer}")
                 }
             }
+            val userConfig = effectiveConfig
+            val (userSocksPort, userHttpPort) = normalizeUserPorts(userConfig)
             val psiphonSupported = effectiveConfig.exitNodeMode == ExitNodeMode.PSIPHON_POOL &&
                 PsiphonController.isSupported(effectiveConfig) &&
                 effectiveConfig.chainProvider == ChainProvider.PSIPHON
@@ -209,20 +228,47 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
                 TorController.isSupported(effectiveConfig) &&
                 effectiveConfig.chainProvider == ChainProvider.TOR
 
-            if (psiphonSupported && !effectiveConfig.psiphonOnly) {
-                val coreSocks = effectiveConfig.socksPort.toIntOrNull() ?: 2020
-                val cfgHttp = effectiveConfig.httpPort.toIntOrNull() ?: 2021
-                val safeHttpPort = if (cfgHttp == coreSocks) (coreSocks + 1).toString() else effectiveConfig.httpPort.ifBlank { "2021" }
-                effectiveConfig = effectiveConfig.copy(httpProxyEnabled = true, httpPort = safeHttpPort)
+            val isolateLayer1 = needsUnifiedProxyFrontend(userConfig)
+            if (isolateLayer1) {
+                val reserved = buildSet {
+                    add(userSocksPort)
+                    add(userHttpPort)
+                    add(10805)
+                    add(10806)
+                    add(10810)
+                    add(userConfig.firefoxVpnPort)
+                    add(userConfig.psiphonSocksPort.toIntOrNull() ?: 3080)
+                    add(userConfig.torBindPort.toIntOrNull() ?: 3081)
+                }
+                val internalSocks = allocateFreeLoopbackPort(reserved)
+                val internalHttp = allocateFreeLoopbackPort(reserved + internalSocks)
+                effectiveConfig = effectiveConfig.copy(
+                    socksPort = internalSocks.toString(),
+                    httpPort = internalHttp.toString(),
+                    httpProxyEnabled = true,
+                    shareHotspot = false
+                )
+                ActiveProxyProvider.layer1SocksPort = internalSocks
+                ActiveProxyProvider.layer1HttpPort = internalHttp
+                LogRepository.i(
+                    "[Controller] Isolated Layer-1 core to 127.0.0.1:$internalSocks (HTTP 127.0.0.1:$internalHttp); external frontend will expose :$userSocksPort/:$userHttpPort after Layer-2 ready"
+                )
+            } else {
+                if (psiphonSupported && !effectiveConfig.psiphonOnly) {
+                    effectiveConfig = effectiveConfig.copy(httpProxyEnabled = true, httpPort = userHttpPort.toString())
+                }
+                ActiveProxyProvider.layer1SocksPort = userSocksPort
+                ActiveProxyProvider.layer1HttpPort = userHttpPort
             }
 
-            val bindHost = if (effectiveConfig.shareHotspot) "0.0.0.0" else "127.0.0.1"
+            userConfigForSession = userConfig
+            layer1ConfigForSession = effectiveConfig
+            layer1IsolatedForSession = isolateLayer1
+
+            val bindHost = if (!isolateLayer1 && effectiveConfig.shareHotspot) "0.0.0.0" else "127.0.0.1"
             val bindAddress = "$bindHost:${effectiveConfig.socksPort}"
-            if (bindHost != "127.0.0.1") {
-                LogRepository.w("[Controller] SOCKS5 listener bound to $bindAddress - not loopback, anyone who can reach this address can use the tunnel")
-            }
-            if (effectiveConfig.httpProxyEnabled && bindHost != "127.0.0.1") {
-                LogRepository.w("[Controller] HTTP listener bound to $bindHost:${effectiveConfig.httpPort} - not loopback, anyone who can reach this address can use the tunnel")
+            if (userConfig.shareHotspot) {
+                LogRepository.w("[Controller] Hotspot proxy sharing enabled (bind=0.0.0.0:$userSocksPort / HTTP :$userHttpPort) - ensure only trusted devices are on your hotspot")
             }
             hasManualTraffic = false
             accumulatedTx = 0L
@@ -265,6 +311,7 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
                                 if (!startAetherInternal(effectiveConfig, bindAddress, attemptId)) {
                                     throw IllegalStateException("Core failed via psiphon chain")
                                 }
+                                completePostCoreChain(attemptId)
                             } else {
                                 LogRepository.e("[Controller] Psiphon not connected/stable over MASQUE - chain requires Psiphon, aborting")
                                 ActiveProxyProvider.psiphonProxyUrl = null
@@ -347,8 +394,9 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
                                 if (awaitPsiphonStable()) {
                                     ActiveProxyProvider.psiphonProxyUrl = PsiphonController.getUpstreamProxy()
                                     LogRepository.i("[Controller] Psiphon over MASQUE ready via ${ActiveProxyProvider.psiphonProxyUrl}")
-                                    try { val intent = Intent().setClassName(appContext.packageName, "io.github.immaghzbad.aetherst.service.AetherVpnService").apply { action = "io.github.immaghzbad.aetherst.SWITCH_HEV"; putExtra("host", "127.0.0.1"); putExtra("port", 3080) }; appContext.startService(intent) } catch (_: Exception) {}
-                                    notifyStatusChanged(appContext, ConnectionStatus.RUNNING)
+                                    try { val intent = Intent().setClassName(appContext.packageName, "io.github.immaghzbad.aetherst.service.AetherVpnService").apply { action = "io.github.immaghzbad.aetherst.SWITCH_HEV"; putExtra("host", "127.0.0.1"); putExtra("port", PsiphonController.getPort()) }; appContext.startService(intent) } catch (_: Exception) {}
+                                    psiphonChaining = false
+                                    completePostCoreChain(attemptId)
                                 } else {
                                     LogRepository.e("[Controller] Psiphon not connected over MASQUE via http - chain requires Psiphon, aborting")
                                     ActiveProxyProvider.psiphonProxyUrl = null
@@ -380,6 +428,7 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
                             if (!startAetherInternal(effectiveConfig, bindAddress, attemptId)) {
                                 throw IllegalStateException("Core failed via psiphon chain")
                             }
+                            completePostCoreChain(attemptId)
                             return
                         }
                         LogRepository.e("[Controller] MASQUE auto race failed on both legs - chain requires a winner, aborting")
@@ -402,8 +451,9 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
                         if (awaitPsiphonStable()) {
                             ActiveProxyProvider.psiphonProxyUrl = PsiphonController.getUpstreamProxy()
                             LogRepository.i("[Controller] Psiphon over MASQUE ready via ${ActiveProxyProvider.psiphonProxyUrl}")
-                            try { val intent = Intent().setClassName(appContext.packageName, "io.github.immaghzbad.aetherst.service.AetherVpnService").apply { action = "io.github.immaghzbad.aetherst.SWITCH_HEV"; putExtra("host", "127.0.0.1"); putExtra("port", 3080) }; appContext.startService(intent) } catch (_: Exception) {}
-                            notifyStatusChanged(appContext, ConnectionStatus.RUNNING)
+                            try { val intent = Intent().setClassName(appContext.packageName, "io.github.immaghzbad.aetherst.service.AetherVpnService").apply { action = "io.github.immaghzbad.aetherst.SWITCH_HEV"; putExtra("host", "127.0.0.1"); putExtra("port", PsiphonController.getPort()) }; appContext.startService(intent) } catch (_: Exception) {}
+                            psiphonChaining = false
+                            completePostCoreChain(attemptId)
                         } else {
                             LogRepository.e("[Controller] Psiphon not connected over MASQUE via http - chain requires Psiphon, aborting")
                             ActiveProxyProvider.psiphonProxyUrl = null
@@ -445,8 +495,10 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
                                 if (awaitPsiphonStable()) {
                                     ActiveProxyProvider.psiphonProxyUrl = PsiphonController.getUpstreamProxy()
                                     LogRepository.i("[Controller] Psiphon over ${effectiveConfig.protocol} ready via ${ActiveProxyProvider.psiphonProxyUrl}")
-                                    try { val intent = Intent().setClassName(appContext.packageName, "io.github.immaghzbad.aetherst.service.AetherVpnService").apply { action = "io.github.immaghzbad.aetherst.SWITCH_HEV"; putExtra("host", "127.0.0.1"); putExtra("port", 3080) }; appContext.startService(intent) } catch (_: Exception) {}
-                                    notifyStatusChanged(appContext, ConnectionStatus.RUNNING)
+                                    try { val intent = Intent().setClassName(appContext.packageName, "io.github.immaghzbad.aetherst.service.AetherVpnService").apply { action = "io.github.immaghzbad.aetherst.SWITCH_HEV"; putExtra("host", "127.0.0.1"); putExtra("port", PsiphonController.getPort()) }; appContext.startService(intent) } catch (_: Exception) {}
+                                    psiphonChaining = false
+                                    completePostCoreChain(attemptId)
+                                    return
                                 } else {
                                     if (effectiveConfig.protocol == AetherProtocol.MASQUE && masqueOrder == "auto") {
                                         LogRepository.w("[Controller] Psiphon not connected over MASQUE auto, trying Psiphon first fallback")
@@ -556,12 +608,12 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
                                     val intent = Intent().setClassName(appContext.packageName, "io.github.immaghzbad.aetherst.service.AetherVpnService").apply {
                                         action = "io.github.immaghzbad.aetherst.SWITCH_HEV"
                                         putExtra("host", "127.0.0.1")
-                                        putExtra("port", 3080)
+                                        putExtra("port", PsiphonController.getPort())
                                     }
                                     appContext.startService(intent)
                                 } catch (_: Exception) {}
                                 psiphonChaining = false
-                                notifyStatusChanged(appContext, ConnectionStatus.RUNNING)
+                                completePostCoreChain(attemptId)
                                 return
                             } else {
                                 LogRepository.e("[Controller] Psiphon not ready after direct aether - chain requires Psiphon, aborting")
@@ -647,12 +699,12 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
                                         val intent = Intent().setClassName(appContext.packageName, "io.github.immaghzbad.aetherst.service.AetherVpnService").apply {
                                             action = "io.github.immaghzbad.aetherst.SWITCH_HEV"
                                             putExtra("host", "127.0.0.1")
-                                            putExtra("port", 3080)
+                                            putExtra("port", PsiphonController.getPort())
                                         }
                                         appContext.startService(intent)
                                     } catch (_: Exception) {}
                                     psiphonChaining = false
-                                    notifyStatusChanged(appContext, ConnectionStatus.RUNNING)
+                                    completePostCoreChain(attemptId)
                                     return
                                 } else {
                                     LogRepository.w("[Controller] Psiphon over ${effectiveConfig.protocol} HTTP timed out; trying direct Psiphon transport fallback...")
@@ -677,19 +729,19 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
                                             val intent = Intent().setClassName(appContext.packageName, "io.github.immaghzbad.aetherst.service.AetherVpnService").apply {
                                                 action = "io.github.immaghzbad.aetherst.SWITCH_HEV"
                                                 putExtra("host", "127.0.0.1")
-                                                putExtra("port", 3080)
+                                                putExtra("port", PsiphonController.getPort())
                                             }
                                             appContext.startService(intent)
                                         } catch (_: Exception) {}
                                         psiphonChaining = false
-                                        notifyStatusChanged(appContext, ConnectionStatus.RUNNING)
+                                        completePostCoreChain(attemptId)
                                         return
                                     } else if (effectiveConfig.protocol == AetherProtocol.GOOL || effectiveConfig.protocol == AetherProtocol.MIM) {
                                         LogRepository.w("[Controller] Psiphon unavailable; keeping validated 2-hop ${effectiveConfig.protocol} tunnel active")
                                         runCatching { PsiphonController.stop() }
                                         ActiveProxyProvider.psiphonProxyUrl = null
                                         psiphonChaining = false
-                                        notifyStatusChanged(appContext, ConnectionStatus.RUNNING)
+                                        completePostCoreChain(attemptId)
                                         return
                                     } else {
                                         LogRepository.e("[Controller] Psiphon not ready over ${effectiveConfig.protocol} after direct & fallback - aborting")
@@ -782,10 +834,11 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
                                         val intent = Intent().setClassName(appContext.packageName, "io.github.immaghzbad.aetherst.service.AetherVpnService").apply {
                                             action = "io.github.immaghzbad.aetherst.SWITCH_HEV"
                                             putExtra("host", "127.0.0.1")
-                                            putExtra("port", 3080)
+                                            putExtra("port", PsiphonController.getPort())
                                         }
                                         appContext.startService(intent)
                                     } catch (_: Exception) {}
+                                    completePostCoreChain(attemptId)
                                     return
                                 } else {
                                     LogRepository.e("[Controller] Psiphon not ready after direct aether - chain requires Psiphon, aborting")
@@ -832,12 +885,14 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
                         }
                     }
                 }
+                completePostCoreChain(attemptId)
             } else {
                 ActiveProxyProvider.psiphonProxyUrl = null
                 ActiveProxyProvider.torProxyUrl = null
                 if (!startAetherInternal(effectiveConfig, bindAddress, attemptId)) {
                     throw IllegalStateException("Core failed direct")
                 }
+                completePostCoreChain(attemptId)
             }
         } catch (e: Exception) {
             val st = _status.value
@@ -882,10 +937,9 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
             }
             appContext.startService(intent)
         } catch (_: Exception) {}
-        notifyStatusChanged(appContext, ConnectionStatus.RUNNING)
-        startTimer()
-        LogRepository.i("[Controller] Plain Psiphon active and validated on port $onlyPort")
         psiphonChaining = false
+        completePostCoreChain(attemptId)
+        LogRepository.i("[Controller] Plain Psiphon active and validated on port $onlyPort")
     }
 
     private suspend fun abortPsiphonOnly(reason: String): Nothing {
@@ -967,8 +1021,7 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
             abortTorChain("Stale attempt during Tor chain")
         }
         torChaining = false
-        notifyStatusChanged(appContext, ConnectionStatus.RUNNING)
-        startTimer()
+        completePostCoreChain(attemptId)
         LogRepository.i("[Controller] Tor chain active and validated via 127.0.0.1:$torPort")
     }
 
@@ -1030,10 +1083,9 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
         }
         TorController.notifyProxyReady(bindPort)
         ActiveProxyProvider.torProxyUrl = TorController.getUpstreamProxy()
-        notifyStatusChanged(appContext, ConnectionStatus.RUNNING)
-        startTimer()
-        LogRepository.i("[Controller] Plain Tor active and validated on port $bindPort")
         torChaining = false
+        completePostCoreChain(attemptId)
+        LogRepository.i("[Controller] Plain Tor active and validated on port $bindPort")
     }
 
     private suspend fun abortTorChain(reason: String): Nothing {
@@ -1192,9 +1244,343 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
 
     private suspend fun finishCoreStart(config: AetherConfig, attemptId: Long): Boolean {
         if (torChaining) return true
-        val holdForLayer2Tun = config.connectionMode == ConnectionMode.TUNNEL && config.exitNodeMode != ExitNodeMode.DIRECT
-        publishCoreActive(config.socksPort.toIntOrNull() ?: 2020, attemptId, holdForLayer2Tun)
+        val userCfg = userConfigForSession ?: config
+        val holdForLayer2OrFrontend = (userCfg.connectionMode == ConnectionMode.TUNNEL && userCfg.exitNodeMode != ExitNodeMode.DIRECT) ||
+            (userCfg.connectionMode != ConnectionMode.TUNNEL && needsUnifiedProxyFrontend(userCfg))
+        publishCoreActive(config.socksPort.toIntOrNull() ?: 2020, attemptId, holdForLayer2OrFrontend)
         return true
+    }
+
+    fun isUnifiedFrontendRequiredForSession(): Boolean = layer1IsolatedForSession
+
+    internal fun needsUnifiedProxyFrontend(config: AetherConfig): Boolean {
+        val torChainActive = config.torEnabled &&
+            TorController.isSupported(config) &&
+            config.chainProvider == ChainProvider.TOR &&
+            config.torMode != TorMode.TOR_ONLY
+        val hasSecondaryExit = config.exitNodeMode != ExitNodeMode.DIRECT || torChainActive
+        val needsHotspotRouting = config.shareHotspot && (config.bypassIran || config.routingRules.isNotEmpty())
+        return hasSecondaryExit || needsHotspotRouting
+    }
+
+    private fun normalizeUserPorts(config: AetherConfig): Pair<Int, Int> {
+        val userSocks = config.socksPort.toIntOrNull()?.takeIf { it in 1..65535 } ?: 2020
+        val rawHttp = config.httpPort.toIntOrNull()?.takeIf { it in 1..65535 } ?: 2021
+        val userHttp = if (rawHttp == userSocks) {
+            if (userSocks < 65535) userSocks + 1 else userSocks - 1
+        } else rawHttp
+        return userSocks to userHttp
+    }
+
+    private fun allocateFreeLoopbackPort(excludePorts: Set<Int>): Int {
+        for (attempt in 0 until 24) {
+            val port = runCatching {
+                ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { it.localPort }
+            }.getOrNull() ?: continue
+            if (port in 1024..65535 && port !in excludePorts) return port
+        }
+        return (2022..2100).firstOrNull { it !in excludePorts } ?: 2022
+    }
+
+    fun resolveNonConflictingExitPort(preferredPort: Int, config: AetherConfig): Int {
+        val (userSocks, userHttp) = normalizeUserPorts(userConfigForSession ?: config)
+        val excluded = buildSet {
+            add(userSocks)
+            add(userHttp)
+            ActiveProxyProvider.layer1SocksPort?.let { add(it) }
+            ActiveProxyProvider.layer1HttpPort?.let { add(it) }
+        }
+        return resolveNonConflictingExitPort(preferredPort, excluded)
+    }
+
+    private fun resolveNonConflictingExitPort(preferredPort: Int, excludePorts: Set<Int>): Int {
+        if (preferredPort in 1..65535 && preferredPort !in excludePorts) {
+            val available = runCatching {
+                ServerSocket(preferredPort, 1, InetAddress.getByName("127.0.0.1")).use { true }
+            }.getOrDefault(false)
+            if (available) return preferredPort
+        }
+        return allocateFreeLoopbackPort(excludePorts)
+    }
+
+    private fun parseUrlPort(url: String?): Int? {
+        val clean = url?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val portStr = clean.substringAfter("://").substringAfter(":", "").substringBefore("/").trim()
+        return portStr.toIntOrNull()?.takeIf { it in 1..65535 }
+    }
+
+    fun ensureFrontendProxy(
+        config: AetherConfig,
+        upstreamHost: String,
+        upstreamPort: Int,
+        vpnService: VpnService? = null
+    ) {
+        val (userSocks, userHttp) = normalizeUserPorts(config)
+        val listenHost = if (config.shareHotspot) "0.0.0.0" else "127.0.0.1"
+        if (upstreamPort == userSocks) {
+            LogRepository.w("[ProxyFrontend] Ignoring self-referential target $upstreamHost:$upstreamPort")
+            return
+        }
+        synchronized(proxyLock) {
+            val existingSocks = frontendSocksServer
+            val routingChanged = frontendConfigSnapshot?.let {
+                it.bypassIran != config.bypassIran || it.routingRules != config.routingRules
+            } ?: true
+            if (existingSocks != null && existingSocks.matchesBind(listenHost, userSocks) && !routingChanged) {
+                existingSocks.updateTarget(upstreamHost, upstreamPort, vpnService)
+            } else {
+                runCatching { existingSocks?.stop() }
+                val engine = if (config.bypassIran || config.routingRules.isNotEmpty()) {
+                    RoutingEngine(
+                        rules = config.routingRules,
+                        bypassIran = config.bypassIran,
+                        streamOpener = { asset -> runCatching { appContext.assets.open(asset) }.getOrNull() }
+                    )
+                } else null
+                val srv = LocalSocksProxyServer(
+                    vpnService = vpnService,
+                    listenHost = listenHost,
+                    listenPort = userSocks,
+                    targetHost = upstreamHost,
+                    targetPort = upstreamPort,
+                    routingEngine = engine
+                )
+                if (!srv.start()) {
+                    throw IllegalStateException("Failed to bind SOCKS5 frontend proxy on $listenHost:$userSocks")
+                }
+                frontendSocksServer = srv
+            }
+
+            val wantHttp = config.httpProxyEnabled || config.shareHotspot
+            if (wantHttp && userHttp != userSocks) {
+                val existingHttp = frontendHttpBridge
+                val needsRestart = existingHttp == null ||
+                    frontendConfigSnapshot?.shareHotspot != config.shareHotspot ||
+                    normalizeUserPorts(frontendConfigSnapshot ?: config).second != userHttp ||
+                    (vpnService != null && frontendConfigSnapshot == null)
+                if (needsRestart) {
+                    runCatching { existingHttp?.close() }
+                    val protector: ((java.net.Socket) -> Unit)? = vpnService?.let { svc ->
+                        { sock -> runCatching { svc.protect(sock) } }
+                    }
+                    val bridge = LocalHttpToSocks5Bridge(
+                        upstreamHost = "127.0.0.1",
+                        upstreamSocksPort = userSocks,
+                        listenHost = listenHost,
+                        requestedListenPort = userHttp,
+                        upstreamPortProvider = { userSocks },
+                        socketProtector = protector
+                    )
+                    bridge.start()
+                    frontendHttpBridge = bridge
+                }
+            } else {
+                runCatching { frontendHttpBridge?.close() }
+                frontendHttpBridge = null
+            }
+            frontendConfigSnapshot = config
+        }
+        LogRepository.i(
+            "[ProxyFrontend] Active on $listenHost:$userSocks (SOCKS5)${if (frontendHttpBridge != null) " + $listenHost:$userHttp (HTTP)" else ""} -> Exit $upstreamHost:$upstreamPort (mode=${config.exitNodeMode.name}, tor=${config.isTorActive()})"
+        )
+    }
+
+    private fun stopFrontendAndLayer2() {
+        synchronized(proxyLock) {
+            runCatching { frontendHttpBridge?.close() }
+            frontendHttpBridge = null
+            runCatching { frontendSocksServer?.stop() }
+            frontendSocksServer = null
+            frontendConfigSnapshot = null
+            runCatching { wgExitTunnel?.stop() }
+            wgExitTunnel = null
+            runCatching { firefoxVpnTunnel?.stop() }
+            firefoxVpnTunnel = null
+            runCatching { customSocksRelay?.stop() }
+            customSocksRelay = null
+        }
+        ActiveProxyProvider.customWgPort = null
+        ActiveProxyProvider.firefoxVpnPort = null
+        ActiveProxyProvider.customSocks5Port = null
+        ActiveProxyProvider.layer1SocksPort = null
+        ActiveProxyProvider.layer1HttpPort = null
+        userConfigForSession = null
+        layer1ConfigForSession = null
+        layer1IsolatedForSession = false
+    }
+
+    private suspend fun startLayer2ForProxyMode(
+        userConfig: AetherConfig,
+        layer1SocksPort: Int,
+        layer1HttpPort: Int
+    ): Pair<String, Int> {
+        val (userSocks, userHttp) = normalizeUserPorts(userConfig)
+        val excluded = setOf(userSocks, userHttp, layer1SocksPort, layer1HttpPort)
+        return when (userConfig.exitNodeMode) {
+            ExitNodeMode.DIRECT -> {
+                val torPort = parseUrlPort(ActiveProxyProvider.torProxyUrl)
+                "127.0.0.1" to (torPort ?: layer1SocksPort)
+            }
+            ExitNodeMode.PSIPHON_POOL -> {
+                val psiphonPort = parseUrlPort(ActiveProxyProvider.psiphonProxyUrl)
+                "127.0.0.1" to (psiphonPort ?: layer1SocksPort)
+            }
+            ExitNodeMode.CUSTOM_WG -> {
+                val targetWgCfg = if (userConfig.customWgAutoSelect && userConfig.customWgProfiles.isNotEmpty()) {
+                    WireGuardExitTunnel.selectFastestProfile(userConfig.customWgProfiles, userConfig.customWgConfig)
+                } else {
+                    userConfig.customWgConfig
+                }
+                if (!targetWgCfg.isValid()) {
+                    throw IllegalStateException("Custom WireGuard config is incomplete or missing")
+                }
+                val wgPort = resolveNonConflictingExitPort(10805, excluded)
+                val singBoxBin = BinaryManager.prepareSingBoxBinary(appContext)
+                val forceV4Dns = userConfig.ipv6Leak ||
+                    userConfig.effectiveIpMode() == AetherIpMode.IPV4 ||
+                    targetWgCfg.addressV6.isBlank() ||
+                    targetWgCfg.allowedIpsV6.isBlank()
+                val tunnel = WireGuardExitTunnel(
+                    config = targetWgCfg,
+                    binaryPath = singBoxBin?.absolutePath,
+                    workingDir = appContext.filesDir.absolutePath,
+                    primarySocksHost = "127.0.0.1",
+                    primarySocksPort = layer1SocksPort,
+                    localListenPort = wgPort,
+                    forceIpv4ExitDns = forceV4Dns,
+                    allowDirectWarpFallback = false
+                )
+                synchronized(proxyLock) {
+                    runCatching { wgExitTunnel?.stop() }
+                    wgExitTunnel = tunnel
+                }
+                val started = runCatching { tunnel.start() }.getOrDefault(false)
+                if (!started) {
+                    synchronized(proxyLock) {
+                        if (wgExitTunnel === tunnel) wgExitTunnel = null
+                    }
+                    throw IllegalStateException(tunnel.lastErrorMessage ?: "Layer-2 WireGuard handshake failed")
+                }
+                ActiveProxyProvider.customWgPort = wgPort
+                LogRepository.i("[Controller] Proxy-mode WireGuard exit ready on 127.0.0.1:$wgPort (Exit IP: ${tunnel.verifiedExitIp})")
+                "127.0.0.1" to wgPort
+            }
+            ExitNodeMode.FIREFOX_VPN -> {
+                val ffPort = resolveNonConflictingExitPort(userConfig.firefoxVpnPort, excluded)
+                val singBoxBin = BinaryManager.prepareSingBoxBinary(appContext)
+                val tunnel = FirefoxVpnExitTunnel(
+                    token = userConfig.firefoxVpnToken,
+                    country = userConfig.firefoxVpnCountry,
+                    binaryPath = singBoxBin?.absolutePath,
+                    workingDir = appContext.filesDir.absolutePath,
+                    primarySocksHost = "127.0.0.1",
+                    primarySocksPort = layer1SocksPort,
+                    localListenPort = ffPort
+                )
+                synchronized(proxyLock) {
+                    runCatching { firefoxVpnTunnel?.stop() }
+                    firefoxVpnTunnel = tunnel
+                }
+                val started = runCatching { tunnel.start() }.getOrDefault(false)
+                if (!started) {
+                    synchronized(proxyLock) {
+                        if (firefoxVpnTunnel === tunnel) firefoxVpnTunnel = null
+                    }
+                    throw IllegalStateException(tunnel.lastErrorMessage ?: "Firefox VPN handshake failed")
+                }
+                ActiveProxyProvider.firefoxVpnPort = ffPort
+                LogRepository.i("[Controller] Proxy-mode Firefox VPN exit ready on 127.0.0.1:$ffPort (Exit IP: ${tunnel.verifiedExitIp})")
+                "127.0.0.1" to ffPort
+            }
+            ExitNodeMode.CUSTOM_SOCKS5 -> {
+                if (userConfig.customSocks5Host.isBlank()) {
+                    throw IllegalStateException("Custom SOCKS5 host is blank")
+                }
+                val s5Port = resolveNonConflictingExitPort(10806, excluded)
+                val relay = CustomSocks5Relay(
+                    listenPort = s5Port,
+                    primarySocksHost = "127.0.0.1",
+                    primarySocksPort = layer1SocksPort,
+                    remoteHost = userConfig.customSocks5Host.trim(),
+                    remotePort = userConfig.customSocks5Port,
+                    username = userConfig.customSocks5Username,
+                    password = userConfig.customSocks5Password
+                )
+                synchronized(proxyLock) {
+                    runCatching { customSocksRelay?.stop() }
+                    customSocksRelay = relay
+                }
+                val started = runCatching { relay.start() }.getOrDefault(false)
+                if (!started) {
+                    synchronized(proxyLock) {
+                        if (customSocksRelay === relay) customSocksRelay = null
+                    }
+                    throw IllegalStateException("Custom SOCKS5 relay failed to bind 127.0.0.1:$s5Port")
+                }
+                ActiveProxyProvider.customSocks5Port = s5Port
+                LogRepository.i("[Controller] Proxy-mode Custom SOCKS5 exit ready on 127.0.0.1:$s5Port")
+                "127.0.0.1" to s5Port
+            }
+        }
+    }
+
+    private suspend fun completePostCoreChain(attemptId: Long) {
+        if (activeAttemptId.get() != attemptId) return
+        val userCfg = userConfigForSession ?: return
+        val layer1Cfg = layer1ConfigForSession ?: userCfg
+        val (userSocks, _) = normalizeUserPorts(userCfg)
+        val layer1Socks = ActiveProxyProvider.layer1SocksPort ?: layer1Cfg.socksPort.toIntOrNull() ?: userSocks
+        val layer1Http = ActiveProxyProvider.layer1HttpPort ?: layer1Cfg.httpPort.toIntOrNull() ?: 2021
+
+        if (userCfg.connectionMode == ConnectionMode.TUNNEL) {
+            when (userCfg.exitNodeMode) {
+                ExitNodeMode.DIRECT -> {
+                    val torPort = parseUrlPort(ActiveProxyProvider.torProxyUrl)
+                    val targetPort = torPort ?: layer1Socks
+                    if (needsUnifiedProxyFrontend(userCfg)) {
+                        withContext(Dispatchers.IO) { ensureFrontendProxy(userCfg, "127.0.0.1", targetPort) }
+                    }
+                    if (_status.value != ConnectionStatus.RUNNING) {
+                        notifyStatusChanged(appContext, ConnectionStatus.RUNNING)
+                        startTimer()
+                    }
+                }
+                ExitNodeMode.PSIPHON_POOL -> {
+                    val psiphonPort = parseUrlPort(ActiveProxyProvider.psiphonProxyUrl)
+                    val targetPort = psiphonPort ?: layer1Socks
+                    if (needsUnifiedProxyFrontend(userCfg)) {
+                        withContext(Dispatchers.IO) { ensureFrontendProxy(userCfg, "127.0.0.1", targetPort) }
+                    }
+                    if (_status.value != ConnectionStatus.RUNNING) {
+                        notifyStatusChanged(appContext, ConnectionStatus.RUNNING)
+                        startTimer()
+                    }
+                }
+                ExitNodeMode.CUSTOM_WG, ExitNodeMode.FIREFOX_VPN, ExitNodeMode.CUSTOM_SOCKS5 -> {
+                    // AetherVpnService launches Layer-2, establishes TUN, calls ensureFrontendProxy(..., vpnService), then promoteToRunning().
+                }
+            }
+            return
+        }
+
+        // PROXY_ONLY / SYSTEM_PROXY mode: launch Layer-2 (if enabled) + bind unified frontend before announcing RUNNING
+        val needFrontend = needsUnifiedProxyFrontend(userCfg)
+        if (needFrontend) {
+            val (exitHost, exitPort) = withContext(Dispatchers.IO) {
+                startLayer2ForProxyMode(userCfg, layer1Socks, layer1Http)
+            }
+            if (activeAttemptId.get() != attemptId) return
+            withContext(Dispatchers.IO) {
+                ensureFrontendProxy(userCfg, exitHost, exitPort)
+            }
+            if (!verifyPortListening("127.0.0.1", userSocks)) {
+                throw IllegalStateException("Frontend proxy port $userSocks is not listening")
+            }
+        }
+        if (_status.value != ConnectionStatus.RUNNING) {
+            notifyStatusChanged(appContext, ConnectionStatus.RUNNING)
+            startTimer()
+        }
     }
 
     private suspend fun publishCoreActive(proxyPort: Int, attemptId: Long, holdForLayer2Tun: Boolean = false) {
@@ -1406,6 +1792,7 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
                     runner.stop(caller = caller, reason = reason)
                     ActiveProxyProvider.psiphonProxyUrl = null
                     ActiveProxyProvider.torProxyUrl = null
+                    stopFrontendAndLayer2()
                     withTimeoutOrNull(2500.milliseconds) {
                         withContext(Dispatchers.IO) {
                             if (CloakController.isRunning()) runNativeBounded(1000L, "Cloak.stop") { CloakController.stop() }
@@ -1418,6 +1805,7 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
                 } finally {
                     ActiveProxyProvider.psiphonProxyUrl = null
                     ActiveProxyProvider.torProxyUrl = null
+                    stopFrontendAndLayer2()
                     stopTimer()
                     updateIsWaitingForCode(false)
                     notifyStatusChanged(appContext, ConnectionStatus.STOPPED)
@@ -1471,6 +1859,7 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
         if (activeAttemptId.get() == attemptId) {
             activeAttemptId.set(0)
         }
+        stopFrontendAndLayer2()
         runner.stop(caller = "controller_cleanup", reason = "startup_cleanup")
         updateIsWaitingForCode(false)
         runCatching {

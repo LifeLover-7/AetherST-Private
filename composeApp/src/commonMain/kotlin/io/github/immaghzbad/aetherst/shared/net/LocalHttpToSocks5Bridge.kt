@@ -23,7 +23,11 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 class LocalHttpToSocks5Bridge(
     private val upstreamHost: String = "127.0.0.1",
-    private val upstreamSocksPort: Int
+    private val upstreamSocksPort: Int,
+    private val listenHost: String = "127.0.0.1",
+    private val requestedListenPort: Int = 0,
+    private val upstreamPortProvider: (() -> Int)? = null,
+    private val socketProtector: ((Socket) -> Unit)? = null
 ) : Closeable {
 
     private val running = AtomicBoolean(false)
@@ -36,7 +40,10 @@ class LocalHttpToSocks5Bridge(
 
     fun start(): Int {
         if (running.getAndSet(true)) return listenPort
-        val ss = ServerSocket(0, 32, InetAddress.getByName("127.0.0.1"))
+        val ss = ServerSocket().apply {
+            reuseAddress = true
+            bind(InetSocketAddress(InetAddress.getByName(listenHost), requestedListenPort), 128)
+        }
         server = ss
         acceptThread = Thread({
             while (running.get()) {
@@ -116,10 +123,12 @@ class LocalHttpToSocks5Bridge(
 
             if (targetHost.isEmpty() || targetPort !in 1..65535) return
 
+            val resolvedUpstreamPort = (upstreamPortProvider?.invoke() ?: upstreamSocksPort).coerceIn(1, 65535)
             socks = Socket()
+            socketProtector?.invoke(socks)
             socks.tcpNoDelay = true
             socks.soTimeout = 30_000
-            socks.connect(InetSocketAddress(upstreamHost, upstreamSocksPort), 5_000)
+            socks.connect(InetSocketAddress(upstreamHost, resolvedUpstreamPort), 5_000)
             val sIn = socks.getInputStream()
             val sOut = socks.getOutputStream()
 
@@ -246,7 +255,7 @@ class LocalHttpToSocks5Bridge(
             return when (config.exitNodeMode) {
                 ExitNodeMode.FIREFOX_VPN -> ActiveProxyProvider.firefoxVpnPort ?: config.firefoxVpnPort
                 ExitNodeMode.CUSTOM_WG -> ActiveProxyProvider.customWgPort ?: 10805
-                ExitNodeMode.CUSTOM_SOCKS5 -> 10806
+                ExitNodeMode.CUSTOM_SOCKS5 -> ActiveProxyProvider.customSocks5Port ?: 10806
                 ExitNodeMode.PSIPHON_POOL -> {
                     parseUrlPort(ActiveProxyProvider.psiphonProxyUrl)
                         ?: config.psiphonSocksPort.toIntOrNull()
@@ -255,6 +264,7 @@ class LocalHttpToSocks5Bridge(
                 ExitNodeMode.DIRECT -> {
                     parseUrlPort(ActiveProxyProvider.psiphonProxyUrl)
                         ?: parseUrlPort(ActiveProxyProvider.torProxyUrl)
+                        ?: ActiveProxyProvider.layer1SocksPort
                         ?: config.socksPort.toIntOrNull()
                         ?: 2020
                 }
@@ -274,15 +284,16 @@ class LocalHttpToSocks5Bridge(
             if (isDesktopPlatform) {
                 return primaryPort
             }
+            val fallbackLayer1Port = ActiveProxyProvider.layer1SocksPort?.takeIf { it in 1..65535 } ?: primaryPort
             return when (config.exitNodeMode) {
-                ExitNodeMode.FIREFOX_VPN -> ActiveProxyProvider.firefoxVpnPort ?: primaryPort
-                ExitNodeMode.CUSTOM_WG -> ActiveProxyProvider.customWgPort ?: primaryPort
-                ExitNodeMode.CUSTOM_SOCKS5 -> 10806
-                ExitNodeMode.PSIPHON_POOL -> parseUrlPort(ActiveProxyProvider.psiphonProxyUrl) ?: primaryPort
+                ExitNodeMode.FIREFOX_VPN -> ActiveProxyProvider.firefoxVpnPort ?: fallbackLayer1Port
+                ExitNodeMode.CUSTOM_WG -> ActiveProxyProvider.customWgPort ?: fallbackLayer1Port
+                ExitNodeMode.CUSTOM_SOCKS5 -> ActiveProxyProvider.customSocks5Port ?: 10806
+                ExitNodeMode.PSIPHON_POOL -> parseUrlPort(ActiveProxyProvider.psiphonProxyUrl) ?: fallbackLayer1Port
                 ExitNodeMode.DIRECT -> {
                     parseUrlPort(ActiveProxyProvider.psiphonProxyUrl)
                         ?: parseUrlPort(ActiveProxyProvider.torProxyUrl)
-                        ?: primaryPort
+                        ?: fallbackLayer1Port
                 }
             }.coerceIn(1, 65535)
         }

@@ -322,6 +322,7 @@ object DesktopRoutingManager {
                     config.ipv6Leak ||
                     config.effectiveIpMode() == io.github.immaghzbad.aetherst.shared.model.AetherIpMode.IPV4 ||
                     !physicalInfo.hasIpv6DefaultRoute
+                val routerListenAddr = if (config.shareHotspot) "0.0.0.0" else "127.0.0.1"
 
                 val configJson = buildRouterConfig(
                     routerSocksPort = routerSocksPort,
@@ -337,7 +338,8 @@ object DesktopRoutingManager {
                     forceIpv4TunnelDns = ipv4OnlyStack,
                     directDnsServer = physicalInfo.primaryDns.takeIf { it.isNotBlank() && config.connectionMode == ConnectionMode.TUNNEL },
                     rejectQuicUdp443 = shouldRejectQuicUdp443(config),
-                    rejectAllNonDnsUdp = tcpOnlyUpstream
+                    rejectAllNonDnsUdp = tcpOnlyUpstream,
+                    listenAddress = routerListenAddr
                 )
                 cfgFile.writeText(configJson, Charsets.UTF_8)
 
@@ -448,8 +450,12 @@ object DesktopRoutingManager {
                     return@synchronized false
                 }
 
+                if (config.shareHotspot) {
+                    applyHotspotFirewallRuleLocked(routerSocksPort, routerHttpPort)
+                }
+
                 LogRepository.i(
-                    "[$TAG] Unified Sing-box Router active (pid=$launchedPid, attempt=$attemptId, SOCKS=127.0.0.1:$routerSocksPort HTTP=127.0.0.1:$routerHttpPort -> upstream 127.0.0.1:$upstreamSocksPort, bypassIran=${config.bypassIran}, customRules=${config.routingRules.size}, bindIface=${bindIface ?: "auto"})",
+                    "[$TAG] Unified Sing-box Router active (pid=$launchedPid, attempt=$attemptId, SOCKS=$routerListenAddr:$routerSocksPort HTTP=$routerListenAddr:$routerHttpPort -> upstream 127.0.0.1:$upstreamSocksPort, bypassIran=${config.bypassIran}, customRules=${config.routingRules.size}, bindIface=${bindIface ?: "auto"})",
                     TAG
                 )
                 true
@@ -468,7 +474,48 @@ object DesktopRoutingManager {
         }
     }
 
+    @Volatile private var hotspotFirewallApplied = false
+
+    private fun applyHotspotFirewallRuleLocked(socksPort: Int, httpPort: Int) {
+        if (!System.getProperty("os.name").orEmpty().lowercase(Locale.ROOT).contains("win")) return
+        val ports = listOf(socksPort, httpPort).filter { it in 1..65535 }.distinct()
+        if (ports.isEmpty()) return
+        val portArray = ports.joinToString(",") { it.toString() }
+        val script = """
+            if (([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+              Get-NetFirewallRule -DisplayName 'AetherST_Hotspot_*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+              New-NetFirewallRule -DisplayName 'AetherST_Hotspot_In_TCP' -Direction Inbound -Action Allow -Profile Any -Protocol TCP -LocalPort @($portArray) -RemoteAddress @('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16','169.254.0.0/16') -ErrorAction Stop | Out-Null
+              New-NetFirewallRule -DisplayName 'AetherST_Hotspot_In_UDP' -Direction Inbound -Action Allow -Profile Any -Protocol UDP -LocalPort @($portArray) -RemoteAddress @('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16','169.254.0.0/16') -ErrorAction Stop | Out-Null
+              Write-Output 'HOTSPOT_FW_OK'
+            }
+        """.trimIndent()
+        runCatching {
+            val proc = ProcessBuilder("powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script)
+                .redirectErrorStream(true).start()
+            val out = proc.inputStream.bufferedReader().readText()
+            proc.waitFor(4, TimeUnit.SECONDS)
+            if (out.contains("HOTSPOT_FW_OK")) {
+                hotspotFirewallApplied = true
+                LogRepository.i("[$TAG] Opened Windows Firewall LAN inbound rules for Hotspot ports ($portArray)", TAG)
+            }
+        }
+    }
+
+    private fun removeHotspotFirewallRuleLocked() {
+        if (!hotspotFirewallApplied) return
+        hotspotFirewallApplied = false
+        if (!System.getProperty("os.name").orEmpty().lowercase(Locale.ROOT).contains("win")) return
+        runCatching {
+            val proc = ProcessBuilder(
+                "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+                "Get-NetFirewallRule -DisplayName 'AetherST_Hotspot_*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue"
+            ).redirectErrorStream(true).start()
+            proc.waitFor(4, TimeUnit.SECONDS)
+        }
+    }
+
     private fun stopLocked() {
+        removeHotspotFirewallRuleLocked()
         val proc = routerProcess
         val prevSocks = activeRouterSocksPort
         val prevHttp = activeRouterHttpPort
@@ -607,7 +654,8 @@ object DesktopRoutingManager {
         forceIpv4TunnelDns: Boolean = false,
         directDnsServer: String? = null,
         rejectQuicUdp443: Boolean = false,
-        rejectAllNonDnsUdp: Boolean = false
+        rejectAllNonDnsUdp: Boolean = false,
+        listenAddress: String = "127.0.0.1"
     ): String {
         val blockRules = userRules.filter { it.mode == RoutingMode.BLOCK }
         val tunnelRules = userRules.filter { it.mode == RoutingMode.TUNNEL }
@@ -617,14 +665,14 @@ object DesktopRoutingManager {
             add(buildJsonObject {
                 put("type", "socks")
                 put("tag", "socks-in")
-                put("listen", "127.0.0.1")
+                put("listen", listenAddress)
                 put("listen_port", routerSocksPort)
             })
             if (routerHttpPort > 0 && routerHttpPort != routerSocksPort) {
                 add(buildJsonObject {
                     put("type", "http")
                     put("tag", "http-in")
-                    put("listen", "127.0.0.1")
+                    put("listen", listenAddress)
                     put("listen_port", routerHttpPort)
                 })
             }
