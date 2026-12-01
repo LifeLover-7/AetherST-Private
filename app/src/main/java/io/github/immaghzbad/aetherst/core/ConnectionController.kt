@@ -13,7 +13,6 @@ import io.github.immaghzbad.aetherst.shared.net.CustomSocks5Relay
 import io.github.immaghzbad.aetherst.shared.net.FirefoxVpnExitTunnel
 import io.github.immaghzbad.aetherst.shared.net.LocalHttpToSocks5Bridge
 import io.github.immaghzbad.aetherst.shared.net.WireGuardExitTunnel
-import java.net.InetAddress
 import java.net.ServerSocket
 import io.github.immaghzbad.aetherst.shared.data.IpInfoRepository
 import io.github.immaghzbad.aetherst.shared.data.LogRepository

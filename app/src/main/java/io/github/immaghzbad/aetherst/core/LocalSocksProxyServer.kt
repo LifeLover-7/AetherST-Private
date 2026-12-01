@@ -17,6 +17,7 @@ import java.util.concurrent.ThreadFactory
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 class LocalSocksProxyServer(
     vpnService: VpnService? = null,
@@ -407,7 +408,7 @@ class LocalSocksProxyServer(
             clientOut.flush()
 
             val upstreamAddr = InetSocketAddress(InetAddress.getByName(upRelayHost), upRelayPort)
-            @Volatile var clientUdpEndpoint: InetSocketAddress? = null
+            val clientUdpEndpoint = AtomicReference<InetSocketAddress?>(null)
             val expectedClientIp = clientCtrl.inetAddress
 
             val cToU = Thread({
@@ -417,7 +418,7 @@ class LocalSocksProxyServer(
                         val pkt = DatagramPacket(buf, buf.size)
                         clientUdp.receive(pkt)
                         if (expectedClientIp != null && pkt.address != expectedClientIp) continue
-                        clientUdpEndpoint = InetSocketAddress(pkt.address, pkt.port)
+                        clientUdpEndpoint.set(InetSocketAddress(pkt.address, pkt.port))
                         upstreamUdp.send(DatagramPacket(pkt.data, pkt.offset, pkt.length, upstreamAddr))
                     } catch (_: Exception) {
                         break
@@ -431,7 +432,7 @@ class LocalSocksProxyServer(
                     try {
                         val pkt = DatagramPacket(buf, buf.size)
                         upstreamUdp.receive(pkt)
-                        val dest = clientUdpEndpoint ?: continue
+                        val dest = clientUdpEndpoint.get() ?: continue
                         clientUdp.send(DatagramPacket(pkt.data, pkt.offset, pkt.length, dest))
                     } catch (_: Exception) {
                         break
