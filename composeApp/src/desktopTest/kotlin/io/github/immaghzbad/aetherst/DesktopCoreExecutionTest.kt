@@ -137,7 +137,7 @@ class DesktopCoreExecutionTest {
 
         val logs = LogRepository.logs.value.joinToString("\n") { it.message }
         assertTrue("Expected singBoxVersionProbe in failure logs:\n$logs", logs.contains("singBoxVersionProbe:"))
-        assertTrue("Expected sing-box 1.14.4 version in probe:\n$logs", logs.contains("1.14.4"))
+        assertTrue("Expected sing-box 1.14.7 version in probe:\n$logs", logs.contains("1.14.7"))
         assertTrue("Expected exitCode in logs:\n$logs", logs.contains("exitCode:"))
     }
 
@@ -161,7 +161,7 @@ class DesktopCoreExecutionTest {
         assertTrue("sing-box version timed out", singVerProc.waitFor(5, TimeUnit.SECONDS))
         assertEquals("sing-box version non-zero exit", 0, singVerProc.exitValue())
         val singVerOut = singVerProc.inputStream.bufferedReader().readText()
-        assertTrue("Expected sing-box version 1.14.4, got:\n$singVerOut", singVerOut.contains("1.14.4"))
+        assertTrue("Expected sing-box version 1.14.7, got:\n$singVerOut", singVerOut.contains("1.14.7"))
 
         val dummyCfg = CustomWireGuardConfig(
             privateKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",

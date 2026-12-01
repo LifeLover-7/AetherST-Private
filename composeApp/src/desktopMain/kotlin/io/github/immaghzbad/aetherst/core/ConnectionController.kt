@@ -1662,7 +1662,9 @@ actual object ConnectionController {
                     delay(1000.milliseconds)
                     seconds++
                     _elapsedSeconds.value = seconds
-                    updateTraffic()
+                    if (seconds % 2L == 1L) {
+                        updateTraffic()
+                    }
                 }
             }
         }
@@ -1699,31 +1701,26 @@ actual object ConnectionController {
                 }
             }
             val now = System.currentTimeMillis()
-            if (now - lastTrafficFetchMs < 3500L) {
+            if (now - lastTrafficFetchMs < 2000L) {
                 return lastWintunPair
             }
             lastTrafficFetchMs = now
             return runCatching {
-                if (tunnelModeStarted) {
-                    val proc = ProcessBuilder("netsh", "interface", "ipv4", "show", "subinterfaces", TunHelper.TUN_NAME)
-                        .redirectErrorStream(true).start()
-                    proc.waitFor(1, java.util.concurrent.TimeUnit.SECONDS)
-                    val lines = proc.inputStream.bufferedReader().use { it.readLines() }
-                    var rx = 0L
-                    var tx = 0L
-                    for (line in lines) {
-                        if (line.contains(TunHelper.TUN_NAME, ignoreCase = true)) {
-                            val toks = line.trim().split(Regex("\\s+"))
-                            if (toks.size >= 5) {
-                                rx = toks[2].toLongOrNull() ?: 0L
-                                tx = toks[3].toLongOrNull() ?: 0L
-                                break
-                            }
-                        }
+                val ifStats = io.github.immaghzbad.aetherst.shared.net.WindowsWin32Net.queryInterfaceOctets()
+                if (ifStats != null) {
+                    val pair = if (tunnelModeStarted && ifStats.hasActiveTun) {
+                        Pair(ifStats.tunTxBytes, ifStats.tunRxBytes)
+                    } else if (ifStats.hasActivePhysical) {
+                        Pair(ifStats.nonLoopbackPhysicalTxBytes, ifStats.nonLoopbackPhysicalRxBytes)
+                    } else {
+                        Pair(trafficProvider.getTxBytes(), trafficProvider.getRxBytes())
                     }
-                    Pair(tx, rx).also { lastWintunPair = it }
-                } else {
+                    lastWintunPair = pair
+                    pair
+                } else if (!tunnelModeStarted) {
                     Pair(trafficProvider.getTxBytes(), trafficProvider.getRxBytes()).also { lastWintunPair = it }
+                } else {
+                    lastWintunPair
                 }
             }.getOrDefault(lastWintunPair)
         }

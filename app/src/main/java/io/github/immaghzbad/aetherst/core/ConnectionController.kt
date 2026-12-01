@@ -115,7 +115,7 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
     }
 
     init {
-        CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate).launch {
+        scope.launch(Dispatchers.Main.immediate) {
             runner.connectionStatus.drop(1).collect { coreStatus ->
                 handleCoreStatus(coreStatus)
             }
@@ -1639,21 +1639,26 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
         return true
     }
 
-    private fun startTimer() {
-        timerJob?.cancel()
-        durationSeconds = 0L
-        prevTotalTx = 0L
-        prevTotalRx = 0L
+    private fun launchTimerLoop() {
         timerJob = scope.launch {
             while (isActive) {
                 delay(1000.milliseconds)
                 durationSeconds++
                 Bridge.elapsedOverride.value = durationSeconds
-                if (useTrafficStatsFallback && !hasManualTraffic) {
+                // Throttle TrafficStats IPC fallback to every 2 seconds to cut wakeups and procfs overhead.
+                if (useTrafficStatsFallback && !hasManualTraffic && durationSeconds % 2L == 0L) {
                     updateTrafficFromStats()
                 }
             }
         }
+    }
+
+    private fun startTimer() {
+        timerJob?.cancel()
+        durationSeconds = 0L
+        prevTotalTx = 0L
+        prevTotalRx = 0L
+        launchTimerLoop()
     }
 
     private fun pauseTimer() {
@@ -1663,16 +1668,7 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
 
     private fun resumeTimer() {
         if (timerJob?.isActive == true) return
-        timerJob = scope.launch {
-            while (isActive) {
-                delay(1000.milliseconds)
-                durationSeconds++
-                Bridge.elapsedOverride.value = durationSeconds
-                if (useTrafficStatsFallback && !hasManualTraffic) {
-                    updateTrafficFromStats()
-                }
-            }
-        }
+        launchTimerLoop()
     }
 
     private fun stopTimer() {

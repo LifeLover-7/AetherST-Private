@@ -1848,8 +1848,8 @@ ${spec.dnsServersJson}
             val output = process.inputStream.bufferedReader().use { it.readText() }.trim()
             val version = Regex("""(?i)sing-box\s+version\s+([0-9]+\.[0-9]+\.[0-9]+)""")
                 .find(output)?.groupValues?.getOrNull(1)
-            LogRepository.i("[WgExit] Runtime sing-box version=${version ?: "unrecognized"}; required=1.14.4; path=$path", "WgExit")
-            val valid = process.exitValue() == 0 && version == "1.14.4"
+            LogRepository.i("[WgExit] Runtime sing-box version=${version ?: "unrecognized"}; required=1.14.7; path=$path", "WgExit")
+            val valid = process.exitValue() == 0 && version == "1.14.7"
             if (valid) singBoxVersionCache[cacheKey] = true
             valid
         } catch (e: Exception) {

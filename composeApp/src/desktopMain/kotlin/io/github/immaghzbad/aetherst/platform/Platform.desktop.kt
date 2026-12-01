@@ -75,24 +75,11 @@ class DesktopTrafficProvider : TrafficProvider {
         try {
             val isWindows = System.getProperty("os.name").lowercase().contains("win")
             if (isWindows) {
-                val process = ProcessBuilder("netstat", "-e").redirectErrorStream(true).start()
-                if (!process.waitFor(2, java.util.concurrent.TimeUnit.SECONDS)) {
-                    process.destroyForcibly()
+                val counters = io.github.immaghzbad.aetherst.shared.net.WindowsWin32Net.queryInterfaceOctets()
+                if (counters != null && (counters.nonLoopbackPhysicalRxBytes > 0L || counters.nonLoopbackPhysicalTxBytes > 0L)) {
+                    cachedRx = counters.nonLoopbackPhysicalRxBytes
+                    cachedTx = counters.nonLoopbackPhysicalTxBytes
                     return
-                }
-                process.inputStream.bufferedReader().useLines { lines ->
-                    for (line in lines) {
-                        val parts = line.trim().split(Regex("\\s+"))
-                        if (parts.size >= 3) {
-                            val rxStr = parts[1].replace(Regex("[^0-9]"), "")
-                            val txStr = parts[2].replace(Regex("[^0-9]"), "")
-                            if (rxStr.isNotEmpty() && txStr.isNotEmpty()) {
-                                val rx = rxStr.toLongOrNull() ?: 0L
-                                val tx = txStr.toLongOrNull() ?: 0L
-                                if (rx > 0 || tx > 0) { cachedRx = rx; cachedTx = tx; break }
-                            }
-                        }
-                    }
                 }
             }
         } catch (_: Exception) {}

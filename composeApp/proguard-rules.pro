@@ -54,6 +54,11 @@
 -dontwarn kotlin.reflect.**
 -keep class okhttp3.** { *; }
 -keep interface okhttp3.** { *; }
+-keep class com.sun.jna.** { *; }
+-keepclassmembers class * extends com.sun.jna.Structure {
+    *;
+}
+-dontwarn com.sun.jna.**
 -keep class okio.** { *; }
 -keep interface okio.** { *; }
 -keep class org.jetbrains.compose.resources.** { *; }

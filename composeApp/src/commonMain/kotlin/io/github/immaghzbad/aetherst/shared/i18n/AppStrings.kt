@@ -931,6 +931,54 @@ interface AppStrings {
     val AD_STAGE_REACHABLE_ONLY: String
     val AD_STAGE_CONFIG_NEEDED: String
     val AD_STAGE_UNREACHABLE: String
+
+    val NETMON_TITLE: String
+    val NETMON_SUBTITLE: String
+    val NETMON_APP_TRAFFIC: String
+    val NETMON_VPN_TRANSPORT: String
+    val NETMON_VPN_NO_DOUBLE_COUNT_NOTE: String
+    val NETMON_PHYSICAL_NIC: String
+    val NETMON_LIVE_MONITORING: String
+    val NETMON_PAUSED: String
+    val NETMON_START: String
+    val NETMON_PAUSE: String
+    val NETMON_REFRESH: String
+    val NETMON_RESET_SESSION: String
+    val NETMON_RESTORE_ALL_BLOCKS: String
+    val NETMON_SEARCH_HINT: String
+    val NETMON_FILTER_ALL: String
+    val NETMON_FILTER_USER_APPS: String
+    val NETMON_FILTER_SYSTEM: String
+    val NETMON_FILTER_VPN_ENGINES: String
+    val NETMON_FILTER_UNATTRIBUTED: String
+    val NETMON_FILTER_BLOCKED: String
+    val NETMON_SORT_RATE: String
+    val NETMON_SORT_DOWNLOAD: String
+    val NETMON_SORT_UPLOAD: String
+    val NETMON_SORT_SESSION: String
+    val NETMON_SESSION_TOTAL: String
+    val NETMON_HISTORICAL_TOTAL: String
+    val NETMON_SOURCE: String
+    val NETMON_ACCURACY: String
+    val NETMON_CONNECTIONS: String
+    val NETMON_PROTECTED_PROCESS: String
+    val NETMON_SHARED_SVCHOST_WARNING: String
+    val NETMON_BLOCKED_BADGE: String
+    val NETMON_ACTION_END_PROCESS: String
+    val NETMON_CONFIRM_END_PROCESS_TITLE: String
+    val NETMON_CONFIRM_END_PROCESS_MSG: String
+    val NETMON_ACTION_BLOCK_NETWORK: String
+    val NETMON_ACTION_UNBLOCK_NETWORK: String
+    val NETMON_ACTION_APP_SETTINGS: String
+    val NETMON_ACTION_LIMIT_DOSVC: String
+    val NETMON_ACTION_RESTORE_DOSVC: String
+    val NETMON_DOSVC_LIMITED_BADGE: String
+    val NETMON_ACTION_GRANT_USAGE_ACCESS: String
+    val NETMON_ACTION_RELAUNCH_ADMIN: String
+    val NETMON_ANDROID_SPLIT_TUNNEL_DISCLAIMER: String
+    val NETMON_EMPTY_PAUSED: String
+    val NETMON_EMPTY_NO_RESULTS: String
+    val NETMON_TOP_CONSUMERS: String
 }
 
 val LocalAppStrings = compositionLocalOf<AppStrings> { StringsEn }

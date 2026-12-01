@@ -23,7 +23,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Unified Desktop Routing Manager (Sing-box v1.14.4 `.srs` rule_set router).
+ * Unified Desktop Routing Manager (Sing-box v1.14.7 `.srs` rule_set router).
  *
  * Ensures identical routing policy across BOTH `SYSTEM_PROXY` and `TUNNEL` modes regardless
  * of which upstream exit node is selected (Direct Aether, Psiphon, Proton WireGuard,

@@ -13,4 +13,9 @@ app/build/
 app/release/
 aether*.toml
 singbox-wg-*.json
+composeApp/src/desktopMain/resources/bin/pt/
+composeApp/src/desktopMain/resources/bin/LICENSES/
+composeApp/src/desktopMain/resources/bin/aether.version
+composeApp/src/desktopMain/resources/bin/hev-socks5-tunnel.version
+composeApp/src/desktopMain/resources/bin/psiphon.version
 

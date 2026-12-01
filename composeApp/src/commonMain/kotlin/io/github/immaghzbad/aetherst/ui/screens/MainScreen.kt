@@ -93,6 +93,7 @@ private sealed class Screen(val route: String, val tabIndex: Int?) {
     object AutoDetect : Screen("autodetect", null)
     object AutoDetectDns : Screen("autodetect_dns", null)
     object SpeedTest : Screen("speedtest", null)
+    object NetworkMonitor : Screen("netmon", null)
 }
 
 @Composable
@@ -308,6 +309,7 @@ private fun DashboardContent(viewModel: AetherViewModel, scaleFactor: Float, pla
                         onOpenAutoDetect = { navController.navigate(Screen.AutoDetect.route) },
                         onOpenDnsOptimizer = { navController.navigate(Screen.AutoDetectDns.route) },
                         onOpenSpeedTest = { navController.navigate(Screen.SpeedTest.route) },
+                        onOpenNetworkMonitor = { navController.navigate(Screen.NetworkMonitor.route) },
                         onResetAll = { viewModel.resetAllSettings() },
                         onExportBackup = { viewModel.exportFullBackup() },
                         onImportBackup = { viewModel.importFullBackup() },
@@ -362,6 +364,14 @@ private fun DashboardContent(viewModel: AetherViewModel, scaleFactor: Float, pla
                     bottomContentPadding = 0.dp,
                     connectionStatus = connectionStatus,
                     config = config
+                )
+            }
+            composable(Screen.NetworkMonitor.route) {
+                NetworkMonitorScreen(
+                    platformContext = platformContext,
+                    onBack = { navController.popBackStack() },
+                    onShowToast = { msg, isErr -> viewModel.showToast(msg, isErr) },
+                    bottomContentPadding = 0.dp
                 )
             }
             composable(Screen.AutoDetect.route) {

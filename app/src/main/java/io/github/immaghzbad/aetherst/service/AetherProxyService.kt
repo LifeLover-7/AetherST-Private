@@ -83,7 +83,9 @@ class AetherProxyService : Service() {
         super.onCreate()
         createNotificationChannel()
         val pm = getSystemService(POWER_SERVICE) as PowerManager
-        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AetherST:ProxyWakeLock")
+        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AetherST:ProxyWakeLock").apply {
+            setReferenceCounted(false)
+        }
 
         scope.launch {
             ConnectionController.status.collect { status ->

@@ -178,6 +178,7 @@ fun SettingsScreen(
     onOpenAutoDetect: () -> Unit = {},
     onOpenDnsOptimizer: () -> Unit = {},
     onOpenSpeedTest: () -> Unit = {},
+    onOpenNetworkMonitor: () -> Unit = {},
     onRequestBatteryOptimization: () -> Unit,
     onOpenVpnSettings: () -> Unit = {},
     onResetAll: () -> Unit,
@@ -287,6 +288,14 @@ fun SettingsScreen(
                         title = strings.SPEED_TEST_TITLE,
                         subtitle = strings.SPEED_TEST_SUBTITLE,
                         onClick = onOpenSpeedTest
+                    )
+                    AppDivider()
+                    IosActionRow(
+                        icon = Icons.Default.DataUsage,
+                        iconBg = AppPalette.accent,
+                        title = strings.NETMON_TITLE,
+                        subtitle = strings.NETMON_SUBTITLE,
+                        onClick = onOpenNetworkMonitor
                     )
                 }
             }

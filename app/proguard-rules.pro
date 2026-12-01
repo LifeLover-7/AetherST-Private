@@ -13,6 +13,10 @@
     <fields>;
 }
 
+# Keep Psiphon AAR classes and reflection-invoked tunnel interfaces
+-keep class ca.psiphon.** { *; }
+-dontwarn ca.psiphon.**
+
 # General networking and serialization stability
 -keepattributes Signature, InnerClasses, EnclosingMethod, *Annotation*
 -dontwarn okio.**

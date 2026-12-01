@@ -6,14 +6,19 @@ import kotlin.system.exitProcess
 
 object Elevation {
 
-    fun isElevated(): Boolean {
-        return runCatching {
+    private val cachedElevation: Boolean by lazy {
+        if (io.github.immaghzbad.aetherst.shared.net.WindowsWin32Net.isProcessElevated()) {
+            return@lazy true
+        }
+        runCatching {
             val proc = ProcessBuilder("net", "session")
                 .redirectErrorStream(true)
                 .start()
             proc.waitFor() == 0
         }.getOrDefault(false)
     }
+
+    fun isElevated(): Boolean = cachedElevation
 
     fun relaunchElevatedAndExit(): Boolean {
         SingleInstanceLock.release()

@@ -142,7 +142,7 @@ private fun AboutHero(appVersion: String) {
         ) {
             VersionChip(label = strings.ABOUT_VERSION_APP, value = appVersion)
             VersionChip(label = strings.ABOUT_VERSION_HEV, value = "2.20.0-snap")
-            VersionChip(label = strings.ABOUT_VERSION_SINGBOX, value = "1.14.4")
+            VersionChip(label = strings.ABOUT_VERSION_SINGBOX, value = "1.14.7")
         }
     }
 }

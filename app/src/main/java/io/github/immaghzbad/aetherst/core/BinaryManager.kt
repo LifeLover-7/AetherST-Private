@@ -32,24 +32,32 @@ object BinaryManager {
     }
 
     /**
-     * Resolves the Layer-1 Aether core binary (`libaether.so` / `aether_core`) for anti-DPI
-     * Cloudflare WARP/MASQUE/GOOL/MIM scanning and internal local SOCKS5/HTTP proxy.
+     * Resolves the Layer-1 Aether core binary (`libaether_api29.so` on Android 10+ with API-24
+     * `libaether.so` fallback) for anti-DPI Cloudflare WARP/MASQUE/GOOL/MIM scanning and local proxy.
      */
     @Synchronized
     fun prepareBinary(context: Context): File {
         val archInfo = detectArchitecture()
         val nativeLibDir = context.applicationInfo.nativeLibraryDir
-        val bundledBinary = File(nativeLibDir, "libaether.so")
+        val preferApi29 = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+        val candidateNames = if (preferApi29) {
+            listOf("libaether_api29.so", "libaether.so")
+        } else {
+            listOf("libaether.so")
+        }
 
-        if (bundledBinary.exists() && bundledBinary.isFile && bundledBinary.length() > 0) {
-            if (bundledBinary.canExecute()) {
-                return bundledBinary
-            }
-            try {
-                makeExecutable(bundledBinary)
-                if (bundledBinary.canExecute()) return bundledBinary
-            } catch (e: Exception) {
-                LogRepository.w("makeExecutable bundled failed: ${e.message}")
+        for (soName in candidateNames) {
+            val bundledBinary = File(nativeLibDir, soName)
+            if (bundledBinary.exists() && bundledBinary.isFile && bundledBinary.length() > 0) {
+                if (bundledBinary.canExecute()) {
+                    return bundledBinary
+                }
+                try {
+                    makeExecutable(bundledBinary)
+                    if (bundledBinary.canExecute()) return bundledBinary
+                } catch (e: Exception) {
+                    LogRepository.w("makeExecutable bundled ($soName) failed: ${e.message}")
+                }
             }
         }
 
@@ -61,28 +69,26 @@ object BinaryManager {
         val targetFile = File(binDir, "aether_core")
         val sourceFile = File(binDir, "aether-${archInfo.targetName}")
 
-        if (!bundledBinary.exists() || !bundledBinary.canExecute()) {
-            try {
-                val apkFile = File(context.applicationInfo.sourceDir)
-                if (apkFile.exists() && apkFile.isFile) {
-                    java.util.zip.ZipFile(apkFile).use { zip ->
-                        val entry = zip.getEntry("lib/${archInfo.abi}/libaether.so")
-                        if (entry != null) {
-                            val tempFile = File(binDir, "aether_core.tmp")
-                            zip.getInputStream(entry).use { input ->
-                                tempFile.outputStream().use { output -> input.copyTo(output) }
-                            }
-                            makeExecutable(tempFile)
-                            if (tempFile.renameTo(targetFile) || (targetFile.delete() && tempFile.renameTo(targetFile))) {
-                                makeExecutable(targetFile)
-                                if (targetFile.canExecute()) return targetFile
-                            }
+        try {
+            val apkFile = File(context.applicationInfo.sourceDir)
+            if (apkFile.exists() && apkFile.isFile) {
+                java.util.zip.ZipFile(apkFile).use { zip ->
+                    for (soName in candidateNames) {
+                        val entry = zip.getEntry("lib/${archInfo.abi}/$soName") ?: continue
+                        val tempFile = File(binDir, "aether_core.tmp")
+                        zip.getInputStream(entry).use { input ->
+                            tempFile.outputStream().use { output -> input.copyTo(output) }
+                        }
+                        makeExecutable(tempFile)
+                        if (tempFile.renameTo(targetFile) || (targetFile.delete() && tempFile.renameTo(targetFile))) {
+                            makeExecutable(targetFile)
+                            if (targetFile.canExecute()) return targetFile
                         }
                     }
                 }
-            } catch (e: Exception) {
-                LogRepository.w("APK zip extraction fallback failed: ${e.message}")
             }
+        } catch (e: Exception) {
+            LogRepository.w("APK zip extraction fallback failed: ${e.message}")
         }
 
         if (sourceFile.exists() && sourceFile.isFile && sourceFile.length() > 0) {
@@ -104,11 +110,44 @@ object BinaryManager {
             if (targetFile.canExecute()) return targetFile
         }
 
-        throw IOException("Aether core binary (libaether.so) is missing or not executable for architecture: ${archInfo.abi}")
+        throw IOException("Aether core binary (${candidateNames.joinToString("/")}) is missing or not executable for architecture: ${archInfo.abi}")
     }
 
     /**
-     * Resolves the Layer-2 Sing-box core binary (`libsing-box.so` / `sing-box` v1.14.4)
+     * Extracts bundled Aether 2.4.0 pluggable transports (`assets/aether/pt/<abi>`) into app storage
+     * with executable permissions so `aether` Tor/PT modes can invoke `lyrebird` / `psiphon-tunnel-core`.
+     */
+    @Synchronized
+    fun prepareAetherPtDir(context: Context): File? {
+        return runCatching {
+            val archInfo = detectArchitecture()
+            val assetDir = "aether/pt/${archInfo.abi}"
+            val names = context.assets.list(assetDir)?.filter { it.isNotBlank() }.orEmpty()
+            if (names.isEmpty()) return@runCatching null
+            val outDir = File(context.filesDir, "bin/pt")
+            if (!outDir.exists() && !outDir.mkdirs()) return@runCatching null
+            for (name in names) {
+                val outFile = File(outDir, name)
+                val temp = File(outDir, "$name.tmp")
+                context.assets.open("$assetDir/$name").use { input ->
+                    temp.outputStream().use { output -> input.copyTo(output) }
+                }
+                if (!outFile.exists() || outFile.length() != temp.length()) {
+                    if (!temp.renameTo(outFile)) {
+                        temp.copyTo(outFile, overwrite = true)
+                        temp.delete()
+                    }
+                } else {
+                    temp.delete()
+                }
+                makeExecutable(outFile)
+            }
+            outDir
+        }.getOrNull()
+    }
+
+    /**
+     * Resolves the Layer-2 Sing-box core binary (`libsing-box.so` / `sing-box` v1.14.7)
      * for chained WireGuard (ProtonVPN) and Firefox VPN exit tunnels.
      */
     @Synchronized

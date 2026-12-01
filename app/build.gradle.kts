@@ -15,182 +15,9 @@ plugins {
   id("org.jetbrains.kotlin.plugin.serialization") version "2.1.0"
 }
 
-run {
-  fun hasValidElfMachine(file: File, expectedMachine: Int): Boolean {
-    if (!file.isFile || file.length() <= 1024 * 1024) return false
-    return try {
-      file.inputStream().use { input ->
-        val hdr = ByteArray(20)
-        var read = 0
-        while (read < hdr.size) {
-          val n = input.read(hdr, read, hdr.size - read)
-          if (n <= 0) break
-          read += n
-        }
-        if (read < 20) return false
-        val isElf = hdr[0] == 0x7f.toByte() && hdr[1] == 'E'.code.toByte() &&
-            hdr[2] == 'L'.code.toByte() && hdr[3] == 'F'.code.toByte()
-        val machine = (hdr[18].toInt() and 0xFF) or ((hdr[19].toInt() and 0xFF) shl 8)
-        isElf && machine == expectedMachine
-      }
-    } catch (_: Exception) {
-      false
-    }
-  }
-
-  // 1. Bundle and pin Android sing-box executables to v1.14.4 across all supported ABIs.
-  // A size-only check is unsafe: an older or wrong-ABI binary must be rejected via version marker + ELF header.
-  val androidAbiSpecs = listOf(
-    Triple("arm64-v8a", "android-arm64", 183),
-    Triple("armeabi-v7a", "android-arm", 40),
-    Triple("x86_64", "android-amd64", 62),
-  )
-  for ((abi, archSuffix, expectedElfMachine) in androidAbiSpecs) {
-    val jniDir = File(projectDir, "src/main/jniLibs/$abi")
-    jniDir.mkdirs()
-    val targetSo = File(jniDir, "libsing-box.so")
-    val androidVersionMarker = File(jniDir, "sing-box.version")
-    val androidBundleIsCurrent = hasValidElfMachine(targetSo, expectedElfMachine) &&
-        androidVersionMarker.isFile && androidVersionMarker.readText().trim() == "1.14.4"
-    if (!androidBundleIsCurrent) {
-      targetSo.delete()
-      androidVersionMarker.delete()
-      val tempSo = File(jniDir, "libsing-box.so.tmp")
-      tempSo.delete()
-      try {
-        val url = URI("https://github.com/SagerNet/sing-box/releases/download/v1.14.4/sing-box-1.14.4-${archSuffix}.tar.gz").toURL()
-        val conn = (url.openConnection() as HttpURLConnection).apply {
-          connectTimeout = 20000
-          readTimeout = 90000
-          instanceFollowRedirects = true
-        }
-        val gz = GZIPInputStream(conn.inputStream)
-        var extracted = false
-        try {
-          val hdr = ByteArray(512)
-          fun readExact(buf: ByteArray, len: Int): Int {
-            var total = 0
-            while (total < len) {
-              val n = gz.read(buf, total, len - total)
-              if (n <= 0) break
-              total += n
-            }
-            return total
-          }
-          while (readExact(hdr, 512) == 512) {
-            if (hdr.all { it == 0.toByte() }) break
-            val nameEnd = hdr.indexOfFirst { it == 0.toByte() }.let { if (it in 0..100) it else 100 }
-            val entryName = String(hdr, 0, nameEnd, Charsets.UTF_8)
-            val sizeRaw = String(hdr, 124, 12, Charsets.UTF_8).substringBefore('\u0000').trim()
-            val entrySize = sizeRaw.toLongOrNull(8) ?: 0L
-            val typeFlag = hdr[156].toInt().toChar()
-            val isSingBoxExecutable = entryName == "sing-box" || entryName.endsWith("/sing-box")
-            if ((typeFlag == '0' || typeFlag == '\u0000') && isSingBoxExecutable && entrySize > 1024 * 1024) {
-              tempSo.outputStream().use { output ->
-                val buf = ByteArray(32768)
-                var remaining = entrySize
-                while (remaining > 0) {
-                  val toRead = minOf(buf.size.toLong(), remaining).toInt()
-                  val n = gz.read(buf, 0, toRead)
-                  if (n <= 0) throw EOFException("Truncated sing-box tar entry for $abi")
-                  output.write(buf, 0, n)
-                  remaining -= n
-                }
-              }
-              if (tempSo.length() != entrySize) throw IOException("Extracted sing-box size mismatch for $abi")
-              if (!hasValidElfMachine(tempSo, expectedElfMachine)) {
-                throw IOException("Extracted sing-box ELF machine mismatch for $abi (expected e_machine=$expectedElfMachine)")
-              }
-              tempSo.setReadable(true, false)
-              tempSo.setExecutable(true, false)
-              if (!tempSo.renameTo(targetSo)) throw IOException("Could not install Android sing-box binary for $abi")
-              androidVersionMarker.writeText("1.14.4")
-              extracted = true
-              break
-            } else {
-              var skipRem = ((entrySize + 511L) / 512L) * 512L
-              val skipBuf = ByteArray(8192)
-              while (skipRem > 0) {
-                val toRead = minOf(skipBuf.size.toLong(), skipRem).toInt()
-                val n = gz.read(skipBuf, 0, toRead)
-                if (n <= 0) throw EOFException("Truncated sing-box tar archive for $abi")
-                skipRem -= n
-              }
-            }
-          }
-        } finally {
-          gz.close()
-          conn.disconnect()
-        }
-        if (!extracted) throw IOException("The v1.14.4 Android archive for $abi did not contain a usable sing-box executable")
-        println("Installed Android sing-box v1.14.4 for $abi (${targetSo.length()} bytes)")
-      } catch (e: Exception) {
-        tempSo.delete()
-        targetSo.delete()
-        androidVersionMarker.delete()
-        if (System.getenv("CI") == "true") {
-          throw GradleException("Sing-box v1.14.4 Android bundle FAILED for $abi: ${e.message}", e)
-        }
-        println("Sing-box v1.14.4 Android bundle FAILED for $abi: ${e.message}")
-      }
-    }
-  }
-
-  // 2. Bundle and pin the Windows desktop executable to v1.14.4.
-  val desktopBinDir = File(rootProject.projectDir, "composeApp/src/desktopMain/resources/bin")
-  desktopBinDir.mkdirs()
-  val targetExe = File(desktopBinDir, "sing-box.exe")
-  val desktopVersionMarker = File(desktopBinDir, "sing-box.version")
-  val desktopBundleIsCurrent = targetExe.isFile && targetExe.length() > 1024 * 1024 &&
-      desktopVersionMarker.isFile && desktopVersionMarker.readText().trim() == "1.14.4"
-  if (!desktopBundleIsCurrent) {
-    targetExe.delete()
-    desktopVersionMarker.delete()
-    val tempExe = File(desktopBinDir, "sing-box.exe.tmp")
-    tempExe.delete()
-    try {
-      val winUrl = URI("https://github.com/SagerNet/sing-box/releases/download/v1.14.4/sing-box-1.14.4-windows-amd64.zip").toURL()
-      val winConn = (winUrl.openConnection() as HttpURLConnection).apply {
-        connectTimeout = 20000
-        readTimeout = 90000
-        instanceFollowRedirects = true
-      }
-      ZipInputStream(winConn.inputStream).use { zis ->
-        var found = false
-        var entry = zis.nextEntry
-        while (entry != null) {
-          if (!entry.isDirectory && entry.name.substringAfterLast('/') == "sing-box.exe") {
-            tempExe.outputStream().use { output ->
-              val buf = ByteArray(32768)
-              while (true) {
-                val n = zis.read(buf)
-                if (n < 0) break
-                output.write(buf, 0, n)
-              }
-            }
-            if (tempExe.length() <= 1024 * 1024) throw IOException("Extracted Windows sing-box executable is too small")
-            if (!tempExe.renameTo(targetExe)) throw IOException("Could not install Windows sing-box executable")
-            desktopVersionMarker.writeText("1.14.4")
-            found = true
-            break
-          }
-          zis.closeEntry()
-          entry = zis.nextEntry
-        }
-        if (!found) throw IOException("The v1.14.4 Windows archive did not contain sing-box.exe")
-      }
-      winConn.disconnect()
-      println("Installed Windows sing-box v1.14.4 (${targetExe.length()} bytes)")
-    } catch (e: Exception) {
-      tempExe.delete()
-      targetExe.delete()
-      desktopVersionMarker.delete()
-      println("Sing-box v1.14.4 Desktop bundle FAILED: ${e.message}")
-    }
-  }
-
-
-}
+val generatedSingBoxJniDir = layout.buildDirectory.dir("generated/singbox/jniLibs")
+val generatedAetherJniDir = layout.buildDirectory.dir("generated/aether/jniLibs")
+val generatedAetherAssetsDir = layout.buildDirectory.dir("generated/aether/assets")
 
 android {
   namespace = "io.github.immaghzbad.aetherst"
@@ -281,12 +108,182 @@ android {
       useLegacyPackaging = true
     }
   }
+
+  sourceSets {
+    getByName("main") {
+      jniLibs.srcDirs("src/main/jniLibs", generatedSingBoxJniDir, generatedAetherJniDir)
+      assets.srcDirs("src/main/assets", generatedAetherAssetsDir)
+    }
+  }
 }
 
+val prepareSingBoxAndroid by tasks.registering {
+  notCompatibleWithConfigurationCache("Downloads, verifies, and stages external Sing-box Android executables")
+  group = "build setup"
+  description = "Fetch and verify official Sing-box 1.14.7 executables for all supported Android ABIs"
+  val singBoxVersion = "1.14.7"
+  val outRoot = generatedSingBoxJniDir
+  val specs = listOf(
+    listOf("arm64-v8a", "android-arm64", "183", "e0d981727db9714441caab2e4d08e70a00a98184bd7b75701270a0b85b34b2e3"),
+    listOf("armeabi-v7a", "android-arm", "40", "fd0e7cbdd4a03f0be3719cdb2894506c6a86a34ee4065aed9d24f97e1c5fd925"),
+    listOf("x86_64", "android-amd64", "62", "5a52cc25b0968699f4af73a0f9cd0f3a3f75de3c158df3ecda33bfdf9a44b990")
+  )
+  inputs.property("singBoxVersion", singBoxVersion)
+  outputs.dir(outRoot)
+  doLast {
+    fun hasValidElfMachine(file: File, expectedMachine: Int): Boolean {
+      if (!file.isFile || file.length() <= 1024 * 1024) return false
+      return file.inputStream().use { input ->
+        val hdr = ByteArray(20)
+        var read = 0
+        while (read < hdr.size) {
+          val n = input.read(hdr, read, hdr.size - read)
+          if (n <= 0) break
+          read += n
+        }
+        if (read < 20) return@use false
+        val isElf = hdr[0] == 0x7f.toByte() && hdr[1] == 'E'.code.toByte() &&
+          hdr[2] == 'L'.code.toByte() && hdr[3] == 'F'.code.toByte()
+        val machine = (hdr[18].toInt() and 0xff) or ((hdr[19].toInt() and 0xff) shl 8)
+        isElf && machine == expectedMachine
+      }
+    }
+    fun sha256(file: File): String = MessageDigest.getInstance("SHA-256")
+      .digest(file.readBytes())
+      .joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
+    fun readExact(input: java.io.InputStream, buffer: ByteArray, length: Int): Int {
+      var total = 0
+      while (total < length) {
+        val count = input.read(buffer, total, length - total)
+        if (count <= 0) break
+        total += count
+      }
+      return total
+    }
+    val baseDir = outRoot.get().asFile
+    for (spec in specs) {
+      val abi = spec[0]
+      val archSuffix = spec[1]
+      val expectedElfMachine = spec[2].toInt()
+      val expectedSha256 = spec[3]
+      val jniDir = File(baseDir, abi).apply { mkdirs() }
+      val targetSo = File(jniDir, "libsing-box.so")
+      val versionMarker = File(jniDir, "sing-box.version")
+      val current = hasValidElfMachine(targetSo, expectedElfMachine) &&
+        versionMarker.isFile && versionMarker.readText().trim() == singBoxVersion
+      if (current) {
+        println("Sing-box " + singBoxVersion + " Android binary already verified for " + abi)
+        continue
+      }
+      targetSo.delete()
+      versionMarker.delete()
+      val archive = layout.buildDirectory.file("sing-box-" + singBoxVersion + "-" + archSuffix + ".tar.gz").get().asFile
+      val downloadTemp = File(archive.parentFile, archive.name + ".download")
+      val tempSo = File(jniDir, "libsing-box.so.tmp")
+      archive.parentFile.mkdirs()
+      archive.delete()
+      downloadTemp.delete()
+      tempSo.delete()
+      try {
+        var verifiedDownload = false
+        var lastFailure: Exception? = null
+        for (attempt in 1..3) {
+          downloadTemp.delete()
+          try {
+            val url = URI("https://github.com/SagerNet/sing-box/releases/download/v" + singBoxVersion + "/sing-box-" + singBoxVersion + "-" + archSuffix + ".tar.gz").toURL()
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+              connectTimeout = 20000
+              readTimeout = 180000
+              instanceFollowRedirects = true
+            }
+            try {
+              val code = conn.responseCode
+              if (code !in 200..299) throw IOException("HTTP " + code + " downloading sing-box for " + abi)
+              val expectedLen = conn.contentLengthLong
+              conn.inputStream.use { input -> downloadTemp.outputStream().use { out -> input.copyTo(out) } }
+              if (expectedLen >= 0L && downloadTemp.length() != expectedLen) {
+                throw IOException("Incomplete download for " + abi + ": " + downloadTemp.length() + "/" + expectedLen)
+              }
+            } finally {
+              conn.disconnect()
+            }
+            val actualSha256 = sha256(downloadTemp)
+            if (actualSha256 != expectedSha256) {
+              throw IOException("Sing-box " + singBoxVersion + " SHA-256 mismatch for " + abi + ": " + actualSha256)
+            }
+            if (!downloadTemp.renameTo(archive)) throw IOException("Could not stage sing-box archive for " + abi)
+            verifiedDownload = true
+            break
+          } catch (e: Exception) {
+            lastFailure = e
+            downloadTemp.delete()
+            if (attempt < 3) Thread.sleep(750L * attempt)
+          }
+        }
+        if (!verifiedDownload) {
+          throw IOException("Sing-box " + singBoxVersion + " download failed for " + abi + ": " + (lastFailure?.message ?: "unknown"), lastFailure)
+        }
+        var extracted = false
+        GZIPInputStream(archive.inputStream()).use { gz ->
+          val hdr = ByteArray(512)
+          val copyBuf = ByteArray(32768)
+          while (readExact(gz, hdr, 512) == 512) {
+            if (hdr.all { it == 0.toByte() }) break
+            val nameEnd = hdr.indexOfFirst { it == 0.toByte() }.let { if (it in 0..100) it else 100 }
+            val entryName = String(hdr, 0, nameEnd, Charsets.UTF_8)
+            val sizeRaw = String(hdr, 124, 12, Charsets.UTF_8).substringBefore('\u0000').trim()
+            val entrySize = sizeRaw.toLongOrNull(8) ?: 0L
+            val typeFlag = hdr[156].toInt().toChar()
+            val isSingBoxExecutable = entryName == "sing-box" || entryName.endsWith("/sing-box")
+            if ((typeFlag == '0' || typeFlag == '\u0000') && isSingBoxExecutable && entrySize > 1024 * 1024) {
+              tempSo.outputStream().use { output ->
+                var remaining = entrySize
+                while (remaining > 0) {
+                  val n = gz.read(copyBuf, 0, minOf(copyBuf.size.toLong(), remaining).toInt())
+                  if (n <= 0) throw EOFException("Truncated sing-box tar entry for " + abi)
+                  output.write(copyBuf, 0, n)
+                  remaining -= n
+                }
+              }
+              if (tempSo.length() != entrySize) throw IOException("Extracted sing-box size mismatch for " + abi)
+              if (!hasValidElfMachine(tempSo, expectedElfMachine)) {
+                throw IOException("Extracted sing-box ELF machine mismatch for " + abi + " (expected e_machine=" + expectedElfMachine + ")")
+              }
+              tempSo.setReadable(true, false)
+              tempSo.setExecutable(true, false)
+              if (!tempSo.renameTo(targetSo)) throw IOException("Could not install Android sing-box binary for " + abi)
+              versionMarker.writeText(singBoxVersion)
+              extracted = true
+              break
+            } else {
+              var skipRem = ((entrySize + 511L) / 512L) * 512L
+              while (skipRem > 0) {
+                val n = gz.read(copyBuf, 0, minOf(copyBuf.size.toLong(), skipRem).toInt())
+                if (n <= 0) throw EOFException("Truncated sing-box tar archive for " + abi)
+                skipRem -= n
+              }
+            }
+          }
+        }
+        if (!extracted) throw IOException("Sing-box " + singBoxVersion + " archive for " + abi + " missing executable")
+        println("Installed Android sing-box v" + singBoxVersion + " for " + abi + " (" + targetSo.length() + " bytes)")
+      } catch (e: Exception) {
+        tempSo.delete()
+        targetSo.delete()
+        versionMarker.delete()
+        throw GradleException("Sing-box v" + singBoxVersion + " Android bundle failed for " + abi + ": " + e.message, e)
+      } finally {
+        archive.delete()
+        downloadTemp.delete()
+      }
+    }
+  }
+}
 
 // Build the official HEV 2.20.0 source with this app's API-24 floor and custom JNI bridge.
 // The upstream Android AAR is built for API 29; compiling source here preserves Android 7 compatibility.
 val prepareHevSource by tasks.registering {
+  notCompatibleWithConfigurationCache("Clones and verifies pinned external HEV snapshot git repository")
   group = "build setup"
   description = "Fetch and pin upstream HEV snapshot source and submodules for Android NDK builds"
   val sourceDir = layout.buildDirectory.dir("generated/hev-socks5-tunnel-snapshot-2d5b099").get().asFile
@@ -332,8 +329,11 @@ val prepareHevSource by tasks.registering {
   }
 }
 
-tasks.matching { it.name == "preBuild" }.configureEach {
-  dependsOn(prepareHevSource, preparePsiphonAar, prepareAetherAndroidCore)
+tasks.matching {
+  it.name == "preBuild" ||
+    (it.name.startsWith("merge") && (it.name.endsWith("JniLibFolders") || it.name.endsWith("Assets")))
+}.configureEach {
+  dependsOn(prepareSingBoxAndroid, prepareHevSource, preparePsiphonAar, prepareAetherAndroidCore)
 }
 tasks.configureEach {
   if (name.startsWith("configureNdkBuild") || name.startsWith("buildNdkBuild")) {
@@ -350,28 +350,35 @@ val preparePsiphonAar = tasks.register("preparePsiphonAar") {
   outputs.file(psiphonAarFile)
   doLast {
     val target = psiphonAarFile.get().asFile
-    val expectedSha1 = "fa63003718d3569b4c07d520ccaaa326eb8d742a"
-    fun sha1(file: File): String = MessageDigest.getInstance("SHA-1")
+    val expectedSha1 = "c5adb96568633b828c9d9e9d88d98a32fe3f89ca"
+    val expectedSha256 = "2178203e6ad0c5aa4b33f96b5af268267a6a536498d50b99f5bdca65439e40a3"
+    fun digestHex(file: File, alg: String): String = MessageDigest.getInstance(alg)
       .digest(file.readBytes())
       .joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
-    if (!target.isFile || sha1(target) != expectedSha1) {
+    if (!target.isFile || digestHex(target, "SHA-1") != expectedSha1 || digestHex(target, "SHA-256") != expectedSha256) {
       target.parentFile.mkdirs()
       val temp = File(target.parentFile, target.name + ".tmp")
       temp.delete()
-      val url = URI("https://raw.githubusercontent.com/Psiphon-Labs/psiphon-tunnel-core-Android-library/v2.0.43/releases/ca/psiphon/psiphontunnel/1.0.9/psiphontunnel-1.0.9.aar").toURL()
+      val url = URI("https://raw.githubusercontent.com/Psiphon-Labs/psiphon-tunnel-core-Android-library/v2.0.43/ca/psiphon/psiphontunnel/2.0.43/psiphontunnel-2.0.43.aar").toURL()
       val connection = (url.openConnection() as HttpURLConnection).apply {
         connectTimeout = 20000
-        readTimeout = 120000
+        readTimeout = 180000
         instanceFollowRedirects = true
       }
       try {
+        val code = connection.responseCode
+        if (code !in 200..299) throw GradleException("HTTP $code while fetching Psiphon 2.0.43 AAR")
+        val advertised = connection.contentLengthLong
         connection.inputStream.use { input -> temp.outputStream().use { output -> input.copyTo(output) } }
+        if (advertised >= 0L && temp.length() != advertised) {
+          throw GradleException("Incomplete Psiphon 2.0.43 AAR download (${temp.length()}/$advertised)")
+        }
       } finally {
         connection.disconnect()
       }
-      if (sha1(temp) != expectedSha1) {
+      if (digestHex(temp, "SHA-1") != expectedSha1 || digestHex(temp, "SHA-256") != expectedSha256) {
         temp.delete()
-        throw GradleException("Psiphon 2.0.43 AAR SHA-1 verification failed")
+        throw GradleException("Psiphon 2.0.43 AAR SHA-1/SHA-256 verification failed")
       }
       if (!temp.renameTo(target)) {
         temp.delete()
@@ -380,6 +387,12 @@ val preparePsiphonAar = tasks.register("preparePsiphonAar") {
     }
     ZipFile(target).use { aar ->
       if (aar.getEntry("classes.jar") == null) throw GradleException("Psiphon AAR is missing classes.jar")
+      val manifestEntry = aar.getEntry("AndroidManifest.xml") ?: throw GradleException("Psiphon AAR is missing AndroidManifest.xml")
+      val manifestXml = aar.getInputStream(manifestEntry).bufferedReader().use { it.readText() }
+      val minSdk = Regex("""minSdkVersion\s*=\s*"(\d+)"""").find(manifestXml)?.groupValues?.getOrNull(1)?.toIntOrNull()
+      if (minSdk != null && minSdk > 24) {
+        throw GradleException("Psiphon AAR raises minSdkVersion to $minSdk (> 24)")
+      }
       val names = mutableSetOf<String>()
       val entries = aar.entries()
       while (entries.hasMoreElements()) names.add(entries.nextElement().name)
@@ -399,17 +412,13 @@ val prepareAetherAndroidCore = tasks.register("prepareAetherAndroidCore") {
   description = "Fetch and verify Aether Core 2.4.0 Android API-29 binaries while preserving the API-24 legacy fallback"
   val specs = listOf(
     listOf("arm64-v8a", "arm64", "183", "02f1a1d673cf2f3e5592c90ce7ef4d6f03e218d41a333bdd175e0da92ce2073c"),
-    listOf("armeabi-v7a", "armv7", "40", "13a170d175eab5a64d69cfa3c174430754f01171d616a00eba0b3598315da1d"),
+    listOf("armeabi-v7a", "armv7", "40", "13a170d175eab5a64d69c6fa3c174430754f01171d616a00eba0b3598315da1d"),
     listOf("x86_64", "x86_64", "62", "b8d18baf6b1efe120d04109f819d08ca822c1fafeb3d61297b0e035cf095ae07")
   )
+  val jniRoot = generatedAetherJniDir
+  val assetsRoot = generatedAetherAssetsDir
   inputs.property("aetherCoreVersion", "2.4.0")
-  outputs.files(specs.map { spec ->
-    listOf(
-      File(projectDir, "src/main/jniLibs/" + spec[0] + "/libaether_api29.so"),
-      File(projectDir, "src/main/assets/aether/pt/" + spec[0]),
-      File(projectDir, "src/main/assets/aether/LICENSES/" + spec[0])
-    )
-  }.flatten())
+  outputs.dirs(jniRoot, assetsRoot)
   doLast {
     fun hasValidElfMachine(file: File, expectedMachine: Int): Boolean {
       if (!file.isFile || file.length() <= 1024 * 1024) return false
@@ -440,15 +449,17 @@ val prepareAetherAndroidCore = tasks.register("prepareAetherAndroidCore") {
       }
       return total
     }
+    val jniBaseDir = jniRoot.get().asFile
+    val assetsBaseDir = assetsRoot.get().asFile
     for (spec in specs) {
       val abi = spec[0]
       val archiveArch = spec[1]
       val expectedMachine = spec[2].toInt()
       val expectedSha256 = spec[3]
-      val jniDir = File(projectDir, "src/main/jniLibs/" + abi).apply { mkdirs() }
+      val jniDir = File(jniBaseDir, abi).apply { mkdirs() }
       val target = File(jniDir, "libaether_api29.so")
-      val ptDir = File(projectDir, "src/main/assets/aether/pt/" + abi)
-      val licensesDir = File(projectDir, "src/main/assets/aether/LICENSES/" + abi)
+      val ptDir = File(assetsBaseDir, "aether/pt/" + abi)
+      val licensesDir = File(assetsBaseDir, "aether/LICENSES/" + abi)
       val hasPtFiles = ptDir.isDirectory && ptDir.walkTopDown().any { it.isFile }
       if (hasValidElfMachine(target, expectedMachine) && hasPtFiles) {
         println("Aether Core 2.4.0 Android API-29 binary already verified for " + abi)

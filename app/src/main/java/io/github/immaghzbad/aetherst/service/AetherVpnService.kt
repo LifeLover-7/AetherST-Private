@@ -384,7 +384,8 @@ class AetherVpnService : VpnService() {
             } catch (error: Throwable) {
                 LogRepository.e("[VpnService] Ordered cleanup after VPN revoke failed: " + error.localizedMessage)
                 runCatching { hevEngine?.requestStop() }
-                runCatching { socksBridge?.stop() }
+                runCatching { Bridge.getTunPerUidTraffic = null }
+        runCatching { socksBridge?.stop() }
                 runCatching { closeVpnInterface(attemptId) }
             } finally {
                 withContext(Dispatchers.Main) {
@@ -535,6 +536,9 @@ class AetherVpnService : VpnService() {
                             triggerExitHealthRecovery(reason)
                         }
                     ).apply { start() }
+                    io.github.immaghzbad.aetherst.shared.platform.Bridge.getTunPerUidTraffic = {
+                        socksBridge?.snapshotPerUidTraffic().orEmpty()
+                    }
                     lastBridgeUpstream = "$targetHost:$targetPort"
                 }
 
@@ -838,6 +842,7 @@ class AetherVpnService : VpnService() {
                 exitTunnelNeedsRefresh = false
                 hevEngine?.requestStop()
                 hevEngine = null
+                io.github.immaghzbad.aetherst.shared.platform.Bridge.getTunPerUidTraffic = null
                 socksBridge?.stop()
                 socksBridge = null
                 run {

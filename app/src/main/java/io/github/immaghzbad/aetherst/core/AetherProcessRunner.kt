@@ -96,7 +96,7 @@ class AetherProcessRunner(private val context: Context) {
                         updateState(ConnectionStatus.RECONNECTING, attemptId)
                         delay(waitTime.milliseconds)
                     } else {
-                        LogRepository.i("=== AetherST Engine v2.5.4 (libaether.so + HEV 2.20.0-snap + Sing-box 1.14.4) ===")
+                        LogRepository.i("=== AetherST Engine v2.5.4 (libaether + HEV 2.20.0-snap + Sing-box 1.14.7) ===")
                         LogRepository.i("Starting Layer-1 Aether anti-DPI core...")
                         runCatching {
                             val staleSingBoxCfg = java.io.File(context.filesDir, "config.json")
@@ -363,7 +363,8 @@ class AetherProcessRunner(private val context: Context) {
                     commandList.add("--tor-bridge")
                     commandList.add(it)
                 }
-                val ptDir = config.torPtDir.trim().ifEmpty { torDir.absolutePath }
+                val stagedPtDir = BinaryManager.prepareAetherPtDir(context)
+                val ptDir = config.torPtDir.trim().ifEmpty { stagedPtDir?.absolutePath ?: torDir.absolutePath }
                 commandList.add("--tor-pt-dir")
                 commandList.add(ptDir)
                 config.torPtBinaries.split(";", "\n").map { it.trim() }.filter { it.isNotEmpty() }.forEach {
@@ -535,7 +536,8 @@ class AetherProcessRunner(private val context: Context) {
                 if (manualBridges.isNotEmpty()) env["AETHER_TOR_BRIDGES"] = manualBridges.joinToString(";")
                 val ptBinaries = config.torPtBinaries.split(";", "\n").map { it.trim() }.filter { it.isNotEmpty() }
                 if (ptBinaries.isNotEmpty()) env["AETHER_TOR_PT"] = ptBinaries.joinToString(";")
-                env["AETHER_TOR_PT_DIR"] = config.torPtDir.trim().ifEmpty { torDir.absolutePath }
+                val stagedPtDir = BinaryManager.prepareAetherPtDir(context)
+                env["AETHER_TOR_PT_DIR"] = config.torPtDir.trim().ifEmpty { stagedPtDir?.absolutePath ?: torDir.absolutePath }
                 if (config.torCountry.isNotBlank()) env["AETHER_TOR_COUNTRY"] = config.torCountry.trim().lowercase()
             }
             if (mimActive) {

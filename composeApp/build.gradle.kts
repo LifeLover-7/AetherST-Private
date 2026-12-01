@@ -205,11 +205,29 @@ val prepareHevWindowsRuntime = tasks.register("prepareHevWindowsRuntime") {
                 var foundExe = false
                 var foundWintun = false
                 val archiveEntries = mutableListOf<String>()
+                fun hasValidPe64Machine(file: File): Boolean {
+                    if (!file.isFile || file.length() <= 64L) return false
+                    return runCatching {
+                        val hdr = ByteArray(4096)
+                        val n = file.inputStream().use { it.read(hdr) }
+                        if (n < 64 || hdr[0] != 0x4D.toByte() || hdr[1] != 0x5A.toByte()) return@runCatching false
+                        val peOffset = (hdr[0x3C].toInt() and 0xFF) or
+                            ((hdr[0x3D].toInt() and 0xFF) shl 8) or
+                            ((hdr[0x3E].toInt() and 0xFF) shl 16) or
+                            ((hdr[0x3F].toInt() and 0xFF) shl 24)
+                        if (peOffset < 64 || peOffset + 6 > n) return@runCatching false
+                        val isPe = hdr[peOffset] == 0x50.toByte() && hdr[peOffset + 1] == 0x45.toByte() &&
+                            hdr[peOffset + 2] == 0.toByte() && hdr[peOffset + 3] == 0.toByte()
+                        val machine = (hdr[peOffset + 4].toInt() and 0xFF) or ((hdr[peOffset + 5].toInt() and 0xFF) shl 8)
+                        isPe && machine == 0x8664
+                    }.getOrDefault(false)
+                }
                 ZipInputStream(archiveFile.inputStream()).use { zip ->
                     var entry = zip.nextEntry
                     while (entry != null) {
                         if (!entry.isDirectory) {
-                            val leaf = entry.name.substringAfterLast('/').lowercase()
+                            val normalizedName = entry.name.replace('\\', '/')
+                            val leaf = normalizedName.substringAfterLast('/').lowercase()
                             archiveEntries.add(entry.name + " (" + entry.size + " bytes)")
                             when {
                                 leaf == "hev-socks5-tunnel.exe" || leaf == "hev-socks5-tunnel" -> {
@@ -226,13 +244,11 @@ val prepareHevWindowsRuntime = tasks.register("prepareHevWindowsRuntime") {
                         entry = zip.nextEntry
                     }
                 }
-                if (!foundExe || tempExe.length() <= 100_000L ||
-                    tempExe.inputStream().use { it.read() != 0x4d || it.read() != 0x5a }) {
-                    throw IOException("HEV snapshot archive is missing a valid Windows PE executable. Entries: " + archiveEntries.joinToString("; "))
+                if (!foundExe || tempExe.length() <= 100_000L || !hasValidPe64Machine(tempExe)) {
+                    throw IOException("HEV snapshot archive is missing a valid Windows x64 PE executable. Entries: " + archiveEntries.joinToString("; "))
                 }
-                if (!foundWintun || tempWintun.length() <= 100_000L ||
-                    tempWintun.inputStream().use { it.read() != 0x4d || it.read() != 0x5a }) {
-                    throw IOException("HEV snapshot archive is missing a valid matching Wintun PE DLL. Entries: " + archiveEntries.joinToString("; "))
+                if (!foundWintun || tempWintun.length() <= 100_000L || !hasValidPe64Machine(tempWintun)) {
+                    throw IOException("HEV snapshot archive is missing a valid matching x64 Wintun PE DLL. Entries: " + archiveEntries.joinToString("; "))
                 }
                 if (!tempExe.renameTo(hevExe)) throw IOException("Could not install HEV snapshot executable")
                 wintunDll.delete()
@@ -247,6 +263,151 @@ val prepareHevWindowsRuntime = tasks.register("prepareHevWindowsRuntime") {
                 throw GradleException("HEV snapshot Windows runtime download/verification failed: " + e.message, e)
             } finally {
                 archiveFile.delete()
+            }
+        }
+    }
+}
+
+val prepareSingBoxWindows = tasks.register("prepareSingBoxWindows") {
+    notCompatibleWithConfigurationCache("Downloads and verifies the pinned Sing-box Windows x64 runtime")
+    group = "build setup"
+    description = "Download and verify official Sing-box 1.14.7 Windows amd64 executable"
+    val binDir = project.file("src/desktopMain/resources/bin")
+    val targetExe = File(binDir, "sing-box.exe")
+    val markerFile = File(binDir, "sing-box.version")
+    val version = "1.14.7"
+    val archiveSha256 = "61b1041bf371c8c275fca15987419110a1a4f4fae3221d89b40c6b4b84cb9924"
+    val exeSha256 = "314ef85ceff7a847c8c44d99cbfabfb906b1c00e227655ad38b1dbbb2aa563a3"
+    val archiveFile = layout.buildDirectory.file("sing-box-" + version + "-windows-amd64.zip").get().asFile
+    val downloadTemp = File(archiveFile.parentFile, archiveFile.name + ".download")
+    val tempExe = File(binDir, "sing-box.exe.tmp")
+    onlyIf { isWindowsHost }
+    inputs.property("singBoxVersion", version)
+    inputs.property("singBoxArchiveSha256", archiveSha256)
+    outputs.files(targetExe, markerFile)
+    doLast {
+        fun sha256(file: File): String {
+            val digest = MessageDigest.getInstance("SHA-256")
+            file.inputStream().use { input ->
+                val buffer = ByteArray(65536)
+                while (true) {
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    digest.update(buffer, 0, count)
+                }
+            }
+            return digest.digest().joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
+        }
+        fun verifyRuntimeVersion(exeFile: File) {
+            val process = ProcessBuilder(exeFile.absolutePath, "version").redirectErrorStream(true).start()
+            val output = process.inputStream.bufferedReader().use { it.readText() }
+            if (!process.waitFor(10, TimeUnit.SECONDS)) {
+                process.destroyForcibly()
+                throw IOException("Sing-box version probe timed out")
+            }
+            if (process.exitValue() != 0 || !output.contains(version)) {
+                throw IOException("Sing-box version probe mismatch (exit=" + process.exitValue() + "): " + output)
+            }
+        }
+        val current = targetExe.isFile && targetExe.length() > 10_000_000L &&
+            markerFile.isFile && markerFile.readText().trim() == version &&
+            sha256(targetExe) == exeSha256
+        if (current) {
+            verifyRuntimeVersion(targetExe)
+            println("Sing-box " + version + " Windows amd64 runtime verified")
+        } else {
+            binDir.mkdirs()
+            targetExe.delete()
+            markerFile.delete()
+            tempExe.delete()
+            archiveFile.parentFile.mkdirs()
+            archiveFile.delete()
+            downloadTemp.delete()
+            try {
+                var verifiedArchive = false
+                var lastErr: Exception? = null
+                for (attempt in 1..3) {
+                    downloadTemp.delete()
+                    try {
+                        val urlStr = "https://github.com/SagerNet/sing-box/releases/download/v" + version + "/sing-box-" + version + "-windows-amd64.zip"
+                        val url = URI(urlStr).toURL()
+                        val conn = (url.openConnection() as HttpURLConnection).apply {
+                            connectTimeout = 15000
+                            readTimeout = 45000
+                            instanceFollowRedirects = true
+                            setRequestProperty("User-Agent", "AetherST-Build/2.5.4")
+                        }
+                        try {
+                            val code = conn.responseCode
+                            if (code !in 200..299) throw IOException("HTTP " + code)
+                            val expectedLen = conn.contentLengthLong
+                            conn.inputStream.use { input -> downloadTemp.outputStream().use { out -> input.copyTo(out) } }
+                            if (expectedLen >= 0L && downloadTemp.length() != expectedLen) {
+                                throw IOException("Incomplete download: " + downloadTemp.length() + "/" + expectedLen)
+                            }
+                        } catch (httpErr: Exception) {
+                            conn.disconnect()
+                            downloadTemp.delete()
+                            val curlProc = ProcessBuilder("curl", "-fsSL", "--connect-timeout", "15", "--max-time", "120", "-o", downloadTemp.absolutePath, urlStr)
+                                .redirectErrorStream(true)
+                                .start()
+                            val curlOut = curlProc.inputStream.bufferedReader().use { it.readText() }
+                            if (!curlProc.waitFor(125, TimeUnit.SECONDS) || curlProc.exitValue() != 0) {
+                                runCatching { curlProc.destroyForcibly() }
+                                throw IOException("HTTP and curl download failed (" + (httpErr.message ?: "err") + "): " + curlOut, httpErr)
+                            }
+                        } finally {
+                            conn.disconnect()
+                        }
+                        val actualArchiveSha = sha256(downloadTemp)
+                        if (actualArchiveSha != archiveSha256) {
+                            throw IOException("Sing-box v" + version + " archive SHA-256 mismatch: " + actualArchiveSha)
+                        }
+                        if (!downloadTemp.renameTo(archiveFile)) {
+                            throw IOException("Could not stage Sing-box archive")
+                        }
+                        verifiedArchive = true
+                        break
+                    } catch (e: Exception) {
+                        lastErr = e
+                        downloadTemp.delete()
+                        if (attempt < 3) Thread.sleep(750L * attempt)
+                    }
+                }
+                if (!verifiedArchive) {
+                    throw IOException("Failed downloading Sing-box v" + version + ": " + (lastErr?.message ?: "unknown"), lastErr)
+                }
+                var foundExe = false
+                ZipInputStream(archiveFile.inputStream()).use { zip ->
+                    var entry = zip.nextEntry
+                    while (entry != null) {
+                        if (!entry.isDirectory) {
+                            val leaf = entry.name.replace('\\', '/').substringAfterLast('/').lowercase()
+                            if (leaf == "sing-box.exe") {
+                                tempExe.outputStream().use { output -> zip.copyTo(output) }
+                                foundExe = true
+                                break
+                            }
+                        }
+                        zip.closeEntry()
+                        entry = zip.nextEntry
+                    }
+                }
+                if (!foundExe || sha256(tempExe) != exeSha256) {
+                    throw IOException("Extracted sing-box.exe failed SHA-256 verification")
+                }
+                if (!tempExe.renameTo(targetExe)) throw IOException("Could not install verified sing-box.exe")
+                markerFile.writeText(version)
+                verifyRuntimeVersion(targetExe)
+                println("Installed and verified Sing-box " + version + " Windows amd64")
+            } catch (e: Exception) {
+                tempExe.delete()
+                targetExe.delete()
+                markerFile.delete()
+                throw GradleException("Sing-box Windows runtime update failed: " + e.message, e)
+            } finally {
+                archiveFile.delete()
+                downloadTemp.delete()
             }
         }
     }
@@ -296,6 +457,8 @@ val preparePsiphonWindowsRuntime = tasks.register("preparePsiphonWindowsRuntime"
                     instanceFollowRedirects = true
                 }
                 try {
+                    val code = connection.responseCode
+                    if (code !in 200..299) throw IOException("HTTP " + code)
                     connection.inputStream.use { input -> temp.outputStream().use { output -> input.copyTo(output) } }
                 } finally {
                     connection.disconnect()
@@ -305,6 +468,9 @@ val preparePsiphonWindowsRuntime = tasks.register("preparePsiphonWindowsRuntime"
                 }
                 if (temp.inputStream().use { it.read() != 0x4d || it.read() != 0x5a }) {
                     throw IOException("Official Psiphon Windows binary is not a valid PE executable")
+                }
+                if (exe.exists() && !exe.delete()) {
+                    throw IOException("Could not replace existing Psiphon Windows core")
                 }
                 if (!temp.renameTo(exe)) throw IOException("Could not install official Psiphon Windows core")
                 markerFile.writeText(version)
@@ -333,7 +499,8 @@ val prepareAetherWindowsRuntime = tasks.register("prepareAetherWindowsRuntime") 
     val archive = layout.buildDirectory.file("aether-windows-x86_64-v2.4.0.zip").get().asFile
     onlyIf { isWindowsHost }
     inputs.property("aetherCoreVersion", version)
-    outputs.files(exe, markerFile, ptDir, licensesDir)
+    outputs.files(exe, markerFile)
+    outputs.dirs(ptDir, licensesDir)
     doLast {
         fun verifyVersion() {
             val process = ProcessBuilder(exe.absolutePath, "--version").redirectErrorStream(true).start()
@@ -441,7 +608,7 @@ val prepareAetherWindowsRuntime = tasks.register("prepareAetherWindowsRuntime") 
 }
 
 val prepareDesktopAppResources = tasks.register<Sync>("prepareDesktopAppResources") {
-    dependsOn(buildCloakWindows, prepareHevWindowsRuntime, preparePsiphonWindowsRuntime, prepareAetherWindowsRuntime)
+    dependsOn(buildCloakWindows, prepareHevWindowsRuntime, preparePsiphonWindowsRuntime, prepareAetherWindowsRuntime, prepareSingBoxWindows)
     description = "Stage required Windows runtime binaries, DLLs, and routing SRS files for Compose Desktop distribution"
     into(preparedDesktopAppResourcesDir)
     from(desktopBinSourceDir) {
@@ -455,7 +622,9 @@ val prepareDesktopAppResources = tasks.register<Sync>("prepareDesktopAppResource
             "wintun.dll",
             "cloak.exe",
             "sing-box.version",
-            "hev-socks5-tunnel.version"
+            "hev-socks5-tunnel.version",
+            "pt/**",
+            "LICENSES/**"
         )
         into("windows/bin")
     }
@@ -466,9 +635,13 @@ val prepareDesktopAppResources = tasks.register<Sync>("prepareDesktopAppResource
 }
 
 tasks.named<ProcessResources>("desktopProcessResources") {
-    dependsOn(buildCloakWindows)
+    dependsOn(buildCloakWindows, prepareSingBoxWindows, prepareHevWindowsRuntime, preparePsiphonWindowsRuntime, prepareAetherWindowsRuntime)
     // Avoid duplicate bundling in JAR; appResourcesRootDir provides binaries externally in the distribution
     exclude("bin/**")
+}
+
+tasks.matching { it.name == "desktopTest" || it.name == "desktopTestProcessResources" }.configureEach {
+    dependsOn(buildCloakWindows, prepareSingBoxWindows, prepareHevWindowsRuntime, preparePsiphonWindowsRuntime, prepareAetherWindowsRuntime)
 }
 
 tasks.matching { it.name.startsWith("prepareAppResources") }.configureEach {

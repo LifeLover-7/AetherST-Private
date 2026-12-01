@@ -277,8 +277,14 @@ class SocksTunBridge(
     private val connectionOwnerResolver by lazy { ConnectionOwnerResolver(connectivityManager) }
     private val dnsResolver = LocalDnsResolver(vpnService, socksHost, socksPort)
     private val packageManager by lazy { vpnService.packageManager }
+    private data class UidByteCounter(
+        val rxBytes: AtomicLong = AtomicLong(0L),
+        val txBytes: AtomicLong = AtomicLong(0L)
+    )
+
     private val txBytes = AtomicLong(0)
     private val rxBytes = AtomicLong(0)
+    private val perUidCounters = ConcurrentHashMap<Int, UidByteCounter>()
     private val dnsQueryCounter = AtomicLong(0)
     private val dnsResponseCounter = AtomicLong(0)
     private val consecutiveUpstreamFailures = AtomicInteger(0)
@@ -358,10 +364,28 @@ class SocksTunBridge(
         udpSessions.values.forEach { it.forceClose() }
         udpSessions.clear()
         tunOutputQueue.clear()
+        perUidCounters.clear()
         associatePool.reset()
         dnsResolver.shutdown()
         readThread?.interrupt()
         writeThread?.interrupt()
+    }
+
+    private fun recordUidTraffic(uid: Int, rxDelta: Long, txDelta: Long) {
+        if (uid < 0 || (rxDelta <= 0L && txDelta <= 0L)) return
+        if (perUidCounters.size >= 512 && !perUidCounters.containsKey(uid)) return
+        val counter = perUidCounters.computeIfAbsent(uid) { UidByteCounter() }
+        if (rxDelta > 0L) counter.rxBytes.addAndGet(rxDelta)
+        if (txDelta > 0L) counter.txBytes.addAndGet(txDelta)
+    }
+
+    fun snapshotPerUidTraffic(): Map<Int, Pair<Long, Long>> {
+        if (perUidCounters.isEmpty()) return emptyMap()
+        val out = HashMap<Int, Pair<Long, Long>>(perUidCounters.size)
+        for ((uid, counter) in perUidCounters) {
+            out[uid] = counter.rxBytes.get() to counter.txBytes.get()
+        }
+        return out
     }
 
     override fun getStats(): Stats = Stats(txBytes.get(), rxBytes.get(), tunDropCount.get(), sessDropCount.get(), tcpSessions.size, udpSessions.size, rejectedCount.get())
@@ -1381,6 +1405,7 @@ class SocksTunBridge(
                         out.write(firstPayload)
                         out.flush()
                         bytesUp.addAndGet(firstPayload.size.toLong())
+                        recordUidTraffic(uid, 0L, firstPayload.size.toLong())
                         lastActivity.set(SystemClock.elapsedRealtime())
                     } catch (_: Exception) {
                         sendFinOnce()
@@ -1450,6 +1475,7 @@ class SocksTunBridge(
                         break
                     }
                     bytesUp.addAndGet(drainBytes.toLong())
+                    recordUidTraffic(uid, 0L, drainBytes.toLong())
                     lastActivity.set(SystemClock.elapsedRealtime())
                     if (clientClosed.get() && queue.isEmpty() && outputShutdown.compareAndSet(false, true)) {
                         runCatching { sock?.shutdownOutput() }
@@ -1489,6 +1515,7 @@ class SocksTunBridge(
 
                     lastActivity.set(SystemClock.elapsedRealtime())
                     bytesDown.addAndGet(n.toLong())
+                    recordUidTraffic(uid, n.toLong(), 0L)
 
                     var offset = 0
                     while (offset < n) {
@@ -1705,6 +1732,7 @@ class SocksTunBridge(
 
                     try {
                         relaySocket.send(DatagramPacket(full, full.size, relayAddress))
+                        recordUidTraffic(uid, 0L, payload.size.toLong())
                     } catch (e: Exception) {
                         if (sharedRelay != null) {
                             associatePool.invalidateRelay(sharedRelay)
@@ -1754,8 +1782,10 @@ class SocksTunBridge(
 
                         if (version == 4 && srcBytes.size == 4) {
                             enqueueTun(buildUdp4(bytesToInt(srcBytes), bytesToInt(clientIp), source.port, clientPort, payload))
+                            recordUidTraffic(uid, payload.size.toLong(), 0L)
                         } else if (version == 6 && srcBytes.size == 16) {
                             enqueueTun(buildUdp6(srcBytes, clientIp, source.port, clientPort, payload))
+                            recordUidTraffic(uid, payload.size.toLong(), 0L)
                         }
                     } catch (_: SocketTimeoutException) {
                         val t = if (isVoipPort(serverPort)) UDP_IDLE_VOIP else UDP_IDLE_SHORT

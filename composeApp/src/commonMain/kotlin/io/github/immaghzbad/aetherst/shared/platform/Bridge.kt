@@ -30,4 +30,5 @@ object Bridge : BridgeContract {
     var pickFile: ((onResult: (String?) -> Unit) -> Unit)? = null
     var pickFiles: ((onResult: (List<PickedTextFile>) -> Unit) -> Unit)? = null
     var saveFile: ((fileName: String, content: String, onResult: (Boolean) -> Unit) -> Unit)? = null
+    var getTunPerUidTraffic: (() -> Map<Int, Pair<Long, Long>>)? = null
 }
