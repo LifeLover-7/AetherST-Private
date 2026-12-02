@@ -116,8 +116,8 @@ object TunHelper {
                 }
 
                 val startMs = System.currentTimeMillis()
-                val hardCapMs = maxOf(awaitReadyMs, 45_000L)
-                var deadline = startMs + awaitReadyMs
+                val hardCapMs = maxOf(awaitReadyMs, 60_000L)
+                var deadline = startMs + maxOf(awaitReadyMs, 25_000L)
                 var lastObservedStage = currentStage
                 var tunReady = false
                 while (isRunning.get()) {
@@ -130,7 +130,7 @@ object TunHelper {
                                 lastObservedStage = st
                                 // Reset per-stage progress budget up to hardCapMs so configuring_adapter
                                 // after route add doesn't get aborted by earlier firewall/route work.
-                                deadline = minOf(startMs + hardCapMs, now + 18_000L)
+                                deadline = minOf(startMs + hardCapMs, now + 30_000L)
                             }
                             currentStage = st
                         }
@@ -452,17 +452,21 @@ object TunHelper {
         |}
         |function Apply-SplitTunnelingRules(${'$'}tunAlias) {
         |  ${'$'}comUsed = ${'$'}false
+        |  ${'$'}fwManifest = Join-Path ${'$'}data 'aetherst-fw-rules.txt'
         |  try {
         |    ${'$'}fw = New-Object -ComObject HNetCfg.FwPolicy2
-        |    ${'$'}toRemove = @()
-        |    foreach (${'$'}rule in ${'$'}fw.Rules) {
-        |      ${'$'}rn = ${'$'}rule.Name
-        |      if (${'$'}rn -and (${'$'}rn.StartsWith('AetherST_Split_') -or ${'$'}rn.StartsWith('AetherST_CoreBypass_') -or ${'$'}rn -eq 'AetherST_Block_IPv6')) {
-        |        ${'$'}toRemove += ${'$'}rn
+        |    if (Test-Path ${'$'}fwManifest) {
+        |      ${'$'}prevRules = Get-Content ${'$'}fwManifest -ErrorAction SilentlyContinue
+        |      foreach (${'$'}rn in ${'$'}prevRules) {
+        |        if (${'$'}rn) { try { ${'$'}fw.Rules.Remove(${'$'}rn.Trim()) } catch {} }
         |      }
+        |    } else {
+        |      Remove-NetFirewallRule -DisplayName 'AetherST_Block_IPv6','AetherST_Split_*','AetherST_CoreBypass_*' -ErrorAction SilentlyContinue | Out-Null
         |    }
-        |    foreach (${'$'}rn in ${'$'}toRemove) { try { ${'$'}fw.Rules.Remove(${'$'}rn) } catch {} }
+        |    try { ${'$'}fw.Rules.Remove('AetherST_Block_IPv6') } catch {}
+        |    ${'$'}addedRules = New-Object 'System.Collections.Generic.List[string]'
         |    function Add-FastTunFwRule([string]${'$'}name, [string]${'$'}exePath = ${'$'}null, [string]${'$'}iface = ${'$'}null, [string]${'$'}remote = ${'$'}null) {
+        |      try { ${'$'}fw.Rules.Remove(${'$'}name) } catch {}
         |      ${'$'}r = New-Object -ComObject HNetCfg.FWRule
         |      ${'$'}r.Name = ${'$'}name
         |      ${'$'}r.Direction = 2
@@ -473,6 +477,7 @@ object TunHelper {
         |      if (${'$'}iface) { ${'$'}r.Interfaces = [object[]]@(${'$'}iface) }
         |      if (${'$'}remote) { ${'$'}r.RemoteAddresses = ${'$'}remote }
         |      ${'$'}fw.Rules.Add(${'$'}r)
+        |      [void]${'$'}addedRules.Add(${'$'}name)
         |    }
         |    if (${'$'}params.blockIpv6 -ne ${'$'}false) {
         |      try {
@@ -529,6 +534,7 @@ object TunHelper {
         |      }
         |      L "Split tunneling mode=ONLY_SELECTED tunneled=${'$'}((@(${'$'}params.tunneledExes)).Count) bypassed=${'$'}bypassCount"
         |    }
+        |    try { [System.IO.File]::WriteAllLines(${'$'}fwManifest, ${'$'}addedRules, ${'$'}utf8NoBom) } catch {}
         |    ${'$'}comUsed = ${'$'}true
         |  } catch {
         |    ${'$'}comUsed = ${'$'}false
@@ -676,7 +682,9 @@ object TunHelper {
         |if (${'$'}LASTEXITCODE -ne 0) {
         |  try { Set-DnsClientServerAddress -InterfaceIndex ${'$'}ifIndex -ServerAddresses ${'$'}params.dnsFake -ErrorAction Stop | Out-Null } catch {}
         |}
+        |Write-TunState @{ ready = ${'$'}false; stage = "applying_routes"; helperPid = ${'$'}PID; tunName = "${'$'}(${'$'}params.tunName)"; tunIp = "${'$'}(${'$'}params.tunIp)"; gw = "${'$'}gw"; hevPid = ${'$'}(${'$'}hev.Id); ifIndex = "${'$'}ifIndex"; endpointIps = @(${'$'}params.endpointIps); directRoutes = @(${'$'}appliedDirect); dnsBackups = @() }
         |Add-TunRoutes ${'$'}ifIndex
+        |Write-TunState @{ ready = ${'$'}false; stage = "verifying_routes"; helperPid = ${'$'}PID; tunName = "${'$'}(${'$'}params.tunName)"; tunIp = "${'$'}(${'$'}params.tunIp)"; gw = "${'$'}gw"; hevPid = ${'$'}(${'$'}hev.Id); ifIndex = "${'$'}ifIndex"; endpointIps = @(${'$'}params.endpointIps); directRoutes = @(${'$'}appliedDirect); dnsBackups = @() }
         |${'$'}routesOk = Test-TunRoutes ${'$'}ifIndex
         |L "routes present: ${'$'}routesOk"
         |${'$'}finalStage = if (${'$'}routesOk) { "ready" } else { "routes_failed" }
@@ -717,22 +725,22 @@ object TunHelper {
         |} catch {}
         |try {
         |  ${'$'}comCleaned = ${'$'}false
+        |  ${'$'}fwManifest = Join-Path ${'$'}data 'aetherst-fw-rules.txt'
         |  try {
         |    ${'$'}fw = New-Object -ComObject HNetCfg.FwPolicy2
-        |    ${'$'}toRemove = @()
-        |    foreach (${'$'}rule in ${'$'}fw.Rules) {
-        |      ${'$'}rn = ${'$'}rule.Name
-        |      if (${'$'}rn -and (${'$'}rn.StartsWith('AetherST_Split_') -or ${'$'}rn.StartsWith('AetherST_CoreBypass_') -or ${'$'}rn -eq 'AetherST_Block_IPv6')) {
-        |        ${'$'}toRemove += ${'$'}rn
+        |    if (Test-Path ${'$'}fwManifest) {
+        |      ${'$'}prevRules = Get-Content ${'$'}fwManifest -ErrorAction SilentlyContinue
+        |      foreach (${'$'}rn in ${'$'}prevRules) {
+        |        if (${'$'}rn) { try { ${'$'}fw.Rules.Remove(${'$'}rn.Trim()) } catch {} }
         |      }
+        |      try { Remove-Item ${'$'}fwManifest -Force -ErrorAction SilentlyContinue } catch {}
+        |      ${'$'}comCleaned = ${'$'}true
+        |    } else {
+        |      try { ${'$'}fw.Rules.Remove('AetherST_Block_IPv6') } catch {}
         |    }
-        |    foreach (${'$'}rn in ${'$'}toRemove) { try { ${'$'}fw.Rules.Remove(${'$'}rn) } catch {} }
-        |    ${'$'}comCleaned = ${'$'}true
         |  } catch {}
         |  if (-not ${'$'}comCleaned) {
-        |    Remove-NetFirewallRule -DisplayName 'AetherST_Block_IPv6' -ErrorAction SilentlyContinue | Out-Null
-        |    Get-NetFirewallRule -DisplayName "AetherST_Split_*" -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
-        |    Get-NetFirewallRule -DisplayName "AetherST_CoreBypass_*" -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+        |    Remove-NetFirewallRule -DisplayName 'AetherST_Block_IPv6','AetherST_Split_*','AetherST_CoreBypass_*' -ErrorAction SilentlyContinue | Out-Null
         |  }
         |} catch {}
         |try { Clear-DnsClientCache -ErrorAction SilentlyContinue | Out-Null } catch {}

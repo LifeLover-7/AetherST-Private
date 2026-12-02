@@ -418,7 +418,15 @@ actual fun FirefoxVpnWebView(
 
                     Button(
                         onClick = {
-                            val clipText = clipboardManager.getText()?.text?.trim().orEmpty()
+                            var clipText = clipboardManager.getText()?.text?.trim().orEmpty()
+                            if ((clipText.startsWith("\"") && clipText.endsWith("\"")) ||
+                                (clipText.startsWith("'") && clipText.endsWith("'"))
+                            ) {
+                                clipText = clipText.substring(1, clipText.length - 1).trim()
+                            }
+                            if (clipText.contains("\\\"sessionToken\\\"")) {
+                                clipText = clipText.replace("\\\"", "\"")
+                            }
                             if (clipText.isNotEmpty()) {
                                 val emailMatch = Regex(""""email"\s*:\s*"([^"]+)"""").find(clipText)
                                 val extractedEmail = emailMatch?.groupValues?.get(1).orEmpty()

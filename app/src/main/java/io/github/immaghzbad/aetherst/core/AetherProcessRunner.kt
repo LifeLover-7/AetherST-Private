@@ -331,9 +331,10 @@ class AetherProcessRunner(private val context: Context) {
                 if (config.useGateway) commandList.add("--gateway")
             }
 
-            if (config.dnsEnabled && config.dnsList.isNotEmpty()) {
+            val resolvedDnsList = effectiveDnsForIpMode(config.dnsList, effectiveIp)
+            if (config.dnsEnabled && resolvedDnsList.isNotEmpty()) {
                 commandList.add("--dns")
-                commandList.add(config.dnsList)
+                commandList.add(resolvedDnsList)
             }
 
             if (config.upstreamProxyEnabled && config.upstreamProxy.isNotEmpty()) {
@@ -515,7 +516,7 @@ class AetherProcessRunner(private val context: Context) {
                 if (config.useGateway) env["AETHER_GATEWAY"] = "1"
             }
 
-            if (config.dnsEnabled && config.dnsList.isNotEmpty()) env["AETHER_DNS"] = config.dnsList
+            if (config.dnsEnabled && resolvedDnsList.isNotEmpty()) env["AETHER_DNS"] = resolvedDnsList
             if (config.upstreamProxyEnabled && config.upstreamProxy.isNotEmpty()) env["AETHER_UPSTREAM"] = config.upstreamProxy
             if (config.torEnabled) {
                 env["AETHER_TOR"] = when (config.torMode) {
@@ -875,6 +876,22 @@ class AetherProcessRunner(private val context: Context) {
         } catch (e: Exception) {
             LogRepository.e("Failed to write routing file: ${e.localizedMessage}")
             null
+        }
+    }
+
+    private fun effectiveDnsForIpMode(rawDnsList: String, ipMode: AetherIpMode): String {
+        val entries = rawDnsList.split(',', ';', ' ').map { it.trim() }.filter { it.isNotEmpty() }
+        if (entries.isEmpty()) return ""
+        return when (ipMode) {
+            AetherIpMode.IPV4 -> {
+                val ipv4Only = entries.filter { !it.contains(':') }
+                if (ipv4Only.isNotEmpty()) ipv4Only.joinToString(",") else "1.1.1.1,1.0.0.1"
+            }
+            AetherIpMode.IPV6 -> {
+                val ipv6Only = entries.filter { it.contains(':') }
+                if (ipv6Only.isNotEmpty()) ipv6Only.joinToString(",") else "2606:4700:4700::1111"
+            }
+            else -> entries.joinToString(",")
         }
     }
 

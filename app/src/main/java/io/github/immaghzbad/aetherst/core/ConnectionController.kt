@@ -161,7 +161,6 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
             notifyStatusChanged(appContext, ConnectionStatus.STARTING)
         }
         try {
-            clearLastconn()
         IpInfoRepository.reset()
         if (!hasPhysicalInternet()) {
                 LogRepository.e("[Controller] No physical internet connection detected. Aborting fake start.")
@@ -170,12 +169,6 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
             }
             val config = AetherConfigRepository.getInstance(getSettings(PlatformContext(appContext))).config.value.effectiveZeroTrustConfig()
             var effectiveConfig = config
-            if (effectiveConfig.perfProfile == AetherPerfProfile.AUTO) {
-                // Do not let the native core auto-select an aggressive server-tier profile on phones.
-                // Explicit LOW/MEDIUM/HIGH preferences remain untouched.
-                effectiveConfig = effectiveConfig.copy(perfProfile = AetherPerfProfile.MEDIUM)
-                LogRepository.i("[Battery] Android AUTO performance profile capped at MEDIUM; explicit profile choices are preserved")
-            }
 
             if (effectiveConfig.exitNodeMode != ExitNodeMode.PSIPHON_POOL) {
                 effectiveConfig = effectiveConfig.copy(psiphonEnabled = false, psiphonOnly = false)
@@ -904,6 +897,7 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
             }
             if (runner.connectionStatus.value != ConnectionStatus.RUNNING) {
                 LogRepository.e("[Controller] Startup failed: ${e.localizedMessage}")
+                clearLastconn()
                 cleanup(attemptId)
                 notifyStatusChanged(appContext, ConnectionStatus.ERROR)
             } else {

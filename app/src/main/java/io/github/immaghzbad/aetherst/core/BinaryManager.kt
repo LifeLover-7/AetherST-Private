@@ -32,16 +32,16 @@ object BinaryManager {
     }
 
     /**
-     * Resolves the Layer-1 Aether core binary (`libaether_api29.so` on Android 10+ with API-24
-     * `libaether.so` fallback) for anti-DPI Cloudflare WARP/MASQUE/GOOL/MIM scanning and local proxy.
+     * Resolves the Layer-1 Aether core binary (`libaether.so` primary with `libaether_api29.so`
+     * fallback) for anti-DPI Cloudflare WARP/MASQUE/GOOL/MIM scanning and local proxy.
      */
     @Synchronized
     fun prepareBinary(context: Context): File {
         val archInfo = detectArchitecture()
         val nativeLibDir = context.applicationInfo.nativeLibraryDir
-        val preferApi29 = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
-        val candidateNames = if (preferApi29) {
-            listOf("libaether_api29.so", "libaether.so")
+        val allowApi29Fallback = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+        val candidateNames = if (allowApi29Fallback) {
+            listOf("libaether.so", "libaether_api29.so")
         } else {
             listOf("libaether.so")
         }

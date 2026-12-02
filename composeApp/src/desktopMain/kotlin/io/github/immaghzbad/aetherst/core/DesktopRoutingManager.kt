@@ -162,36 +162,58 @@ object DesktopRoutingManager {
             return PhysicalInterfaceInfo()
         }
         return runCatching {
-            // Fast in-process .NET query for physical default gateway, alias, and DNS (<120ms vs 600ms+ CIM Get-NetRoute),
-            // falling back to Get-NetRoute only for IPv6 default route presence or edge cases.
+            // Pure in-process .NET NetworkInterface query (<100ms, never invokes CIM Get-NetRoute which
+            // can exit 1 or stall under restricted/initializing Windows network stacks).
             val ps = """
-                ${'$'}r = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue |
-                  Where-Object { ${'$'}_.InterfaceAlias -ne 'AetherST' -and ${'$'}_.InterfaceAlias -notlike '*Loopback*' -and ${'$'}_.NextHop -and ${'$'}_.NextHop -ne '0.0.0.0' } |
-                  Sort-Object RouteMetric, InterfaceMetric |
-                  Select-Object -First 1
-                ${'$'}r6 = Get-NetRoute -DestinationPrefix '::/0' -ErrorAction SilentlyContinue |
-                  Where-Object { ${'$'}_.InterfaceAlias -ne 'AetherST' -and ${'$'}_.InterfaceAlias -notlike '*Loopback*' -and ${'$'}_.NextHop -and ${'$'}_.NextHop -ne '::' } |
-                  Select-Object -First 1
-                if (${'$'}r) {
-                  ${'$'}dns = ''
-                  try {
-                    ${'$'}nis = [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()
-                    ${'$'}matchNi = ${'$'}nis | Where-Object { ${'$'}_.Name -eq ${'$'}r.InterfaceAlias } | Select-Object -First 1
-                    if (${'$'}matchNi) {
-                      ${'$'}dns = (${'$'}matchNi.GetIPProperties().DnsAddresses | Where-Object {
-                        ${'$'}_.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork -and
-                        ${'$'}_.ToString() -ne '198.18.0.2' -and -not ${'$'}_.ToString().StartsWith('127.')
-                      } | Select-Object -First 1)
+                ${'$'}best = ${'$'}null
+                ${'$'}bestMetric = [int]::MaxValue
+                ${'$'}has6 = '0'
+                try {
+                  ${'$'}nis = [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()
+                  foreach (${'$'}ni in ${'$'}nis) {
+                    if (${'$'}ni.OperationalStatus -ne [System.Net.NetworkInformation.OperationalStatus]::Up) { continue }
+                    if (${'$'}ni.NetworkInterfaceType -eq [System.Net.NetworkInformation.NetworkInterfaceType]::Loopback) { continue }
+                    if (${'$'}ni.Name -eq 'AetherST' -or ${'$'}ni.Name -like '*Loopback*' -or ${'$'}ni.Description -like '*Loopback*') { continue }
+                    ${'$'}ipProps = ${'$'}ni.GetIPProperties()
+                    foreach (${'$'}g6 in ${'$'}ipProps.GatewayAddresses) {
+                      if (${'$'}g6.Address.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6) {
+                        ${'$'}g6s = ${'$'}g6.Address.ToString()
+                        if (${'$'}g6s -and ${'$'}g6s -ne '::' -and -not ${'$'}g6.Address.IsIPv6LinkLocal) { ${'$'}has6 = '1' }
+                      }
                     }
-                  } catch {}
-                  if (-not ${'$'}dns) {
-                    ${'$'}dns = (Get-DnsClientServerAddress -InterfaceIndex ${'$'}r.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses |
-                      Where-Object { ${'$'}_ -and ${'$'}_ -ne '198.18.0.2' -and ${'$'}_ -notlike '127.*' } |
-                      Select-Object -First 1
+                    ${'$'}gw4 = ${'$'}null
+                    foreach (${'$'}g4 in ${'$'}ipProps.GatewayAddresses) {
+                      if (${'$'}g4.Address.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
+                        ${'$'}g4s = ${'$'}g4.Address.ToString()
+                        if (${'$'}g4s -and ${'$'}g4s -ne '0.0.0.0') { ${'$'}gw4 = ${'$'}g4s; break }
+                      }
+                    }
+                    if (-not ${'$'}gw4) { continue }
+                    ${'$'}metric = 999999
+                    try {
+                      ${'$'}v4Props = ${'$'}ipProps.GetIPv4Properties()
+                      if (${'$'}v4Props) { ${'$'}metric = [int]${'$'}v4Props.Index }
+                    } catch {}
+                    if (${'$'}ni.NetworkInterfaceType -eq [System.Net.NetworkInformation.NetworkInterfaceType]::Ethernet -or ${'$'}ni.NetworkInterfaceType -eq [System.Net.NetworkInformation.NetworkInterfaceType]::Wireless80211) {
+                      ${'$'}metric = ${'$'}metric - 100000
+                    }
+                    if (${'$'}metric -lt ${'$'}bestMetric) {
+                      ${'$'}dns = ''
+                      foreach (${'$'}d in ${'$'}ipProps.DnsAddresses) {
+                        if (${'$'}d.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
+                          ${'$'}ds = ${'$'}d.ToString()
+                          if (${'$'}ds -and ${'$'}ds -ne '198.18.0.2' -and -not ${'$'}ds.StartsWith('127.')) { ${'$'}dns = ${'$'}ds; break }
+                        }
+                      }
+                      ${'$'}bestMetric = ${'$'}metric
+                      ${'$'}best = "${'$'}(${'$'}ni.Name)|${'$'}gw4|${'$'}dns"
+                    }
                   }
-                  ${'$'}has6 = if (${'$'}r6) { '1' } else { '0' }
-                  Write-Output "${'$'}(${'$'}r.InterfaceAlias)|${'$'}(${'$'}r.NextHop)|${'$'}(${'$'}dns)|${'$'}has6"
+                } catch {}
+                if (${'$'}best) {
+                  Write-Output "${'$'}best|${'$'}has6"
                 }
+                exit 0
             """.trimIndent()
             val encoded = java.util.Base64.getEncoder().encodeToString(ps.toByteArray(Charsets.UTF_16LE))
             val proc = ProcessBuilder(
@@ -815,6 +837,14 @@ object DesktopRoutingManager {
                     put("outbound", "direct-wan")
                 })
             }
+            // Reject known ISP DNS-poison sinkhole ranges inside 10.0.0.0/8 before ip_is_private;
+            // otherwise they hit unbound direct-lan -> Wintun AetherST -> AetherST_CoreBypass WSAEACCES.
+            add(buildJsonObject {
+                put("ip_cidr", buildJsonArray {
+                    add(JsonPrimitive("10.10.34.0/24"))
+                })
+                put("action", "reject")
+            })
             // Built-in private, loopback, CGNAT, and IPv6 link-local / ULA space always direct
             add(buildJsonObject {
                 put("ip_is_private", true)

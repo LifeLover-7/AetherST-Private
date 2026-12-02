@@ -645,4 +645,68 @@ class ReliabilityRepairRegressionTest {
         assertFalse(LayeredHealthMonitor.shouldRunDesktopIdleE2eProbe(70_000L, 20_000L, 0L))
     }
 
+    @Test
+    fun firefoxCredentialParserAndTransportClassifierHandleQuotedJsonAndSocksFailures() {
+        val sessHex = "a".repeat(64)
+        val escapedCopy = "\"{\\\"uid1\\\":{\\\"sessionToken\\\":\\\"$sessHex\\\"}}\""
+        val parsed = FirefoxVpnExitTunnel.parseCredentialBundle(escapedCopy)
+        assertEquals(sessHex, parsed.sessionTokenHex)
+        assertNull(parsed.oauthAccessToken)
+
+        val fxaBundle = FirefoxVpnExitTunnel.parseCredentialBundle("fxa:$sessHex:oauth-tok-123:eyJhbGci.eyJleHAi.sig")
+        assertEquals(sessHex, fxaBundle.sessionTokenHex)
+        assertEquals("oauth-tok-123", fxaBundle.oauthAccessToken)
+        assertEquals("eyJhbGci.eyJleHAi.sig", fxaBundle.cachedJwt)
+
+        assertTrue(
+            FirefoxVpnExitTunnel.isTransportLayerFailure(
+                java.io.IOException("SOCKS5 CONNECT to vpn.mozilla.org:443 failed (rep=1)")
+            )
+        )
+        assertFalse(
+            FirefoxVpnExitTunnel.isTransportLayerFailure(
+                IllegalStateException("Guardian ProxyPass service error (HTTP 500)")
+            )
+        )
+    }
+
+    @Test
+    fun desktopRouterRejectsIspDnsPoisonSinkholeBeforeDirectLanAndIpV4RunnerFiltersIpv6Dns() {
+        val tempDir = java.nio.file.Files.createTempDirectory("router-sinkhole-test").toFile()
+        try {
+            val srsDir = File(tempDir, "srs").apply { mkdirs() }
+            val dummySrs = File(srsDir, "geoip-ir.srs").apply { writeBytes(byteArrayOf(1, 2, 3, 4)) }
+            val bundle = DesktopRoutingManager.SrsBundlePaths(
+                geoipIr = dummySrs,
+                geositeIr = dummySrs,
+                iranCustom = dummySrs
+            )
+            val json = DesktopRoutingManager.buildRouterConfig(
+                routerSocksPort = 2028,
+                routerHttpPort = 2021,
+                upstreamSocksPort = 10810,
+                srsBundle = bundle,
+                bypassIran = false,
+                userRules = emptyList<RoutingRule>()
+            )
+            val rejectIdx = json.indexOf("10.10.34.0/24")
+            val privIdx = json.indexOf("ip_is_private")
+            assertTrue("Expected 10.10.34.0/24 reject rule in router config", rejectIdx > 0)
+            assertTrue("Sinkhole reject rule must appear before ip_is_private direct-lan", rejectIdx < privIdx)
+
+            val runner = io.github.immaghzbad.aetherst.shared.core.AetherProcessRunner(
+                io.github.immaghzbad.aetherst.platform.PlatformContext()
+            )
+            val cfg = AetherConfig(
+                ipMode = AetherIpMode.IPV4,
+                dnsEnabled = true,
+                dnsList = "1.1.1.1,2606:4700:4700::1111"
+            )
+            val (_, env) = runner.buildCommandAndEnv(cfg, "127.0.0.1:2020", "aether.exe", tempDir)
+            assertEquals("1.1.1.1", env["AETHER_DNS"])
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
 }
