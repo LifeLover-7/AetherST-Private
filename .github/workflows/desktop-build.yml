@@ -88,13 +88,16 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "UPX integrity test failed for $p" }
           }
           $sbOut = (& (Join-Path $stagedBin "sing-box.exe") version 2>&1 | Out-String)
-          if ($sbOut -notmatch "sing-box version 1\.14\.7") { throw "Packed sing-box runtime check failed: $sbOut" }
+          if ($LASTEXITCODE -ne 0 -or $sbOut -notmatch "sing-box version 1\.14\.7") { throw "Packed sing-box runtime check failed ($LASTEXITCODE): $sbOut" }
           $aeOut = (& (Join-Path $stagedBin "aether.exe") --version 2>&1 | Out-String)
-          if ($aeOut -notmatch "2\.4\.0") { throw "Packed aether runtime check failed: $aeOut" }
+          if ($LASTEXITCODE -ne 0 -or $aeOut -notmatch "2\.4\.0") { throw "Packed aether runtime check failed ($LASTEXITCODE): $aeOut" }
           $hvOut = (& (Join-Path $stagedBin "hev-socks5-tunnel.exe") --version 2>&1 | Out-String)
+          # Upstream hev-socks5-tunnel --version prints the banner to stderr/stdout and returns -1.
+          $global:LASTEXITCODE = 0
           if ($hvOut -notmatch "Version:\s+2\.20\.0\s+607882e") { throw "Packed hev-socks5-tunnel runtime check failed: $hvOut" }
           Write-Output "All UPX-packed staged binaries verified intact and runnable."
           Get-ChildItem $stagedBin | Select-Object Name, Length | Format-Table -AutoSize
+          exit 0
 
       - name: Verify HEV snapshot, Sing-box, Psiphon, and Aether Windows runtimes
         shell: pwsh
@@ -106,6 +109,7 @@ jobs:
           if ((Get-Item $wintun).Length -le 100000) { throw "The bundled Wintun DLL is invalid" }
           if ((Get-Content $marker -Raw).Trim() -ne "2.20.0-snap+607882e") { throw "Unexpected HEV version marker" }
           $versionOutput = (& $exe --version 2>&1 | Out-String)
+          $global:LASTEXITCODE = 0
           Write-Output $versionOutput
           if ($versionOutput -notmatch "Version:\s+2\.20\.0\s+607882e") { throw "HEV executable does not report the pinned snapshot commit" }
           $singBox = "composeApp/src/desktopMain/resources/bin/sing-box.exe"
@@ -113,10 +117,11 @@ jobs:
           if (!(Test-Path $singBox) -or !(Test-Path $singMarker) -or ((Get-Content $singMarker -Raw).Trim() -ne "1.14.7")) { throw "Sing-box 1.14.7 runtime or marker missing" }
           $sbVer = (& $singBox version 2>&1 | Out-String)
           Write-Output $sbVer
-          if ($sbVer -notmatch "sing-box version 1\.14\.7") { throw "Sing-box runtime version mismatch" }
+          if ($LASTEXITCODE -ne 0 -or $sbVer -notmatch "sing-box version 1\.14\.7") { throw "Sing-box runtime version mismatch ($LASTEXITCODE)" }
           if (!(Test-Path "composeApp/src/desktopMain/resources/bin/pt/lyrebird.exe") -or !(Test-Path "composeApp/src/desktopMain/resources/bin/pt/psiphon-tunnel-core.exe")) {
             throw "Aether Core 2.4.0 pluggable transports missing"
           }
+          exit 0
 
       - name: Stop Gradle Daemon
         if: always()
