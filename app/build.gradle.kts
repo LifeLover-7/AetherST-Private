@@ -300,9 +300,9 @@ val prepareHevSource by tasks.registering {
   notCompatibleWithConfigurationCache("Clones and verifies pinned external HEV snapshot git repository")
   group = "build setup"
   description = "Fetch and pin upstream HEV snapshot source and submodules for Android NDK builds"
-  val sourceDir = layout.buildDirectory.dir("generated/hev-socks5-tunnel-snapshot-2d5b099").get().asFile
-  val expectedCommit = "2d5b09931813c91e79df08682c388b295fd6a5e4"
-  inputs.property("hevVersion", "2.20.0-snap+2d5b099")
+  val sourceDir = layout.buildDirectory.dir("generated/hev-socks5-tunnel-snapshot-607882e").get().asFile
+  val expectedCommit = "607882e64ee81b5a6fc55358170671713758d050"
+  inputs.property("hevVersion", "2.20.0-snap+607882e")
   outputs.dir(sourceDir)
   doLast {
     fun runCommand(directory: File?, vararg command: String): String {
@@ -317,14 +317,12 @@ val prepareHevSource by tasks.registering {
     }
     if (!File(sourceDir, ".git").isDirectory) {
       sourceDir.deleteRecursively()
-      sourceDir.parentFile.mkdirs()
-      runCommand(
-        sourceDir.parentFile,
-        "git", "clone", "--quiet", "--recursive", "--depth", "1", "--shallow-submodules",
-        "--branch", "snapshot",
-        "https://github.com/heiher/hev-socks5-tunnel.git",
-        sourceDir.absolutePath
-      )
+      sourceDir.mkdirs()
+      runCommand(sourceDir, "git", "init", "--quiet")
+      runCommand(sourceDir, "git", "remote", "add", "origin", "https://github.com/heiher/hev-socks5-tunnel.git")
+      runCommand(sourceDir, "git", "fetch", "--quiet", "--depth", "1", "origin", expectedCommit)
+      runCommand(sourceDir, "git", "checkout", "--quiet", "--detach", "FETCH_HEAD")
+      runCommand(sourceDir, "git", "submodule", "update", "--quiet", "--init", "--recursive", "--depth", "1")
     }
     val actualCommit = runCommand(sourceDir, "git", "rev-parse", "HEAD").trim()
     if (actualCommit != expectedCommit) {

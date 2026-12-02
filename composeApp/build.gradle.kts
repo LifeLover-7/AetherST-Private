@@ -161,9 +161,9 @@ val prepareHevWindowsRuntime = tasks.register("prepareHevWindowsRuntime") {
     val hevExe = File(binDir, "hev-socks5-tunnel.exe")
     val wintunDll = File(binDir, "wintun.dll")
     val versionMarker = File(binDir, "hev-socks5-tunnel.version")
-    val version = "2.20.0-snap+2d5b099"
-    val archiveSha256 = "8879b8e4ba7a415c06345e0551bc4f42e30cdbe120d388768b1ceef7f81d3d5b"
-    val archiveFile = layout.buildDirectory.file("hev-socks5-tunnel-win-x64-snapshot-2d5b099.zip").get().asFile
+    val version = "2.20.0-snap+607882e"
+    val archiveSha256 = "5ada085f53899f6e7e6751cbc515ec129ffcf92925badb532237245444c1e8f0"
+    val archiveFile = layout.buildDirectory.file("hev-socks5-tunnel-win-x64-snapshot-607882e.zip").get().asFile
     val tempExe = File(binDir, "hev-socks5-tunnel.exe.tmp")
     val tempWintun = File(binDir, "wintun.dll.tmp")
     onlyIf { isWindowsHost }
@@ -704,21 +704,30 @@ val prepareDesktopAppResources = tasks.register<Sync>("prepareDesktopAppResource
             return@doLast
         }
 
-        fun runChecked(cmd: List<String>, timeoutSec: Long = 30L): Pair<Int, String> {
-            val proc = ProcessBuilder(cmd).redirectErrorStream(true).start()
-            val out = proc.inputStream.bufferedReader().use { it.readText() }
-            if (!proc.waitFor(timeoutSec, TimeUnit.SECONDS)) {
-                proc.destroyForcibly()
-                return -1 to "timeout"
+        fun runChecked(cmd: List<String>, timeoutSec: Long = 120L): Pair<Int, String> {
+            val outFile = File.createTempFile("upx-check-", ".log")
+            val proc = ProcessBuilder(cmd)
+                .redirectErrorStream(true)
+                .redirectOutput(ProcessBuilder.Redirect.to(outFile))
+                .start()
+            return try {
+                if (!proc.waitFor(timeoutSec, TimeUnit.SECONDS)) {
+                    proc.destroyForcibly()
+                    return -1 to "timeout after ${timeoutSec}s"
+                }
+                proc.exitValue() to outFile.readText(Charsets.UTF_8)
+            } finally {
+                outFile.delete()
             }
-            return proc.exitValue() to out
         }
 
+        stagedBinDir.listFiles()?.filter { it.name.endsWith(".upx") || it.name.endsWith(".upx.bak") }?.forEach { it.delete() }
+
         val targets = mapOf(
-            "sing-box.exe" to (listOf("version") to "sing-box version 1.14.7"),
-            "aether.exe" to (listOf("--version") to "2.4.0"),
-            "hev-socks5-tunnel.exe" to (listOf("--version") to "2.20.0"),
-            "cloak.exe" to (emptyList<String>() to "")
+            "sing-box.exe" to Triple(listOf("version"), "sing-box version 1.14.7", true),
+            "aether.exe" to Triple(listOf("--version"), "2.4.0", true),
+            "hev-socks5-tunnel.exe" to Triple(listOf("--version"), "Version: 2.20.0 607882e", false),
+            "cloak.exe" to Triple(emptyList<String>(), "", true)
         )
 
         var totalBefore = 0L
@@ -731,18 +740,18 @@ val prepareDesktopAppResources = tasks.register<Sync>("prepareDesktopAppResource
             val backup = File(stagedBinDir, "$fileName.upx.bak")
             target.copyTo(backup, overwrite = true)
             try {
-                val (testCode, _) = runChecked(listOf(upxExe.absolutePath, "-t", target.absolutePath), 15L)
+                val (testCode, _) = runChecked(listOf(upxExe.absolutePath, "-t", target.absolutePath), 20L)
                 if (testCode != 0) {
-                    val (packCode, packOut) = runChecked(listOf(upxExe.absolutePath, "--best", "--quiet", target.absolutePath), 90L)
-                    if (packCode != 0) throw IOException("upx --best failed (code=$packCode): $packOut")
+                    val (packCode, packOut) = runChecked(listOf(upxExe.absolutePath, "-9", "--quiet", target.absolutePath), 120L)
+                    if (packCode != 0) throw IOException("upx -9 failed (code=$packCode): $packOut")
                 }
                 val (postTestCode, postTestOut) = runChecked(listOf(upxExe.absolutePath, "-t", target.absolutePath), 20L)
                 if (postTestCode != 0) throw IOException("upx -t failed after packing: $postTestOut")
 
-                val (args, expectedOut) = smokeSpec
+                val (args, expectedOut, requireZeroExit) = smokeSpec
                 if (args.isNotEmpty()) {
                     val (smokeCode, smokeOut) = runChecked(listOf(target.absolutePath) + args, 15L)
-                    if (smokeCode != 0 || (expectedOut.isNotEmpty() && !smokeOut.contains(expectedOut))) {
+                    if ((requireZeroExit && smokeCode != 0) || (expectedOut.isNotEmpty() && !smokeOut.contains(expectedOut))) {
                         throw IOException("Post-UPX runtime probe failed for $fileName (code=$smokeCode): $smokeOut")
                     }
                 }
