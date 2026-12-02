@@ -152,7 +152,7 @@ object TunHelper {
                         lastErrorMessage = "Wintun helper exited early (code=${helperProc.exitValue()}, stage=$currentStage)${if (logTail.isNotBlank()) ": $logTail" else ""}"
                         break
                     }
-                    Thread.sleep(100)
+                    Thread.sleep(40)
                 }
 
                 if (!tunReady) {
@@ -377,35 +377,63 @@ object TunHelper {
         |}
         |function Add-BatchRoutes([string[]]${'$'}cmds) {
         |  if (-not ${'$'}cmds -or ${'$'}cmds.Count -eq 0) { return }
-        |  for (${'$'}idx = 0; ${'$'}idx -lt ${'$'}cmds.Count; ${'$'}idx += 32) {
-        |    ${'$'}end = [Math]::Min(${'$'}idx + 31, ${'$'}cmds.Count - 1)
+        |  ${'$'}procs = @()
+        |  for (${'$'}idx = 0; ${'$'}idx -lt ${'$'}cmds.Count; ${'$'}idx += 16) {
+        |    ${'$'}end = [Math]::Min(${'$'}idx + 15, ${'$'}cmds.Count - 1)
         |    ${'$'}chunk = (${'$'}cmds[${'$'}idx..${'$'}end]) -join ' & '
-        |    cmd.exe /c ${'$'}chunk 2>&1 | Out-Null
+        |    try {
+        |      ${'$'}p = Start-Process -FilePath 'cmd.exe' -ArgumentList @('/c', ${'$'}chunk) -WindowStyle Hidden -PassThru -ErrorAction SilentlyContinue
+        |      if (${'$'}p) { ${'$'}procs += ${'$'}p }
+        |    } catch {
+        |      cmd.exe /c ${'$'}chunk 2>&1 | Out-Null
+        |    }
+        |  }
+        |  foreach (${'$'}p in ${'$'}procs) {
+        |    try { [void]${'$'}p.WaitForExit(3500) } catch {}
         |  }
         |}
         |function Add-TunRoutes(${'$'}ifIndex) {
         |  try {
-        |    Set-NetIPInterface -InterfaceIndex ${'$'}ifIndex -InterfaceMetric 1 -NlMtu ${'$'}params.mtu -ErrorAction SilentlyContinue | Out-Null
-        |    netsh interface ipv4 set subinterface ${'$'}ifIndex mtu=${'$'}params.mtu store=active 2>&1 | Out-Null
+        |    netsh interface ipv4 set interface ${'$'}ifIndex metric=1 mtu=${'$'}params.mtu store=active 2>&1 | Out-Null
         |  } catch {}
-        |  ${'$'}upAdapters = @(Get-NetAdapter | Where-Object { ${'$'}_.InterfaceIndex -ne ${'$'}ifIndex -and ${'$'}_.Status -eq 'Up' -and ${'$'}_.InterfaceDescription -notlike '*Loopback*' })
+        |  ${'$'}upAdapters = @()
+        |  try {
+        |    ${'$'}nis = [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()
+        |    foreach (${'$'}ni in ${'$'}nis) {
+        |      if (${'$'}ni.OperationalStatus -ne [System.Net.NetworkInformation.OperationalStatus]::Up) { continue }
+        |      if (${'$'}ni.NetworkInterfaceType -eq [System.Net.NetworkInformation.NetworkInterfaceType]::Loopback) { continue }
+        |      if (${'$'}ni.Description -like '*Loopback*') { continue }
+        |      ${'$'}ipProps = ${'$'}ni.GetIPProperties()
+        |      ${'$'}v4Props = try { ${'$'}ipProps.GetIPv4Properties() } catch { ${'$'}null }
+        |      if (-not ${'$'}v4Props) { continue }
+        |      ${'$'}idx = [int]${'$'}v4Props.Index
+        |      if (${'$'}idx -eq [int]${'$'}ifIndex) { continue }
+        |      ${'$'}upAdapters += [pscustomobject]@{
+        |        Index = ${'$'}idx
+        |        Id = "${'$'}(${'$'}ni.Id)"
+        |        Props = ${'$'}ipProps
+        |      }
+        |    }
+        |  } catch {}
         |  try {
         |    Clear-DnsClientCache -ErrorAction SilentlyContinue | Out-Null
         |    foreach (${'$'}ad in ${'$'}upAdapters) {
-        |      ${'$'}idx = [int]${'$'}ad.InterfaceIndex
-        |      ${'$'}guid = "${'$'}(${'$'}ad.InterfaceGuid)"
+        |      ${'$'}idx = [int]${'$'}ad.Index
+        |      ${'$'}guid = "${'$'}(${'$'}ad.Id)"
         |      ${'$'}ns4 = (Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\${'$'}guid" -Name NameServer -ErrorAction SilentlyContinue).NameServer
         |      ${'$'}ns6 = (Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters\Interfaces\${'$'}guid" -Name NameServer -ErrorAction SilentlyContinue).NameServer
         |      ${'$'}isDhcpV4 = [string]::IsNullOrWhiteSpace("${'$'}ns4")
         |      ${'$'}isDhcpV6 = [string]::IsNullOrWhiteSpace("${'$'}ns6")
-        |      ${'$'}curAll = @(Get-DnsClientServerAddress -InterfaceIndex ${'$'}idx -ErrorAction SilentlyContinue)
-        |      ${'$'}cur4 = @((${'$'}curAll | Where-Object { ${'$'}_.AddressFamily -eq 2 }).ServerAddresses | Where-Object { ${'$'}_ -and ${'$'}_ -ne ${'$'}params.dnsFake })
-        |      ${'$'}cur6 = @((${'$'}curAll | Where-Object { ${'$'}_.AddressFamily -eq 23 }).ServerAddresses)
+        |      ${'$'}cur4 = @(${'$'}ad.Props.DnsAddresses | Where-Object { ${'$'}_.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork } | ForEach-Object { ${'$'}_.ToString() } | Where-Object { ${'$'}_ -and ${'$'}_ -ne ${'$'}params.dnsFake })
+        |      ${'$'}cur6 = @(${'$'}ad.Props.DnsAddresses | Where-Object { ${'$'}_.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6 } | ForEach-Object { ${'$'}_.ToString() })
         |      ${'$'}script:dnsBackups += @{ ifIndex = ${'$'}idx; isDhcpV4 = ${'$'}isDhcpV4; isDhcpV6 = ${'$'}isDhcpV6; v4 = ${'$'}cur4; v6 = ${'$'}cur6 }
         |      if (${'$'}params.blockIpv6 -ne ${'$'}false) {
         |        netsh interface ipv6 delete dnsservers ${'$'}idx all 2>&1 | Out-Null
         |      }
-        |      Set-DnsClientServerAddress -InterfaceIndex ${'$'}idx -ServerAddresses ${'$'}params.dnsFake -ErrorAction SilentlyContinue
+        |      netsh interface ipv4 set dnsservers name=${'$'}idx static ${'$'}params.dnsFake primary validate=no 2>&1 | Out-Null
+        |      if (${'$'}LASTEXITCODE -ne 0) {
+        |        Set-DnsClientServerAddress -InterfaceIndex ${'$'}idx -ServerAddresses ${'$'}params.dnsFake -ErrorAction SilentlyContinue
+        |      }
         |    }
         |    L "DNS cache cleared & physical adapter DNS bound to TUN (${'$'}(${'$'}params.dnsFake), backed up=${'$'}(${'$'}script:dnsBackups.Count))"
         |  } catch {}
@@ -416,17 +444,96 @@ object TunHelper {
         |}
         |function Test-TunRoutes(${'$'}ifIndex) {
         |  for (${'$'}tryIdx = 0; ${'$'}tryIdx -lt 3; ${'$'}tryIdx++) {
-        |    try {
-        |      ${'$'}nr = @(Get-NetRoute -InterfaceIndex ${'$'}ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { ${'$'}_.DestinationPrefix -eq '0.0.0.0/1' -or ${'$'}_.DestinationPrefix -eq '128.0.0.0/1' })
-        |      if (${'$'}nr.Count -ge 2) { return ${'$'}true }
-        |    } catch {}
-        |    ${'$'}t = route print -4 | Select-String "128.0.0.0"
+        |    ${'$'}t = route print -4 | Select-String "128\.0\.0\.0"
         |    if ((${'$'}t | Measure-Object).Count -ge 2) { return ${'$'}true }
-        |    Start-Sleep -Milliseconds 150
+        |    Start-Sleep -Milliseconds 60
         |  }
         |  return ${'$'}false
         |}
         |function Apply-SplitTunnelingRules(${'$'}tunAlias) {
+        |  ${'$'}comUsed = ${'$'}false
+        |  try {
+        |    ${'$'}fw = New-Object -ComObject HNetCfg.FwPolicy2
+        |    ${'$'}toRemove = @()
+        |    foreach (${'$'}rule in ${'$'}fw.Rules) {
+        |      ${'$'}rn = ${'$'}rule.Name
+        |      if (${'$'}rn -and (${'$'}rn.StartsWith('AetherST_Split_') -or ${'$'}rn.StartsWith('AetherST_CoreBypass_') -or ${'$'}rn -eq 'AetherST_Block_IPv6')) {
+        |        ${'$'}toRemove += ${'$'}rn
+        |      }
+        |    }
+        |    foreach (${'$'}rn in ${'$'}toRemove) { try { ${'$'}fw.Rules.Remove(${'$'}rn) } catch {} }
+        |    function Add-FastTunFwRule([string]${'$'}name, [string]${'$'}exePath = ${'$'}null, [string]${'$'}iface = ${'$'}null, [string]${'$'}remote = ${'$'}null) {
+        |      ${'$'}r = New-Object -ComObject HNetCfg.FWRule
+        |      ${'$'}r.Name = ${'$'}name
+        |      ${'$'}r.Direction = 2
+        |      ${'$'}r.Action = 0
+        |      ${'$'}r.Profiles = 0x7FFFFFFF
+        |      ${'$'}r.Enabled = ${'$'}true
+        |      if (${'$'}exePath) { ${'$'}r.ApplicationName = ${'$'}exePath }
+        |      if (${'$'}iface) { ${'$'}r.Interfaces = [object[]]@(${'$'}iface) }
+        |      if (${'$'}remote) { ${'$'}r.RemoteAddresses = ${'$'}remote }
+        |      ${'$'}fw.Rules.Add(${'$'}r)
+        |    }
+        |    if (${'$'}params.blockIpv6 -ne ${'$'}false) {
+        |      try {
+        |        Add-FastTunFwRule 'AetherST_Block_IPv6' ${'$'}null ${'$'}null '2000::/3'
+        |        L "Global IPv6 leak protection activated (LAN/link-local preserved)"
+        |      } catch {}
+        |    }
+        |    foreach (${'$'}exe in ${'$'}params.coreExes) {
+        |      if (${'$'}exe -and (Test-Path ${'$'}exe)) {
+        |        ${'$'}hash = [Math]::Abs(${'$'}exe.GetHashCode())
+        |        try { Add-FastTunFwRule "AetherST_CoreBypass_${'$'}hash" ${'$'}exe ${'$'}tunAlias ${'$'}null } catch {}
+        |        L "Firewall CORE BYPASS rule for: ${'$'}exe"
+        |      }
+        |    }
+        |    foreach (${'$'}exe in ${'$'}params.blockedExes) {
+        |      if (${'$'}exe -and (Test-Path ${'$'}exe)) {
+        |        ${'$'}hash = [Math]::Abs(${'$'}exe.GetHashCode())
+        |        try { Add-FastTunFwRule "AetherST_Split_Block_${'$'}hash" ${'$'}exe ${'$'}null ${'$'}null } catch {}
+        |        L "Firewall BLOCK rule for: ${'$'}exe"
+        |      }
+        |    }
+        |    if (${'$'}params.tunnelAllApps) {
+        |      ${'$'}bypassCount = 0
+        |      foreach (${'$'}exe in ${'$'}params.bypassExes) {
+        |        if (${'$'}exe -and (Test-Path ${'$'}exe)) {
+        |          ${'$'}hash = [Math]::Abs(${'$'}exe.GetHashCode())
+        |          try { Add-FastTunFwRule "AetherST_Split_Bypass_${'$'}hash" ${'$'}exe ${'$'}tunAlias ${'$'}null; ${'$'}bypassCount++ } catch {}
+        |          L "Firewall BYPASS rule for: ${'$'}exe"
+        |        }
+        |      }
+        |      L "Split tunneling mode=ALL_EXCEPT_BYPASSED bypassed=${'$'}bypassCount"
+        |    } else {
+        |      ${'$'}keepTun = @{}
+        |      foreach (${'$'}exe in ${'$'}params.tunneledExes) { if (${'$'}exe) { ${'$'}keepTun[${'$'}exe.ToLowerInvariant()] = ${'$'}true } }
+        |      foreach (${'$'}exe in ${'$'}params.coreExes) { if (${'$'}exe) { ${'$'}keepTun[${'$'}exe.ToLowerInvariant()] = ${'$'}true } }
+        |      foreach (${'$'}exe in ${'$'}params.blockedExes) { if (${'$'}exe) { ${'$'}keepTun[${'$'}exe.ToLowerInvariant()] = ${'$'}true } }
+        |      ${'$'}candidates = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+        |      foreach (${'$'}exe in ${'$'}params.bypassExes) { if (${'$'}exe) { [void]${'$'}candidates.Add(${'$'}exe) } }
+        |      ${'$'}winRoot = if (${'$'}env:SystemRoot) { ${'$'}env:SystemRoot.ToLowerInvariant() } else { "c:\windows" }
+        |      try {
+        |        Get-Process | ForEach-Object {
+        |          ${'$'}p = ${'$'}_.Path
+        |          if (${'$'}p -and ${'$'}p.ToLowerInvariant().EndsWith('.exe') -and -not ${'$'}p.ToLowerInvariant().StartsWith(${'$'}winRoot)) {
+        |            [void]${'$'}candidates.Add(${'$'}p)
+        |          }
+        |        }
+        |      } catch {}
+        |      ${'$'}bypassCount = 0
+        |      foreach (${'$'}exe in ${'$'}candidates) {
+        |        if (${'$'}exe -and -not ${'$'}keepTun.ContainsKey(${'$'}exe.ToLowerInvariant()) -and (Test-Path ${'$'}exe)) {
+        |          ${'$'}hash = [Math]::Abs(${'$'}exe.GetHashCode())
+        |          try { Add-FastTunFwRule "AetherST_Split_Bypass_${'$'}hash" ${'$'}exe ${'$'}tunAlias ${'$'}null; ${'$'}bypassCount++ } catch {}
+        |        }
+        |      }
+        |      L "Split tunneling mode=ONLY_SELECTED tunneled=${'$'}((@(${'$'}params.tunneledExes)).Count) bypassed=${'$'}bypassCount"
+        |    }
+        |    ${'$'}comUsed = ${'$'}true
+        |  } catch {
+        |    ${'$'}comUsed = ${'$'}false
+        |  }
+        |  if (${'$'}comUsed) { return }
         |  Get-NetFirewallRule -DisplayName "AetherST_Split_*","AetherST_CoreBypass_*","AetherST_Block_IPv6" -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
         |  if (${'$'}params.blockIpv6 -ne ${'$'}false) {
         |    try {
@@ -461,19 +568,11 @@ object TunHelper {
         |    L "Split tunneling mode=ALL_EXCEPT_BYPASSED bypassed=${'$'}bypassCount"
         |  } else {
         |    ${'$'}keepTun = @{}
-        |    foreach (${'$'}exe in ${'$'}params.tunneledExes) {
-        |      if (${'$'}exe) { ${'$'}keepTun[${'$'}exe.ToLowerInvariant()] = ${'$'}true }
-        |    }
-        |    foreach (${'$'}exe in ${'$'}params.coreExes) {
-        |      if (${'$'}exe) { ${'$'}keepTun[${'$'}exe.ToLowerInvariant()] = ${'$'}true }
-        |    }
-        |    foreach (${'$'}exe in ${'$'}params.blockedExes) {
-        |      if (${'$'}exe) { ${'$'}keepTun[${'$'}exe.ToLowerInvariant()] = ${'$'}true }
-        |    }
+        |    foreach (${'$'}exe in ${'$'}params.tunneledExes) { if (${'$'}exe) { ${'$'}keepTun[${'$'}exe.ToLowerInvariant()] = ${'$'}true } }
+        |    foreach (${'$'}exe in ${'$'}params.coreExes) { if (${'$'}exe) { ${'$'}keepTun[${'$'}exe.ToLowerInvariant()] = ${'$'}true } }
+        |    foreach (${'$'}exe in ${'$'}params.blockedExes) { if (${'$'}exe) { ${'$'}keepTun[${'$'}exe.ToLowerInvariant()] = ${'$'}true } }
         |    ${'$'}candidates = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-        |    foreach (${'$'}exe in ${'$'}params.bypassExes) {
-        |      if (${'$'}exe) { [void]${'$'}candidates.Add(${'$'}exe) }
-        |    }
+        |    foreach (${'$'}exe in ${'$'}params.bypassExes) { if (${'$'}exe) { [void]${'$'}candidates.Add(${'$'}exe) } }
         |    ${'$'}winRoot = if (${'$'}env:SystemRoot) { ${'$'}env:SystemRoot.ToLowerInvariant() } else { "c:\windows" }
         |    try {
         |      Get-Process | ForEach-Object {
@@ -505,48 +604,64 @@ object TunHelper {
         |}
         |if (-not (Test-Path ${'$'}exe)) { L "ERROR: hev binary missing at ${'$'}exe"; Write-TunState @{ ready = ${'$'}false; stage = "hev_missing"; helperPid = ${'$'}PID }; exit 1 }
         |if (-not (Test-Path ${'$'}yml)) { L "ERROR: yml missing at ${'$'}yml"; Write-TunState @{ ready = ${'$'}false; stage = "yml_missing"; helperPid = ${'$'}PID }; exit 1 }
-        |${'$'}gw = (Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Where-Object { ${'$'}_.InterfaceAlias -ne ${'$'}params.tunName -and ${'$'}_.NextHop -ne '0.0.0.0' } | Sort-Object RouteMetric, InterfaceMetric | Select-Object -First 1).NextHop
-        |if (-not ${'$'}gw) { ${'$'}gw = (Get-NetIPConfiguration | Where-Object { ${'$'}_.NetAdapter.Status -eq 'Up' -and ${'$'}_.IPv4DefaultGateway -ne ${'$'}null } | Select-Object -First 1).IPv4DefaultGateway.NextHop }
+        |${'$'}gw = ${'$'}null
+        |try {
+        |  ${'$'}nis = [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()
+        |  foreach (${'$'}ni in ${'$'}nis) {
+        |    if (${'$'}ni.OperationalStatus -ne [System.Net.NetworkInformation.OperationalStatus]::Up) { continue }
+        |    if (${'$'}ni.Name -eq ${'$'}params.tunName -or ${'$'}ni.Description -like '*Loopback*' -or ${'$'}ni.NetworkInterfaceType -eq [System.Net.NetworkInformation.NetworkInterfaceType]::Loopback) { continue }
+        |    foreach (${'$'}g in ${'$'}ni.GetIPProperties().GatewayAddresses) {
+        |      if (${'$'}g.Address.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork -and ${'$'}g.Address.ToString() -ne '0.0.0.0') {
+        |        ${'$'}gw = ${'$'}g.Address.ToString(); break
+        |      }
+        |    }
+        |    if (${'$'}gw) { break }
+        |  }
+        |} catch {}
+        |if (-not ${'$'}gw) {
+        |  ${'$'}gw = (Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Where-Object { ${'$'}_.InterfaceAlias -ne ${'$'}params.tunName -and ${'$'}_.NextHop -ne '0.0.0.0' } | Sort-Object RouteMetric, InterfaceMetric | Select-Object -First 1).NextHop
+        |}
         |L "physical gateway ${'$'}gw"
         |${'$'}exeDir = Split-Path ${'$'}exe -Parent
         |${'$'}hev = Start-Process -FilePath ${'$'}exe -ArgumentList "`"${'$'}yml`"" -WorkingDirectory ${'$'}exeDir -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path ${'$'}data '$HEV_OUT') -RedirectStandardError (Join-Path ${'$'}data '$HEV_ERR')
         |L "hev started pid ${'$'}(${'$'}hev.Id) exe=${'$'}exe yml=${'$'}yml"
         |Write-TunState @{ ready = ${'$'}false; stage = "hev_started"; helperPid = ${'$'}PID; tunName = "${'$'}(${'$'}params.tunName)"; tunIp = "${'$'}(${'$'}params.tunIp)"; gw = "${'$'}gw"; hevPid = ${'$'}(${'$'}hev.Id); ifIndex = ""; endpointIps = @(${'$'}params.endpointIps); directRoutes = @(); dnsBackups = @() }
-        |${'$'}endpointCmds = @()
+        |${'$'}routeCmds = @()
         |foreach (${'$'}ip in ${'$'}params.endpointIps) {
-        |  if (${'$'}ip -and ${'$'}gw) { ${'$'}endpointCmds += "route add ${'$'}ip mask 255.255.255.255 ${'$'}gw metric 1" }
+        |  if (${'$'}ip -and ${'$'}gw) { ${'$'}routeCmds += "route add ${'$'}ip mask 255.255.255.255 ${'$'}gw metric 1" }
         |}
-        |Add-BatchRoutes ${'$'}endpointCmds
         |${'$'}appliedDirect = @()
-        |${'$'}directCmds = @()
         |foreach (${'$'}entry in ${'$'}params.directIps) {
         |  if (${'$'}entry -and ${'$'}gw) {
         |    if (${'$'}entry -match '^(\d+\.\d+\.\d+\.\d+)/(\d+)${'$'}') {
         |      ${'$'}netIp = ${'$'}Matches[1]
         |      ${'$'}mask = Convert-CidrToMask ([int]${'$'}Matches[2])
-        |      ${'$'}directCmds += "route add ${'$'}netIp mask ${'$'}mask ${'$'}gw metric 1"
+        |      ${'$'}routeCmds += "route add ${'$'}netIp mask ${'$'}mask ${'$'}gw metric 1"
         |      ${'$'}appliedDirect += @{ ip = ${'$'}netIp; mask = ${'$'}mask }
         |    } elseif (${'$'}entry -match '^\d+\.\d+\.\d+\.\d+${'$'}') {
-        |      ${'$'}directCmds += "route add ${'$'}entry mask 255.255.255.255 ${'$'}gw metric 1"
+        |      ${'$'}routeCmds += "route add ${'$'}entry mask 255.255.255.255 ${'$'}gw metric 1"
         |      ${'$'}appliedDirect += @{ ip = ${'$'}entry; mask = '255.255.255.255' }
         |    }
         |  }
         |}
-        |Add-BatchRoutes ${'$'}directCmds
+        |Add-BatchRoutes ${'$'}routeCmds
         |L "Applied direct routes count: ${'$'}(${'$'}appliedDirect.Count)"
-        |Apply-SplitTunnelingRules ${'$'}params.tunName
         |Write-TunState @{ ready = ${'$'}false; stage = "awaiting_adapter"; helperPid = ${'$'}PID; tunName = "${'$'}(${'$'}params.tunName)"; tunIp = "${'$'}(${'$'}params.tunIp)"; gw = "${'$'}gw"; hevPid = ${'$'}(${'$'}hev.Id); ifIndex = ""; endpointIps = @(${'$'}params.endpointIps); directRoutes = @(${'$'}appliedDirect); dnsBackups = @() }
         |${'$'}ifIndex = ${'$'}null
-        |for (${'$'}i = 0; ${'$'}i -lt 80; ${'$'}i++) {
-        |  ${'$'}adp = Get-NetAdapter -Name ${'$'}params.tunName -ErrorAction SilentlyContinue | Select-Object -First 1
-        |  if (${'$'}adp) { ${'$'}ifIndex = [string]${'$'}adp.ifIndex; break }
-        |  ${'$'}line = netsh interface ipv4 show interfaces | Where-Object { ${'$'}_ -match ("\b" + [regex]::Escape(${'$'}params.tunName) + "${'$'}") } | Select-Object -First 1
-        |  if (${'$'}line) {
-        |    ${'$'}toks = ${'$'}line.ToString().Trim() -split '\s+'
-        |    if (${'$'}toks.Count -ge 2) { ${'$'}ifIndex = ${'$'}toks[0]; break }
+        |for (${'$'}i = 0; ${'$'}i -lt 160; ${'$'}i++) {
+        |  try {
+        |    ${'$'}tunNi = [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | Where-Object { ${'$'}_.Name -eq ${'$'}params.tunName } | Select-Object -First 1
+        |    if (${'$'}tunNi) {
+        |      ${'$'}idxVal = ${'$'}tunNi.GetIPProperties().GetIPv4Properties().Index
+        |      if (${'$'}idxVal -gt 0) { ${'$'}ifIndex = [string]${'$'}idxVal; break }
+        |    }
+        |  } catch {}
+        |  if (${'$'}i % 10 -eq 9) {
+        |    ${'$'}adp = Get-NetAdapter -Name ${'$'}params.tunName -ErrorAction SilentlyContinue | Select-Object -First 1
+        |    if (${'$'}adp) { ${'$'}ifIndex = [string]${'$'}adp.ifIndex; break }
         |  }
         |  if (${'$'}hev.HasExited) { break }
-        |  Start-Sleep -Milliseconds 100
+        |  Start-Sleep -Milliseconds 30
         |}
         |if (-not ${'$'}ifIndex) {
         |  L "ERROR: tun adapter not found (hevExited=${'$'}(${'$'}hev.HasExited))"
@@ -556,7 +671,11 @@ object TunHelper {
         |}
         |L "adapter found index ${'$'}ifIndex"
         |Write-TunState @{ ready = ${'$'}false; stage = "configuring_adapter"; helperPid = ${'$'}PID; tunName = "${'$'}(${'$'}params.tunName)"; tunIp = "${'$'}(${'$'}params.tunIp)"; gw = "${'$'}gw"; hevPid = ${'$'}(${'$'}hev.Id); ifIndex = "${'$'}ifIndex"; endpointIps = @(${'$'}params.endpointIps); directRoutes = @(${'$'}appliedDirect); dnsBackups = @() }
-        |try { Set-DnsClientServerAddress -InterfaceIndex ${'$'}ifIndex -ServerAddresses ${'$'}params.dnsFake -ErrorAction Stop | Out-Null } catch { netsh interface ipv4 set dnsservers name="$(${'$'}params.tunName)" static ${'$'}params.dnsFake primary 2>&1 | Out-Null }
+        |Apply-SplitTunnelingRules ${'$'}params.tunName
+        |netsh interface ipv4 set dnsservers name=${'$'}ifIndex static ${'$'}params.dnsFake primary validate=no 2>&1 | Out-Null
+        |if (${'$'}LASTEXITCODE -ne 0) {
+        |  try { Set-DnsClientServerAddress -InterfaceIndex ${'$'}ifIndex -ServerAddresses ${'$'}params.dnsFake -ErrorAction Stop | Out-Null } catch {}
+        |}
         |Add-TunRoutes ${'$'}ifIndex
         |${'$'}routesOk = Test-TunRoutes ${'$'}ifIndex
         |L "routes present: ${'$'}routesOk"
@@ -596,9 +715,26 @@ object TunHelper {
         |    Where-Object { ${'$'}_.ProcessId -ne ${'$'}PID -and ${'$'}_.CommandLine -like '*tun-helper.ps1*' } |
         |    ForEach-Object { Stop-Process -Id ${'$'}_.ProcessId -Force -ErrorAction SilentlyContinue }
         |} catch {}
-        |try { Remove-NetFirewallRule -DisplayName 'AetherST_Block_IPv6' -ErrorAction SilentlyContinue | Out-Null } catch {}
-        |try { Get-NetFirewallRule -DisplayName "AetherST_Split_*" -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue } catch {}
-        |try { Get-NetFirewallRule -DisplayName "AetherST_CoreBypass_*" -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue } catch {}
+        |try {
+        |  ${'$'}comCleaned = ${'$'}false
+        |  try {
+        |    ${'$'}fw = New-Object -ComObject HNetCfg.FwPolicy2
+        |    ${'$'}toRemove = @()
+        |    foreach (${'$'}rule in ${'$'}fw.Rules) {
+        |      ${'$'}rn = ${'$'}rule.Name
+        |      if (${'$'}rn -and (${'$'}rn.StartsWith('AetherST_Split_') -or ${'$'}rn.StartsWith('AetherST_CoreBypass_') -or ${'$'}rn -eq 'AetherST_Block_IPv6')) {
+        |        ${'$'}toRemove += ${'$'}rn
+        |      }
+        |    }
+        |    foreach (${'$'}rn in ${'$'}toRemove) { try { ${'$'}fw.Rules.Remove(${'$'}rn) } catch {} }
+        |    ${'$'}comCleaned = ${'$'}true
+        |  } catch {}
+        |  if (-not ${'$'}comCleaned) {
+        |    Remove-NetFirewallRule -DisplayName 'AetherST_Block_IPv6' -ErrorAction SilentlyContinue | Out-Null
+        |    Get-NetFirewallRule -DisplayName "AetherST_Split_*" -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+        |    Get-NetFirewallRule -DisplayName "AetherST_CoreBypass_*" -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+        |  }
+        |} catch {}
         |try { Clear-DnsClientCache -ErrorAction SilentlyContinue | Out-Null } catch {}
         |${'$'}stateFile = Join-Path ${'$'}data '$STATE_FILE'
         |if (Test-Path ${'$'}stateFile) {

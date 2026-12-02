@@ -43,6 +43,13 @@ internal data class WinServiceInfo(
     val pid: Long
 )
 
+internal data class TcpTerminateResult(
+    val attempted: Int,
+    val closed: Int,
+    val ipv6Skipped: Int,
+    val lastError: Int? = null
+)
+
 internal data class WinInterfaceCounters(
     val nonLoopbackPhysicalRxBytes: Long,
     val nonLoopbackPhysicalTxBytes: Long,
@@ -104,6 +111,7 @@ internal interface IpHlpApiNet : StdCallLibrary {
 
     fun GetIfTable2(Table: PointerByReference): Int
     fun FreeMibTable(Memory: Pointer)
+    fun SetTcpEntry(pTcpRow: Pointer): Int
 
     companion object {
         val INSTANCE: IpHlpApiNet? by lazy {
@@ -311,6 +319,88 @@ internal object WindowsWin32Net {
         readUdpTable(iph, AF_INET, isIpv6 = false, out = sockets)
         readUdpTable(iph, AF_INET6, isIpv6 = true, out = sockets)
         return sockets
+    }
+
+    /**
+     * In-process lookup of the PID owning an IPv4 TCP listening socket on [port],
+     * avoiding expensive `netstat.exe` subprocess spawning during router startup.
+     */
+    fun findTcpListeningPid(port: Int, loopbackOnly: Boolean = true): Long? {
+        if (port !in 1..65535) return null
+        val iph = IpHlpApiNet.INSTANCE ?: return null
+        val sizeRef = IntByReference(0)
+        val first = iph.GetExtendedTcpTable(null, sizeRef, false, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0)
+        if (first != ERROR_INSUFFICIENT_BUFFER && first != 0) return null
+        val bufSize = sizeRef.value.coerceAtLeast(4096)
+        val mem = Memory(bufSize.toLong())
+        if (iph.GetExtendedTcpTable(mem, sizeRef, false, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0) != 0) return null
+        val count = mem.getInt(0L).coerceAtLeast(0)
+        for (i in 0 until count) {
+            val base = 4L + i * 24L
+            if (base + 24L > bufSize) break
+            val state = mem.getInt(base)
+            if (state != 2 /* MIB_TCP_STATE_LISTEN */) continue
+            val localPort = ntohs(mem.getInt(base + 8L))
+            if (localPort != port) continue
+            val localRaw = mem.getInt(base + 4L)
+            if (!loopbackOnly || localRaw == 0x0100007F || localRaw == 0) {
+                return mem.getInt(base + 20L).toLong() and 0xFFFFFFFFL
+            }
+        }
+        return null
+    }
+
+    /**
+     * Terminates active non-loopback IPv4 TCP connections owned by [pid] using Win32
+     * `SetTcpEntry(MIB_TCP_STATE_DELETE_TCB)` without killing the process itself.
+     * Note: Windows `SetTcpEntry` only supports IPv4 TCB deletion; active IPv6 sockets
+     * are counted in [TcpTerminateResult.ipv6Skipped] for transparent reporting.
+     */
+    fun closeProcessTcpConnections(pid: Long): TcpTerminateResult {
+        val iph = IpHlpApiNet.INSTANCE ?: return TcpTerminateResult(0, 0, 0, lastError = -1)
+        val sizeRef = IntByReference(0)
+        val first = iph.GetExtendedTcpTable(null, sizeRef, false, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0)
+        var attempted = 0
+        var closed = 0
+        var lastErr: Int? = null
+        if (first == ERROR_INSUFFICIENT_BUFFER || first == 0) {
+            val bufSize = sizeRef.value.coerceAtLeast(4096)
+            val mem = Memory(bufSize.toLong())
+            if (iph.GetExtendedTcpTable(mem, sizeRef, false, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0) == 0) {
+                val count = mem.getInt(0L).coerceAtLeast(0)
+                val rowMem = Memory(20L)
+                for (i in 0 until count) {
+                    val base = 4L + i * 24L
+                    if (base + 24L > bufSize) break
+                    val rowPid = mem.getInt(base + 20L).toLong() and 0xFFFFFFFFL
+                    if (rowPid != pid) continue
+                    val state = mem.getInt(base)
+                    if (state == 1 /* CLOSED */ || state == 2 /* LISTEN */ || state == 12 /* DELETE_TCB */) continue
+                    val localRaw = mem.getInt(base + 4L)
+                    val remoteRaw = mem.getInt(base + 12L)
+                    val remotePort = ntohs(mem.getInt(base + 16L))
+                    if (remoteRaw == 0 || remotePort == 0) continue
+                    if (localRaw == 0x0100007F && remoteRaw == 0x0100007F) continue
+
+                    attempted++
+                    rowMem.setInt(0L, 12) // MIB_TCP_STATE_DELETE_TCB
+                    rowMem.setInt(4L, localRaw)
+                    rowMem.setInt(8L, mem.getInt(base + 8L))
+                    rowMem.setInt(12L, remoteRaw)
+                    rowMem.setInt(16L, mem.getInt(base + 16L))
+                    val rc = iph.SetTcpEntry(rowMem)
+                    if (rc == 0) {
+                        closed++
+                    } else {
+                        lastErr = rc
+                    }
+                }
+            }
+        }
+        val ipv6Active = ArrayList<WinSocketInfo>(16).also {
+            readTcpTable(iph, AF_INET6, isIpv6 = true, out = it)
+        }.count { it.pid == pid && !it.isLoopback && it.isEstablishedOrActive }
+        return TcpTerminateResult(attempted = attempted, closed = closed, ipv6Skipped = ipv6Active, lastError = lastErr)
     }
 
     fun queryInterfaceOctets(): WinInterfaceCounters? {
@@ -693,8 +783,10 @@ internal class WindowsEtwTrafficTracker {
         if (adv != null && sHandle != 0L) {
             runCatching { stopExistingSessionQuietly(adv) }
         }
-        runCatching { consumerThread?.interrupt() }
+        val t = consumerThread
         consumerThread = null
+        runCatching { t?.join(500) }
+        runCatching { t?.interrupt() }
         callbackRef = null
         loggerNameRef = null
     }

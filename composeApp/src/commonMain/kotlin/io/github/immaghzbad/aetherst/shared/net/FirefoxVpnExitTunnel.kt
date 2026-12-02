@@ -2100,8 +2100,8 @@ class FirefoxVpnExitTunnel(
         private const val FXA_SCOPE_VPN = "profile https://identity.mozilla.com/apps/vpn"
 
         private val FXA_CLIENT_IDS = listOf(
+            "5882386c6d801776", // Official Firefox VPN proxy / Desktop FxA FPN client ID (matches WebView)
             "e6eb0d1e856335fc", // Official Mozilla VPN client ID
-            "5882386c6d801776", // Official Firefox VPN proxy / Desktop FxA client ID
             "a2270f727f45f648"  // Firefox Private Network / Fenix
         )
 
@@ -2407,9 +2407,18 @@ class FirefoxVpnExitTunnel(
             val client = buildClient(socksHost, socksPort, timeoutSec = 15)
 
             val currentOAuth = oauthAccessToken
+            val currentSession = sessionTokenHex
             if (!currentOAuth.isNullOrBlank()) {
                 val jwt = runCatching { requestGuardianProxyPass(client, currentOAuth) }
-                    .onFailure { lastFailure = summarizeProxyPassFailure("Guardian ProxyPass", it) }
+                    .onFailure {
+                        lastFailure = summarizeProxyPassFailure("Guardian ProxyPass", it)
+                        if (!currentSession.isNullOrBlank()) {
+                            LogRepository.w(
+                                "[FirefoxVpn] Saved OAuth token failed ($lastFailure); refreshing via sessionToken across FxA clients...",
+                                "FirefoxVpn"
+                            )
+                        }
+                    }
                     .getOrNull()
                 if (!jwt.isNullOrBlank()) {
                     jwtClockPolicy.calibrateFromJwtIfDrifted(jwt)
@@ -2417,19 +2426,14 @@ class FirefoxVpnExitTunnel(
                 }
             }
 
-            val currentSession = sessionTokenHex
             if (!currentSession.isNullOrBlank()) {
-                val mintedOAuth = runCatching { exchangeSessionTokenForOAuth(client, currentSession) }
-                    .onFailure { lastFailure = summarizeProxyPassFailure("Firefox Account OAuth", it) }
-                    .getOrNull()
-                if (!mintedOAuth.isNullOrBlank()) {
-                    val jwt = runCatching { requestGuardianProxyPass(client, mintedOAuth) }
-                        .onFailure { lastFailure = summarizeProxyPassFailure("Guardian ProxyPass", it) }
-                        .getOrNull()
-                    if (!jwt.isNullOrBlank()) {
-                        jwtClockPolicy.calibrateFromJwtIfDrifted(jwt)
-                        return jwt
-                    }
+                val (_, mintedJwt, mintErr) = mintOAuthAndProxyPassForSession(client, currentSession)
+                if (!mintErr.isNullOrBlank()) {
+                    lastFailure = mintErr
+                }
+                if (!mintedJwt.isNullOrBlank()) {
+                    jwtClockPolicy.calibrateFromJwtIfDrifted(mintedJwt)
+                    return mintedJwt
                 }
             }
 
@@ -2440,6 +2444,42 @@ class FirefoxVpnExitTunnel(
             diagnosticSink?.invoke(diagnostic)
             LogRepository.e("[FirefoxVpn] ProxyPass acquisition failed: $diagnostic", "FirefoxVpn")
             return null
+        }
+
+        private data class SessionMintOutcome(
+            val oauthToken: String?,
+            val proxyPassJwt: String?,
+            val failureDiagnostic: String?
+        )
+
+        private fun mintOAuthAndProxyPassForSession(
+            client: OkHttpClient,
+            sessionTokenHex: String
+        ): SessionMintOutcome {
+            var firstOAuth: String? = null
+            var lastDiag: String? = null
+            for (clientId in FXA_CLIENT_IDS) {
+                val oauthResult = runCatching {
+                    exchangeSessionTokenForOAuth(client, sessionTokenHex, listOf(clientId))
+                }
+                val oauth = oauthResult.getOrNull()
+                if (oauth.isNullOrBlank()) {
+                    oauthResult.exceptionOrNull()?.let { err ->
+                        lastDiag = summarizeProxyPassFailure("Firefox Account OAuth", err)
+                    }
+                    continue
+                }
+                if (firstOAuth == null) firstOAuth = oauth
+                val jwtResult = runCatching { requestGuardianProxyPass(client, oauth) }
+                val jwt = jwtResult.getOrNull()
+                if (!jwt.isNullOrBlank()) {
+                    return SessionMintOutcome(oauthToken = oauth, proxyPassJwt = jwt, failureDiagnostic = null)
+                }
+                jwtResult.exceptionOrNull()?.let { err ->
+                    lastDiag = summarizeProxyPassFailure("Guardian ProxyPass", err)
+                }
+            }
+            return SessionMintOutcome(oauthToken = firstOAuth, proxyPassJwt = null, failureDiagnostic = lastDiag)
         }
 
         internal fun summarizeProxyPassFailure(stage: String, error: Throwable): String {
@@ -2459,12 +2499,21 @@ class FirefoxVpnExitTunnel(
                 it is java.net.SocketTimeoutException || it is java.net.UnknownHostException ||
                     it is java.net.ConnectException || it is javax.net.ssl.SSLException || it is java.io.IOException
             } ?: error
-            val reason = when (cause) {
-                is java.net.SocketTimeoutException -> "timed out"
-                is java.net.UnknownHostException -> "DNS lookup failed"
-                is java.net.ConnectException -> "connection could not be established"
-                is javax.net.ssl.SSLException -> "TLS certificate/handshake verification failed"
-                is java.io.IOException -> "network I/O failed"
+            val detailSuffix = cause.message
+                ?.takeIf { it.isNotBlank() && !it.contains("Bearer ", ignoreCase = true) && !it.contains("eyJ") }
+                ?.trim()
+                ?.take(72)
+                ?.let { " ($it)" }
+                .orEmpty()
+            val reason = when {
+                cause is java.net.SocketTimeoutException -> "timed out"
+                cause is java.net.UnknownHostException -> "DNS lookup failed"
+                cause is java.net.ConnectException -> "connection could not be established"
+                cause is javax.net.ssl.SSLException && isCertificateVerificationFailure(cause) ->
+                    "TLS certificate/handshake verification failed$detailSuffix"
+                cause is javax.net.ssl.SSLException ->
+                    "TLS handshake interrupted$detailSuffix"
+                cause is java.io.IOException -> "network I/O failed$detailSuffix"
                 else -> "request failed (" + cause.javaClass.simpleName + ")"
             }
             return "$stage $reason"
@@ -2526,14 +2575,18 @@ class FirefoxVpnExitTunnel(
                 val client = buildClient(socksHost, socksPort, timeoutSec = 15)
 
                 val sessHex = sessionTokenHex
-                if (oauthAccessToken.isNullOrBlank() && !sessHex.isNullOrBlank()) {
-                    oauthAccessToken = runCatching { exchangeSessionTokenForOAuth(client, sessHex) }.getOrNull()
+                var oauthTok = oauthAccessToken
+                var proxyPassJwt: String? = null
+                if (!oauthTok.isNullOrBlank()) {
+                    proxyPassJwt = runCatching { requestGuardianProxyPass(client, oauthTok) }.getOrNull()
                 }
-
-                val oauthTok = oauthAccessToken
-                val proxyPassJwt = if (!oauthTok.isNullOrBlank()) {
-                    runCatching { requestGuardianProxyPass(client, oauthTok) }.getOrNull()
-                } else null
+                if (proxyPassJwt.isNullOrBlank() && !sessHex.isNullOrBlank()) {
+                    val outcome = mintOAuthAndProxyPassForSession(client, sessHex)
+                    if (!outcome.oauthToken.isNullOrBlank()) {
+                        oauthTok = outcome.oauthToken
+                    }
+                    proxyPassJwt = outcome.proxyPassJwt
+                }
 
                 // Always preserve sessionTokenHex if available so FirefoxVpnExitTunnel.start() can mint/renew
                 // 10-minute Guardian ProxyPass JWTs through Aether Layer-1 on every Connect!
@@ -2593,8 +2646,9 @@ class FirefoxVpnExitTunnel(
                     }
                 }
 
-                val oauthToken = runCatching { exchangeSessionTokenForOAuth(client, sessionTokenHex) }.getOrNull()
-                val proxyPass = oauthToken?.let { runCatching { requestGuardianProxyPass(client, it) }.getOrNull() }
+                val mint = mintOAuthAndProxyPassForSession(client, sessionTokenHex)
+                val oauthToken = mint.oauthToken
+                val proxyPass = mint.proxyPassJwt
                 when {
                     !proxyPass.isNullOrBlank() -> "fxa:$sessionTokenHex:${oauthToken.orEmpty()}:$proxyPass"
                     !oauthToken.isNullOrBlank() -> "fxa:$sessionTokenHex:$oauthToken"
@@ -2684,8 +2738,9 @@ class FirefoxVpnExitTunnel(
                     )
                 }
 
-                val oauthToken = runCatching { exchangeSessionTokenForOAuth(client, sess) }.getOrNull()
-                val proxyPass = oauthToken?.let { runCatching { requestGuardianProxyPass(client, it) }.getOrNull() }
+                val mint = mintOAuthAndProxyPassForSession(client, sess)
+                val oauthToken = mint.oauthToken
+                val proxyPass = mint.proxyPassJwt
                 when {
                     !proxyPass.isNullOrBlank() -> "fxa:$sess:${oauthToken.orEmpty()}:$proxyPass"
                     !oauthToken.isNullOrBlank() -> "fxa:$sess:$oauthToken"
@@ -2700,7 +2755,11 @@ class FirefoxVpnExitTunnel(
          *     across both `oauth.accounts.firefox.com` and `api.accounts.firefox.com` with Hawk + payload hash.
          *  2. Direct Hawk-signed `POST /v1/oauth/token` fallback on `oauth.accounts.firefox.com` and `api.accounts.firefox.com`.
          */
-        private fun exchangeSessionTokenForOAuth(client: OkHttpClient, sessionTokenHex: String): String {
+        private fun exchangeSessionTokenForOAuth(
+            client: OkHttpClient,
+            sessionTokenHex: String,
+            clientIds: List<String> = FXA_CLIENT_IDS
+        ): String {
             val mediaJson = "application/json; charset=utf-8".toMediaType()
             var lastErr = "OAuth exchange failed"
             val hosts = listOf(
@@ -2709,7 +2768,7 @@ class FirefoxVpnExitTunnel(
             )
 
             // Flow A: PKCE Authorization Code Grant
-            for (clientId in FXA_CLIENT_IDS) {
+            for (clientId in clientIds) {
                 val verifierBytes = ByteArray(32).also { SecureRandom().nextBytes(it) }
                 val codeVerifier = FirefoxBase64.encodeUrlNoPadding(verifierBytes)
                 val challengeBytes = MessageDigest.getInstance("SHA-256").digest(codeVerifier.toByteArray(Charsets.UTF_8))
@@ -2789,7 +2848,7 @@ class FirefoxVpnExitTunnel(
             }
 
             // Flow B: Direct Hawk-signed POST /v1/oauth/token with payload hash + FxA errno=111 serverTime retry
-            for (clientId in FXA_CLIENT_IDS) {
+            for (clientId in clientIds) {
                 val payloads = listOf(
                     """{"client_id":"$clientId","grant_type":"fxa-credentials","scope":"$FXA_SCOPE_VPN","access_type":"offline","ttl":3600}""",
                     """{"client_id":"$clientId","scope":"$FXA_SCOPE_VPN","ttl":3600}"""
@@ -2941,8 +3000,9 @@ class FirefoxVpnExitTunnel(
                 }
 
                 val client = buildClient(socksHost, socksPort, timeoutSec = 15)
-                if (oauthAccessToken.isNullOrBlank() && !sessionTokenHex.isNullOrBlank()) {
-                    oauthAccessToken = exchangeSessionTokenForOAuth(client, sessionTokenHex!!)
+                val sess = sessionTokenHex
+                if (oauthAccessToken.isNullOrBlank() && !sess.isNullOrBlank()) {
+                    oauthAccessToken = exchangeSessionTokenForOAuth(client, sess)
                 }
                 val oauth = oauthAccessToken?.takeIf { it.isNotBlank() }
                     ?: throw IllegalArgumentException(
@@ -2950,11 +3010,21 @@ class FirefoxVpnExitTunnel(
                     )
 
                 var quotaSnapshot: FirefoxAccountUsage? = null
-                val tokenFailure = runCatching {
-                    requestGuardianProxyPass(client, oauth) { quotaSnapshot = it }
+                var activeOAuth = oauth
+                var tokenFailure = runCatching {
+                    requestGuardianProxyPass(client, activeOAuth) { quotaSnapshot = it }
                 }.exceptionOrNull()
+                if (tokenFailure != null && !sess.isNullOrBlank()) {
+                    val retryOutcome = mintOAuthAndProxyPassForSession(client, sess)
+                    if (!retryOutcome.oauthToken.isNullOrBlank() && !retryOutcome.proxyPassJwt.isNullOrBlank()) {
+                        activeOAuth = retryOutcome.oauthToken
+                        tokenFailure = runCatching {
+                            requestGuardianProxyPass(client, activeOAuth) { quotaSnapshot = it }
+                        }.exceptionOrNull()
+                    }
+                }
                 val accountStatus = runCatching {
-                    requestGuardianAccountStatus(client, oauth)
+                    requestGuardianAccountStatus(client, activeOAuth)
                 }.getOrNull()
 
                 if (quotaSnapshot == null && accountStatus == null) {
@@ -2979,8 +3049,8 @@ class FirefoxVpnExitTunnel(
 
         internal fun shouldRetryGuardianTransportFailure(error: Throwable?, attempt: Int): Boolean {
             if (attempt !in 1 until 3 || error == null) return false
+            if (isCertificateVerificationFailure(error)) return false
             val causes = generateSequence(error) { it.cause }.toList()
-            if (causes.any { it is javax.net.ssl.SSLException }) return false
             return causes.any { it is java.io.IOException }
         }
 
@@ -3038,7 +3108,20 @@ class FirefoxVpnExitTunnel(
                             obj["token"]?.jsonPrimitive?.content
                                 ?: obj["proxypass"]?.jsonPrimitive?.content
                                 ?: obj["proxy_pass"]?.jsonPrimitive?.content
-                        } else null
+                        } else {
+                            val errSummary = runCatching {
+                                val errObj = jsonParser.parseToJsonElement(responseBody).jsonObject
+                                listOfNotNull(
+                                    errObj["errno"]?.jsonPrimitive?.content?.let { "errno=$it" },
+                                    errObj["code"]?.jsonPrimitive?.content?.let { "code=$it" },
+                                    errObj["error"]?.jsonPrimitive?.content?.take(48)?.let { "error=$it" }
+                                ).joinToString(", ")
+                            }.getOrNull().orEmpty()
+                            if (errSummary.isNotBlank()) {
+                                LogRepository.w("[FirefoxVpn] Guardian HTTP ${resp.code} detail ($errSummary)", "FirefoxVpn")
+                            }
+                            null
+                        }
                     }
                 }.onFailure { lastTransportFailure = it }.getOrNull()
 
@@ -3159,9 +3242,18 @@ class FirefoxVpnExitTunnel(
             val builder = io.github.immaghzbad.aetherst.shared.core.NetworkClient.instance.newBuilder()
                 .followRedirects(true)
                 .followSslRedirects(true)
+                .retryOnConnectionFailure(true)
+                .connectionPool(okhttp3.ConnectionPool(2, 15, TimeUnit.SECONDS))
                 .connectTimeout(timeoutSec, TimeUnit.SECONDS)
                 .readTimeout(timeoutSec, TimeUnit.SECONDS)
                 .writeTimeout(timeoutSec, TimeUnit.SECONDS)
+
+            runCatching {
+                val platformTm = createFirefoxPlatformTrustManager()
+                val sslCtx = javax.net.ssl.SSLContext.getInstance("TLS")
+                sslCtx.init(null, arrayOf<javax.net.ssl.TrustManager>(platformTm), SecureRandom())
+                builder.sslSocketFactory(sslCtx.socketFactory, platformTm)
+            }
 
             val socksListening = runCatching {
                 Socket().use { it.connect(InetSocketAddress(socksHost, socksPort), 300); true }
@@ -3171,10 +3263,14 @@ class FirefoxVpnExitTunnel(
                 // CRITICAL FOR IRAN ISPs: Do NOT use Proxy.Type.SOCKS with OkHttp's default Dns.SYSTEM!
                 // Dns.SYSTEM calls Android's local ISP DNS (before VPN TUN is established), which times out
                 // or returns poisoned 10.10.34.35 for vpn.mozilla.org and accounts.firefox.com.
-                // Instead, return a placeholder InetAddress preserving the hostname and dial via ATYP=0x03!
+                // Return a deterministic unique synthetic IPv4 per hostname so OkHttp's ConnectionPool does
+                // not coalesce unrelated TLS hosts, while preserving hostname inside InetAddress for ATYP=0x03.
                 builder.dns(object : okhttp3.Dns {
                     override fun lookup(hostname: String): List<InetAddress> {
-                        return listOf(InetAddress.getByAddress(hostname, byteArrayOf(1, 1, 1, 1)))
+                        val h = hostname.lowercase().hashCode()
+                        val b3 = ((h ushr 8) and 0xFF).toByte()
+                        val b4 = (((h and 0xFF) or 1) and 0xFE).coerceAtLeast(2).toByte()
+                        return listOf(InetAddress.getByAddress(hostname, byteArrayOf(198.toByte(), 18, b3, b4)))
                     }
                 })
                 builder.socketFactory(Socks5RemoteDnsSocketFactory(socksHost, socksPort))

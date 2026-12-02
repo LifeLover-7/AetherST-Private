@@ -7,14 +7,20 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -36,6 +42,7 @@ import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.HelpOutline
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Security
@@ -161,34 +168,43 @@ fun NetworkMonitorScreen(
         }
     }
 
+    val statusBarTopPadding = if (isDesktop) 0.dp else WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+    val navBarBottomPadding = if (isDesktop) 0.dp else WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(AppPalette.surfaceSunken)
+            .background(appColors().surfaceSunken)
+            .padding(top = statusBarTopPadding)
     ) {
         // Header bar
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 12.dp),
+                .padding(horizontal = 10.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            IconButton(onClick = onBack) {
+            IconButton(
+                onClick = onBack,
+                modifier = Modifier.size(36.dp)
+            ) {
                 Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null, tint = Color.White)
             }
+            Spacer(modifier = Modifier.width(4.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = strings.NETMON_TITLE,
                     color = Color.White,
                     fontWeight = FontWeight.Bold,
-                    fontSize = 18.sp,
-                    maxLines = 1,
+                    fontSize = 16.sp,
+                    lineHeight = 20.sp,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
                     text = strings.NETMON_SUBTITLE,
                     color = AppPalette.textSecondary,
-                    fontSize = 12.sp,
+                    fontSize = 11.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -196,7 +212,7 @@ fun NetworkMonitorScreen(
             Spacer(modifier = Modifier.width(6.dp))
             Surface(
                 shape = RoundedCornerShape(50),
-                color = if (snapshot.isMonitoring) AppPalette.statusConnected.copy(alpha = 0.18f) else AppPalette.groupBg,
+                color = if (snapshot.isMonitoring) AppPalette.statusConnected.copy(alpha = 0.18f) else appColors().surfaceRaised,
                 modifier = Modifier.clickable {
                     if (snapshot.isMonitoring) monitor.stopMonitoring() else monitor.startMonitoring()
                 }
@@ -220,17 +236,23 @@ fun NetworkMonitorScreen(
                     )
                 }
             }
-            IconButton(onClick = { monitor.refreshNow() }) {
-                Icon(Icons.Default.Refresh, contentDescription = strings.NETMON_REFRESH, tint = AppPalette.textSecondary)
+            IconButton(
+                onClick = { monitor.refreshNow() },
+                modifier = Modifier.size(36.dp)
+            ) {
+                Icon(Icons.Default.Refresh, contentDescription = strings.NETMON_REFRESH, tint = AppPalette.textSecondary, modifier = Modifier.size(20.dp))
             }
-            IconButton(onClick = { monitor.resetSessionCounters() }) {
-                Icon(Icons.Default.DeleteSweep, contentDescription = strings.NETMON_RESET_SESSION, tint = AppPalette.textSecondary)
+            IconButton(
+                onClick = { monitor.resetSessionCounters() },
+                modifier = Modifier.size(36.dp)
+            ) {
+                Icon(Icons.Default.DeleteSweep, contentDescription = strings.NETMON_RESET_SESSION, tint = AppPalette.textSecondary, modifier = Modifier.size(20.dp))
             }
         }
 
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(start = 14.dp, end = 14.dp, bottom = bottomContentPadding + 20.dp),
+            contentPadding = PaddingValues(start = 14.dp, end = 14.dp, bottom = bottomContentPadding + navBarBottomPadding + 20.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             item(key = "summary") {
@@ -239,6 +261,7 @@ fun NetworkMonitorScreen(
                     topConsumers = topConsumers,
                     strings = strings,
                     blockedCount = blockedCount,
+                    onSelectEntry = { id -> selectedEntryId = id },
                     onRestoreAllBlocks = {
                         scope.launch { handleControlResult(monitor.restoreAllBlocks()) }
                     },
@@ -315,6 +338,11 @@ fun NetworkMonitorScreen(
                 selectedEntryId = null
                 entryPendingKill = entry
             },
+            onForceDisconnect = {
+                scope.launch {
+                    handleControlResult(monitor.forceStopConnections(entry))
+                }
+            },
             onToggleBlock = { block ->
                 scope.launch {
                     handleControlResult(monitor.setAppNetworkBlocked(entry, block))
@@ -350,12 +378,14 @@ fun NetworkMonitorScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SummaryDashboardCard(
     snapshot: NetworkActivitySnapshot,
     topConsumers: List<NetworkActivityEntry>,
     strings: AppStrings,
     blockedCount: Int,
+    onSelectEntry: (String) -> Unit,
     onRestoreAllBlocks: () -> Unit,
     onToggleDoLimit: (Boolean) -> Unit
 ) {
@@ -391,43 +421,71 @@ private fun SummaryDashboardCard(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(10.dp))
-                        .background(AppPalette.groupBg.copy(alpha = 0.55f))
+                        .background(appColors().surfaceSunken.copy(alpha = 0.72f))
+                        .border(1.dp, appColors().divider, RoundedCornerShape(10.dp))
                         .padding(horizontal = 10.dp, vertical = 7.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(strings.NETMON_PHYSICAL_NIC, color = AppPalette.textSecondary, fontSize = 11.sp)
                     Text(
-                        text = "\u2193 ${SpeedTestRepository.formatBytesPerSecond((snapshot.physicalInterfaceDownloadBps ?: 0L).toDouble())}   \u2191 ${SpeedTestRepository.formatBytesPerSecond((snapshot.physicalInterfaceUploadBps ?: 0L).toDouble())}",
-                        color = Color.White,
+                        text = strings.NETMON_PHYSICAL_NIC,
+                        color = appColors().textPrimary.copy(alpha = 0.85f),
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Medium
+                    )
+                    Text(
+                        text = "\u2193 ${SpeedTestRepository.formatBytesPerSecond((snapshot.physicalInterfaceDownloadBps ?: 0L).toDouble())}   \u2191 ${SpeedTestRepository.formatBytesPerSecond((snapshot.physicalInterfaceUploadBps ?: 0L).toDouble())}",
+                        color = appColors().textPrimary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold
                     )
                 }
             }
 
             Text(
                 text = strings.NETMON_VPN_NO_DOUBLE_COUNT_NOTE,
-                color = AppPalette.textSecondary,
+                color = appColors().textSecondary,
                 fontSize = 11.sp,
                 lineHeight = 15.sp
             )
 
             if (topConsumers.isNotEmpty()) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                val nameCounts = topConsumers.groupingBy { it.displayName }.eachCount()
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    itemVerticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("${strings.NETMON_TOP_CONSUMERS}:", color = AppPalette.textSecondary, fontSize = 11.sp)
+                    Text(
+                        text = "${strings.NETMON_TOP_CONSUMERS}:",
+                        color = appColors().textSecondary,
+                        fontSize = 11.sp,
+                        modifier = Modifier.padding(end = 2.dp)
+                    )
                     for (item in topConsumers) {
-                        Surface(shape = RoundedCornerShape(8.dp), color = AppPalette.groupBg) {
+                        val hasDuplicateName = (nameCounts[item.displayName] ?: 0) > 1
+                        val pidTag = when {
+                            !hasDuplicateName -> ""
+                            item.pid != null -> " #${item.pid}"
+                            item.uid != null -> " UID ${item.uid}"
+                            else -> ""
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = appColors().surfaceSunken.copy(alpha = 0.72f),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .border(1.dp, appColors().divider, RoundedCornerShape(8.dp))
+                                .clickable { onSelectEntry(item.id) }
+                        ) {
                             Text(
-                                text = "${item.displayName} (${SpeedTestRepository.formatBytes(item.sessionTotalBytes)})",
-                                color = Color.White,
+                                text = "${item.displayName}$pidTag (${SpeedTestRepository.formatBytes(item.sessionTotalBytes)})",
+                                color = appColors().textPrimary,
                                 fontSize = 11.sp,
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                                maxLines = 1
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
@@ -605,19 +663,21 @@ private fun FilterAndSearchBar(
             NetworkCategoryFilter.UNATTRIBUTED to strings.NETMON_FILTER_UNATTRIBUTED,
             NetworkCategoryFilter.BLOCKED_ONLY to strings.NETMON_FILTER_BLOCKED
         )
-        Row(
-            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        @OptIn(ExperimentalLayoutApi::class)
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             for ((filter, label) in filters) {
                 FilterChip(
                     selected = categoryFilter == filter,
                     onClick = { onCategoryChange(filter) },
-                    label = { Text(label, fontSize = 11.sp) },
+                    label = { Text(label, fontSize = 11.sp, maxLines = 1) },
                     colors = FilterChipDefaults.filterChipColors(
                         selectedContainerColor = AppPalette.accent.copy(alpha = 0.22f),
-                        selectedLabelColor = Color.White,
-                        labelColor = AppPalette.textSecondary
+                        selectedLabelColor = appColors().textPrimary,
+                        labelColor = appColors().textSecondary
                     )
                 )
             }
@@ -629,19 +689,21 @@ private fun FilterAndSearchBar(
             NetworkMonitorSortBy.UPLOAD_RATE to strings.NETMON_SORT_UPLOAD,
             NetworkMonitorSortBy.SESSION_TOTAL to strings.NETMON_SORT_SESSION
         )
-        Row(
-            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        @OptIn(ExperimentalLayoutApi::class)
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             for ((sort, label) in sorts) {
                 FilterChip(
                     selected = sortBy == sort,
                     onClick = { onSortChange(sort) },
-                    label = { Text(label, fontSize = 11.sp) },
+                    label = { Text(label, fontSize = 11.sp, maxLines = 1) },
                     colors = FilterChipDefaults.filterChipColors(
                         selectedContainerColor = AppPalette.statusConnected.copy(alpha = 0.2f),
-                        selectedLabelColor = Color.White,
-                        labelColor = AppPalette.textSecondary
+                        selectedLabelColor = appColors().textPrimary,
+                        labelColor = appColors().textSecondary
                     )
                 )
             }
@@ -805,6 +867,7 @@ private fun EntryDetailDialog(
     strings: AppStrings,
     onDismiss: () -> Unit,
     onRequestEndProcess: () -> Unit,
+    onForceDisconnect: () -> Unit,
     onToggleBlock: (Boolean) -> Unit,
     onOpenSettingsOrFolder: () -> Unit,
     onToggleDoLimit: (Boolean) -> Unit,
@@ -911,6 +974,15 @@ private fun EntryDetailDialog(
 
                     if (!entry.isProtectedFromKill && entry.isRunning && entry.pid != null) {
                         OutlinedButton(
+                            onClick = onForceDisconnect,
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = AppPalette.statusScanning)
+                        ) {
+                            Icon(Icons.Default.PowerSettingsNew, null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(strings.NETMON_ACTION_DISCONNECT_CONNS)
+                        }
+                        OutlinedButton(
                             onClick = onRequestEndProcess,
                             modifier = Modifier.fillMaxWidth(),
                             colors = ButtonDefaults.outlinedButtonColors(contentColor = AppPalette.statusError)
@@ -940,6 +1012,17 @@ private fun EntryDetailDialog(
                             Text(strings.NETMON_ACTION_APP_SETTINGS)
                         }
                         if (entry.category == NetworkConsumerCategory.USER_APP) {
+                            if (entry.uid != null) {
+                                OutlinedButton(
+                                    onClick = onForceDisconnect,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = AppPalette.statusScanning)
+                                ) {
+                                    Icon(Icons.Default.PowerSettingsNew, null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(strings.NETMON_ACTION_DISCONNECT_CONNS)
+                                }
+                            }
                             Button(
                                 onClick = { onToggleBlock(!entry.isNetworkBlocked) },
                                 modifier = Modifier.fillMaxWidth(),

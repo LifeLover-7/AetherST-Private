@@ -287,7 +287,14 @@ actual object ConnectionController {
                 }
             }
 
-            baseTx = 0L
+            val singBoxPrepareDeferred = scope.async(Dispatchers.IO) {
+                io.github.immaghzbad.aetherst.shared.core.getBinaryManager(context).prepareBinary("sing-box")
+            }
+            val bypassPrecomputeDeferred = if (effectiveConfig.connectionMode == ConnectionMode.TUNNEL) {
+                scope.async(Dispatchers.IO) { computeBypassExesLocked(effectiveConfig, coreExesForSecurity) }
+            } else {
+                null
+            }
             baseRx = 0L
             lastTrafficFetchMs = 0L
             lastWintunPair = Pair(0L, 0L)
@@ -544,7 +551,7 @@ actual object ConnectionController {
             ensureAttemptActive(attemptId)
 
             activeUpstreamPort = effectiveUpstreamPort
-            val singBoxBin = io.github.immaghzbad.aetherst.shared.core.getBinaryManager(context).prepareBinary("sing-box")
+            val singBoxBin = singBoxPrepareDeferred.await()
             val routerStarted = DesktopRoutingManager.start(
                 singBoxPath = singBoxBin,
                 dataDir = workDir,
@@ -565,7 +572,8 @@ actual object ConnectionController {
 
             if (effectiveConfig.connectionMode == ConnectionMode.TUNNEL) {
                 _status.value = ConnectionStatus.VALIDATING
-                startTunnelMode(effectiveConfig, configuredUserSocks, coreExesForSecurity)
+                val precomputedBypass = bypassPrecomputeDeferred?.await()
+                startTunnelMode(effectiveConfig, configuredUserSocks, coreExesForSecurity, precomputedBypass)
                 ensureAttemptActive(attemptId)
                 _status.value = ConnectionStatus.TUN_ACTIVE
                 LogRepository.i("[Controller] Stage 4/5: Wintun TUN routes & DNS active", "Controller")
@@ -578,7 +586,14 @@ actual object ConnectionController {
             }
 
             ensureAttemptActive(attemptId)
-            val e2eOk = verifyEndToEndConnectivity("127.0.0.1", configuredUserSocks, timeoutMs = 6000L)
+            val isTunnelMode = effectiveConfig.connectionMode == ConnectionMode.TUNNEL
+            val (e2eOk, tunDataplaneOk) = coroutineScope {
+                val e2eDef = async { verifyEndToEndConnectivity("127.0.0.1", configuredUserSocks, timeoutMs = 6000L) }
+                val tunDef = async {
+                    if (isTunnelMode) verifyTunDataplaneConnectivity(timeoutMs = 2400L) else true
+                }
+                e2eDef.await() to tunDef.await()
+            }
             if (!e2eOk) {
                 val componentHint = when {
                     isPsiphonActive && !PsiphonController.isConnected() -> "Psiphon tunnel count dropped to 0"
@@ -590,11 +605,8 @@ actual object ConnectionController {
             }
             LogRepository.i("[Controller] Stage 5/5: Proxy-path end-to-end traffic verified through 127.0.0.1:$configuredUserSocks", "Controller")
 
-            // A SOCKS probe only validates the proxy chain. In TUN mode, also issue a
-            // direct (NO_PROXY) request from the app process so Windows routing must
-            // carry ordinary OS traffic through Wintun/HEV rather than the local SOCKS port.
-            if (effectiveConfig.connectionMode == ConnectionMode.TUNNEL) {
-                if (!verifyTunDataplaneConnectivity(timeoutMs = 1800L)) {
+            if (isTunnelMode) {
+                if (!tunDataplaneOk) {
                     throw IllegalStateException("Wintun is active and the proxy chain is reachable, but direct OS-routed HTTPS traffic did not pass through the TUN data plane")
                 }
                 LogRepository.i("[Controller] Stage 5/5: Direct OS-routed TUN data-plane traffic verified", "Controller")
@@ -662,6 +674,13 @@ actual object ConnectionController {
                     currentRunnerStatus == ConnectionStatus.SOCKS_READY
                 val allowEarlyNoDataCheck = attemptConfig.noDataCheck && i > 15 && !isNestedHop
                 if ((runnerReportsReady || allowEarlyNoDataCheck) && probePort("127.0.0.1", internalCoreSocks)) {
+                    if (currentRunnerStatus == ConnectionStatus.RUNNING && !isNestedHop && !attemptConfig.noDataCheck) {
+                        LogRepository.i(
+                            "[Controller] Layer-1 SOCKS5 ready (aether validated WireGuard data-plane on port=$internalCoreSocks)",
+                            "Controller"
+                        )
+                        return true
+                    }
                     val nowElapsedMs = System.nanoTime() / 1_000_000L
                     if (nowElapsedMs - lastLayer1EgressProbeAtMs >= 1_500L) {
                         lastLayer1EgressProbeAtMs = nowElapsedMs
@@ -1453,7 +1472,8 @@ actual object ConnectionController {
         private suspend fun startTunnelMode(
             config: AetherConfig,
             targetPort: Int,
-            precomputedCoreExes: Set<String> = emptySet()
+            precomputedCoreExes: Set<String> = emptySet(),
+            precomputedBypassExes: Set<String>? = null
         ) {
             if (tunnelModeStarted) return
             tunnelModeStarted = true
@@ -1496,7 +1516,7 @@ actual object ConnectionController {
                 if (config.wgPeer.isNotBlank()) add(config.wgPeer)
             }
 
-            val effectiveBypassExes = computeBypassExesLocked(config, coreExes)
+            val effectiveBypassExes = precomputedBypassExes ?: computeBypassExesLocked(config, coreExes)
 
             val started = withContext(Dispatchers.IO) {
                 TunHelper.start(

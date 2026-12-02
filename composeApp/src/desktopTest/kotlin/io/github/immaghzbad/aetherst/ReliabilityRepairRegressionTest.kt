@@ -395,12 +395,45 @@ class ReliabilityRepairRegressionTest {
         assertTrue(
             FirefoxVpnExitTunnel.shouldRetryGuardianTransportFailure(java.net.SocketTimeoutException(), 1)
         )
+        assertTrue(
+            FirefoxVpnExitTunnel.shouldRetryGuardianTransportFailure(
+                javax.net.ssl.SSLHandshakeException("Remote host terminated the handshake"),
+                1
+            )
+        )
         assertFalse(
             FirefoxVpnExitTunnel.shouldRetryGuardianTransportFailure(javax.net.ssl.SSLException("certificate"), 1)
         )
         assertFalse(
+            FirefoxVpnExitTunnel.shouldRetryGuardianTransportFailure(
+                java.security.cert.CertificateException("unable to find valid certification path"),
+                1
+            )
+        )
+        assertFalse(
             FirefoxVpnExitTunnel.shouldRetryGuardianTransportFailure(java.net.SocketTimeoutException(), 3)
         )
+    }
+
+    @Test
+    fun firefoxPlatformTrustManagerAndTlsErrorClassifierDistinguishCertVsTransportDrops() {
+        val tm = io.github.immaghzbad.aetherst.shared.net.createFirefoxPlatformTrustManager()
+        assertTrue("Expected trusted root CAs from JVM/OS store", tm.acceptedIssuers.isNotEmpty())
+        assertFalse(
+            io.github.immaghzbad.aetherst.shared.net.isCertificateVerificationFailure(
+                javax.net.ssl.SSLHandshakeException("Remote host terminated the handshake")
+            )
+        )
+        assertTrue(
+            io.github.immaghzbad.aetherst.shared.net.isCertificateVerificationFailure(
+                javax.net.ssl.SSLPeerUnverifiedException("Hostname mismatch")
+            )
+        )
+        val dropSummary = FirefoxVpnExitTunnel.summarizeProxyPassFailure(
+            "Guardian ProxyPass",
+            javax.net.ssl.SSLHandshakeException("Remote host terminated the handshake")
+        )
+        assertTrue("Transient TLS drop should report interruption rather than cert error: $dropSummary", dropSummary.contains("interrupted"))
     }
 
     @Test
@@ -580,6 +613,12 @@ class ReliabilityRepairRegressionTest {
         assertTrue(LayeredHealthMonitor.shouldPublishTrafficSnapshot(100L to 200L, 100L to 200L, false))
         assertFalse(LayeredHealthMonitor.shouldPublishTrafficSnapshot(100L to 200L, 100L to 200L, true))
         assertTrue(LayeredHealthMonitor.shouldPublishTrafficSnapshot(100L to 200L, 150L to 240L, true))
+
+        // Screen off or Doze mode must suspend stats polling cleanly (null interval)
+        assertEquals(null, LayeredHealthMonitor.computeDozeAwareStatsIntervalMs(isInteractive = false, isDeviceIdleMode = false, consecutiveIdleSamples = 0))
+        assertEquals(null, LayeredHealthMonitor.computeDozeAwareStatsIntervalMs(isInteractive = true, isDeviceIdleMode = true, consecutiveIdleSamples = 0))
+        assertEquals(3_000L, LayeredHealthMonitor.computeDozeAwareStatsIntervalMs(isInteractive = true, isDeviceIdleMode = false, consecutiveIdleSamples = 0))
+        assertEquals(12_000L, LayeredHealthMonitor.computeDozeAwareStatsIntervalMs(isInteractive = true, isDeviceIdleMode = false, consecutiveIdleSamples = 4))
     }
 
     @Test

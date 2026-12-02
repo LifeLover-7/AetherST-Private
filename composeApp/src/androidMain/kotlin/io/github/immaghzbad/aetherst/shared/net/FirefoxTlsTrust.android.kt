@@ -12,7 +12,7 @@ import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509ExtendedTrustManager
 import javax.net.ssl.X509TrustManager
 
-internal actual fun createFirefoxEdgeTrustManagers(expectedHost: String): Array<TrustManager> {
+private fun buildAndroidTrustManager(expectedHost: String?): X509ExtendedTrustManager {
     val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
     tmf.init(null as KeyStore?)
     val delegate = tmf.trustManagers.filterIsInstance<X509TrustManager>().firstOrNull()
@@ -20,7 +20,7 @@ internal actual fun createFirefoxEdgeTrustManagers(expectedHost: String): Array<
     val extensions = X509TrustManagerExtensions(delegate)
     val extendedDelegate = delegate as? X509ExtendedTrustManager
 
-    val trustManager = object : X509ExtendedTrustManager() {
+    return object : X509ExtendedTrustManager() {
         private fun verifyServerChainWithHost(chain: Array<out X509Certificate>?, authType: String?, host: String) {
             if (chain.isNullOrEmpty() || authType.isNullOrBlank()) {
                 throw CertificateException("Missing certificate chain or authType for TLS verification")
@@ -39,8 +39,13 @@ internal actual fun createFirefoxEdgeTrustManagers(expectedHost: String): Array<
             val sslSocket = socket as? SSLSocket
                 ?: throw CertificateException("Hostname-aware TLS verification requires SSLSocket")
             val session = sslSocket.handshakeSession ?: sslSocket.session
-            val host = resolveVerifiedSessionHost(session, expectedHost)
-                ?: throw CertificateException("Missing or mismatched TLS handshake hostname on Socket (expected=$expectedHost)")
+            val host = if (expectedHost != null) {
+                resolveVerifiedSessionHost(session, expectedHost)
+                    ?: throw CertificateException("Missing or mismatched TLS handshake hostname on Socket (expected=$expectedHost)")
+            } else {
+                session?.peerHost?.takeIf { it.isNotBlank() }
+                    ?: throw CertificateException("Missing TLS peerHost on Socket")
+            }
             verifyServerChainWithHost(chain, authType, host)
         }
 
@@ -48,13 +53,31 @@ internal actual fun createFirefoxEdgeTrustManagers(expectedHost: String): Array<
             val sslEngine = engine
                 ?: throw CertificateException("Hostname-aware TLS verification requires SSLEngine")
             val session = sslEngine.handshakeSession ?: sslEngine.session
-            val host = resolveVerifiedSessionHost(session, expectedHost)
-                ?: throw CertificateException("Missing or mismatched TLS handshake hostname on SSLEngine (expected=$expectedHost)")
+            val host = if (expectedHost != null) {
+                resolveVerifiedSessionHost(session, expectedHost)
+                    ?: throw CertificateException("Missing or mismatched TLS handshake hostname on SSLEngine (expected=$expectedHost)")
+            } else {
+                session?.peerHost?.takeIf { it.isNotBlank() }
+                    ?: throw CertificateException("Missing TLS peerHost on SSLEngine")
+            }
             verifyServerChainWithHost(chain, authType, host)
         }
 
         override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
-            throw CertificateException("Hostname-aware TLS verification required; 2-argument checkServerTrusted is disallowed")
+            if (expectedHost != null) {
+                throw CertificateException("Hostname-aware TLS verification required; 2-argument checkServerTrusted is disallowed")
+            }
+            if (chain.isNullOrEmpty() || authType.isNullOrBlank()) {
+                throw CertificateException("Missing certificate chain or authType for TLS verification")
+            }
+            verifyServerChainWithE46Bridge(
+                chain = chain,
+                authType = authType,
+                host = "https-client",
+                platformLabel = "Android system CA"
+            ) { candidateChain ->
+                delegate.checkServerTrusted(candidateChain, authType)
+            }
         }
 
         override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?, socket: Socket?) {
@@ -79,5 +102,10 @@ internal actual fun createFirefoxEdgeTrustManagers(expectedHost: String): Array<
 
         override fun getAcceptedIssuers(): Array<X509Certificate> = delegate.acceptedIssuers
     }
-    return arrayOf(trustManager)
 }
+
+internal actual fun createFirefoxPlatformTrustManager(): X509ExtendedTrustManager =
+    buildAndroidTrustManager(expectedHost = null)
+
+internal actual fun createFirefoxEdgeTrustManagers(expectedHost: String): Array<TrustManager> =
+    arrayOf(buildAndroidTrustManager(expectedHost = expectedHost))

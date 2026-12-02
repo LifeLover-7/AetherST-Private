@@ -225,30 +225,71 @@ object DesktopKillSwitch {
             |Move-Item -Path ${'$'}tmpStatePath -Destination ${'$'}statePath -Force
             |
             |try {
-            |  Get-NetFirewallRule -DisplayName '${RULE_PREFIX}*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
-            |  New-NetFirewallRule -DisplayName '${RULE_PREFIX}Allow_Loopback4' -Direction Outbound -Action Allow -Profile Any -RemoteAddress '127.0.0.0/8' -ErrorAction Stop | Out-Null
-            |  New-NetFirewallRule -DisplayName '${RULE_PREFIX}Allow_Loopback6' -Direction Outbound -Action Allow -Profile Any -RemoteAddress '::1/128' -ErrorAction Stop | Out-Null
-            |  New-NetFirewallRule -DisplayName '${RULE_PREFIX}Allow_LAN4' -Direction Outbound -Action Allow -Profile Any -RemoteAddress @('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16','169.254.0.0/16') -ErrorAction Stop | Out-Null
-            |  New-NetFirewallRule -DisplayName '${RULE_PREFIX}Allow_LAN6' -Direction Outbound -Action Allow -Profile Any -RemoteAddress @('fe80::/10','fc00::/7') -ErrorAction SilentlyContinue | Out-Null
-            |  New-NetFirewallRule -DisplayName '${RULE_PREFIX}Allow_DHCP' -Direction Outbound -Action Allow -Profile Any -Protocol UDP -LocalPort 68 -RemotePort 67 -ErrorAction Stop | Out-Null
-            |
-            |  if ('$modeStr' -eq 'TUNNEL') {
-            |    if (Get-NetAdapter -Name '$safeTun' -ErrorAction SilentlyContinue) {
-            |      New-NetFirewallRule -DisplayName '${RULE_PREFIX}Allow_TUN' -Direction Outbound -Action Allow -Profile Any -InterfaceAlias '$safeTun' -ErrorAction Stop | Out-Null
+            |  ${'$'}comOk = ${'$'}false
+            |  try {
+            |    ${'$'}fw = New-Object -ComObject HNetCfg.FwPolicy2
+            |    ${'$'}toRemove = @()
+            |    foreach (${'$'}rule in ${'$'}fw.Rules) {
+            |      if (${'$'}rule.Name -and ${'$'}rule.Name.StartsWith('${RULE_PREFIX}')) { ${'$'}toRemove += ${'$'}rule.Name }
             |    }
-            |  }
-            |
-            |  ${'$'}cores = @($coreEntries)
-            |  foreach (${'$'}c in ${'$'}cores) {
-            |    if (${'$'}c.path -and (Test-Path ${'$'}c.path)) {
-            |      New-NetFirewallRule -DisplayName ${'$'}c.rule -Direction Outbound -Action Allow -Profile Any -Program ${'$'}c.path -ErrorAction Stop | Out-Null
+            |    foreach (${'$'}rn in ${'$'}toRemove) { try { ${'$'}fw.Rules.Remove(${'$'}rn) } catch {} }
+            |    function Add-FastKsRule([string]${'$'}name, [string]${'$'}remote = ${'$'}null, [string]${'$'}app = ${'$'}null, [string]${'$'}iface = ${'$'}null, [int]${'$'}proto = 256, [string]${'$'}lport = ${'$'}null, [string]${'$'}rport = ${'$'}null) {
+            |      ${'$'}r = New-Object -ComObject HNetCfg.FWRule
+            |      ${'$'}r.Name = ${'$'}name
+            |      ${'$'}r.Direction = 2
+            |      ${'$'}r.Action = 1
+            |      ${'$'}r.Profiles = 0x7FFFFFFF
+            |      ${'$'}r.Enabled = ${'$'}true
+            |      if (${'$'}proto -ne 256) { ${'$'}r.Protocol = ${'$'}proto }
+            |      if (${'$'}lport) { ${'$'}r.LocalPorts = ${'$'}lport }
+            |      if (${'$'}rport) { ${'$'}r.RemotePorts = ${'$'}rport }
+            |      if (${'$'}remote) { ${'$'}r.RemoteAddresses = ${'$'}remote }
+            |      if (${'$'}app) { ${'$'}r.ApplicationName = ${'$'}app }
+            |      if (${'$'}iface) { ${'$'}r.Interfaces = [object[]]@(${'$'}iface) }
+            |      ${'$'}fw.Rules.Add(${'$'}r)
             |    }
-            |  }
-            |
-            |  ${'$'}bypasses = @($bypassEntries)
-            |  foreach (${'$'}b in ${'$'}bypasses) {
-            |    if (${'$'}b.path -and (Test-Path ${'$'}b.path)) {
-            |      New-NetFirewallRule -DisplayName ${'$'}b.rule -Direction Outbound -Action Allow -Profile Any -Program ${'$'}b.path -ErrorAction SilentlyContinue | Out-Null
+            |    Add-FastKsRule '${RULE_PREFIX}Allow_Loopback4' '127.0.0.0/8'
+            |    Add-FastKsRule '${RULE_PREFIX}Allow_Loopback6' '::1/128'
+            |    Add-FastKsRule '${RULE_PREFIX}Allow_LAN4' '10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16'
+            |    try { Add-FastKsRule '${RULE_PREFIX}Allow_LAN6' 'fe80::/10,fc00::/7' } catch {}
+            |    Add-FastKsRule '${RULE_PREFIX}Allow_DHCP' ${'$'}null ${'$'}null ${'$'}null 17 '68' '67'
+            |    if ('$modeStr' -eq 'TUNNEL') {
+            |      ${'$'}tunExists = [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | Where-Object { ${'$'}_.Name -eq '$safeTun' } | Select-Object -First 1
+            |      if (${'$'}tunExists) { Add-FastKsRule '${RULE_PREFIX}Allow_TUN' ${'$'}null ${'$'}null '$safeTun' }
+            |    }
+            |    ${'$'}cores = @($coreEntries)
+            |    foreach (${'$'}c in ${'$'}cores) {
+            |      if (${'$'}c.path -and (Test-Path ${'$'}c.path)) { Add-FastKsRule ${'$'}c.rule ${'$'}null ${'$'}c.path }
+            |    }
+            |    ${'$'}bypasses = @($bypassEntries)
+            |    foreach (${'$'}b in ${'$'}bypasses) {
+            |      if (${'$'}b.path -and (Test-Path ${'$'}b.path)) { try { Add-FastKsRule ${'$'}b.rule ${'$'}null ${'$'}b.path } catch {} }
+            |    }
+            |    ${'$'}comOk = ${'$'}true
+            |  } catch { ${'$'}comOk = ${'$'}false }
+            |  if (-not ${'$'}comOk) {
+            |    Get-NetFirewallRule -DisplayName '${RULE_PREFIX}*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+            |    New-NetFirewallRule -DisplayName '${RULE_PREFIX}Allow_Loopback4' -Direction Outbound -Action Allow -Profile Any -RemoteAddress '127.0.0.0/8' -ErrorAction Stop | Out-Null
+            |    New-NetFirewallRule -DisplayName '${RULE_PREFIX}Allow_Loopback6' -Direction Outbound -Action Allow -Profile Any -RemoteAddress '::1/128' -ErrorAction Stop | Out-Null
+            |    New-NetFirewallRule -DisplayName '${RULE_PREFIX}Allow_LAN4' -Direction Outbound -Action Allow -Profile Any -RemoteAddress @('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16','169.254.0.0/16') -ErrorAction Stop | Out-Null
+            |    New-NetFirewallRule -DisplayName '${RULE_PREFIX}Allow_LAN6' -Direction Outbound -Action Allow -Profile Any -RemoteAddress @('fe80::/10','fc00::/7') -ErrorAction SilentlyContinue | Out-Null
+            |    New-NetFirewallRule -DisplayName '${RULE_PREFIX}Allow_DHCP' -Direction Outbound -Action Allow -Profile Any -Protocol UDP -LocalPort 68 -RemotePort 67 -ErrorAction Stop | Out-Null
+            |    if ('$modeStr' -eq 'TUNNEL') {
+            |      if (Get-NetAdapter -Name '$safeTun' -ErrorAction SilentlyContinue) {
+            |        New-NetFirewallRule -DisplayName '${RULE_PREFIX}Allow_TUN' -Direction Outbound -Action Allow -Profile Any -InterfaceAlias '$safeTun' -ErrorAction Stop | Out-Null
+            |      }
+            |    }
+            |    ${'$'}cores = @($coreEntries)
+            |    foreach (${'$'}c in ${'$'}cores) {
+            |      if (${'$'}c.path -and (Test-Path ${'$'}c.path)) {
+            |        New-NetFirewallRule -DisplayName ${'$'}c.rule -Direction Outbound -Action Allow -Profile Any -Program ${'$'}c.path -ErrorAction Stop | Out-Null
+            |      }
+            |    }
+            |    ${'$'}bypasses = @($bypassEntries)
+            |    foreach (${'$'}b in ${'$'}bypasses) {
+            |      if (${'$'}b.path -and (Test-Path ${'$'}b.path)) {
+            |        New-NetFirewallRule -DisplayName ${'$'}b.rule -Direction Outbound -Action Allow -Profile Any -Program ${'$'}b.path -ErrorAction SilentlyContinue | Out-Null
+            |      }
             |    }
             |  }
             |
@@ -290,10 +331,26 @@ object DesktopKillSwitch {
         val inner = """
             |${'$'}ErrorActionPreference = 'Stop'
             |${'$'}adapter = Get-NetAdapter -Name '$safeTun' -ErrorAction Stop
-            |Get-NetFirewallRule -DisplayName '${RULE_PREFIX}Allow_TUN' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
-            |New-NetFirewallRule -DisplayName '${RULE_PREFIX}Allow_TUN' -Direction Outbound -Action Allow -Profile Any -InterfaceAlias ${'$'}adapter.Name -ErrorAction Stop | Out-Null
-            |${'$'}check = Get-NetFirewallRule -DisplayName '${RULE_PREFIX}Allow_TUN' -ErrorAction Stop
-            |if (-not ${'$'}check) { throw "Allow_TUN verification returned empty" }
+            |${'$'}comDone = ${'$'}false
+            |try {
+            |  ${'$'}fw = New-Object -ComObject HNetCfg.FwPolicy2
+            |  try { ${'$'}fw.Rules.Remove('${RULE_PREFIX}Allow_TUN') } catch {}
+            |  ${'$'}r = New-Object -ComObject HNetCfg.FWRule
+            |  ${'$'}r.Name = '${RULE_PREFIX}Allow_TUN'
+            |  ${'$'}r.Direction = 2
+            |  ${'$'}r.Action = 1
+            |  ${'$'}r.Profiles = 0x7FFFFFFF
+            |  ${'$'}r.Enabled = ${'$'}true
+            |  ${'$'}r.Interfaces = [object[]]@(${'$'}adapter.Name)
+            |  ${'$'}fw.Rules.Add(${'$'}r)
+            |  ${'$'}comDone = ${'$'}true
+            |} catch { ${'$'}comDone = ${'$'}false }
+            |if (-not ${'$'}comDone) {
+            |  Get-NetFirewallRule -DisplayName '${RULE_PREFIX}Allow_TUN' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+            |  New-NetFirewallRule -DisplayName '${RULE_PREFIX}Allow_TUN' -Direction Outbound -Action Allow -Profile Any -InterfaceAlias ${'$'}adapter.Name -ErrorAction Stop | Out-Null
+            |  ${'$'}check = Get-NetFirewallRule -DisplayName '${RULE_PREFIX}Allow_TUN' -ErrorAction Stop
+            |  if (-not ${'$'}check) { throw "Allow_TUN verification returned empty" }
+            |}
             |Write-Output 'KILLSWITCH_TUN_ALLOWED'
         """.trimMargin()
         return wrapWithNamedPsMutex(inner)
@@ -340,7 +397,19 @@ object DesktopKillSwitch {
             |    Set-NetFirewallProfile -Profile ${'$'}name -DefaultOutboundAction ${'$'}act -ErrorAction SilentlyContinue
             |  }
             |}
-            |Get-NetFirewallRule -DisplayName '${RULE_PREFIX}*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+            |${'$'}comRemoved = ${'$'}false
+            |try {
+            |  ${'$'}fw = New-Object -ComObject HNetCfg.FwPolicy2
+            |  ${'$'}toRemove = @()
+            |  foreach (${'$'}rule in ${'$'}fw.Rules) {
+            |    if (${'$'}rule.Name -and ${'$'}rule.Name.StartsWith('${RULE_PREFIX}')) { ${'$'}toRemove += ${'$'}rule.Name }
+            |  }
+            |  foreach (${'$'}rn in ${'$'}toRemove) { try { ${'$'}fw.Rules.Remove(${'$'}rn) } catch {} }
+            |  ${'$'}comRemoved = ${'$'}true
+            |} catch {}
+            |if (-not ${'$'}comRemoved) {
+            |  Get-NetFirewallRule -DisplayName '${RULE_PREFIX}*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+            |}
             |if (Test-Path ${'$'}statePath) { Remove-Item ${'$'}statePath -Force -ErrorAction SilentlyContinue }
             |if (Test-Path ${'$'}tmpStatePath) { Remove-Item ${'$'}tmpStatePath -Force -ErrorAction SilentlyContinue }
             |Write-Output 'KILLSWITCH_DISABLED'

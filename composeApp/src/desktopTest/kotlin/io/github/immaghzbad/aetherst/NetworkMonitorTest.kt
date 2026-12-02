@@ -196,6 +196,22 @@ class NetworkMonitorTest {
             WindowsWin32Net.queryActiveSockets()
             val ifCounters = WindowsWin32Net.queryInterfaceOctets()
             assertTrue("Expected Win32 interface counters", ifCounters != null)
+            // Lookup on unused ephemeral port should not crash
+            WindowsWin32Net.findTcpListeningPid(1)
         }
+    }
+
+    @Test
+    fun `connection termination guard rejects protected processes cleanly`() {
+        val protectedEntry = io.github.immaghzbad.aetherst.shared.net.NetworkActivityEntry(
+            id = "win:4:100",
+            displayName = "System",
+            pid = 4L,
+            category = NetworkConsumerCategory.SYSTEM_SERVICE,
+            isRunning = true,
+            isProtectedFromKill = true
+        )
+        val res = WindowsNetworkControl.terminateProcessConnections(protectedEntry)
+        assertTrue(res is io.github.immaghzbad.aetherst.shared.net.NetworkControlResult.DeniedOrProtected)
     }
 }

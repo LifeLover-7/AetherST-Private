@@ -5,8 +5,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.Handler
@@ -25,6 +27,7 @@ import java.util.concurrent.atomic.AtomicLong
 class AetherProxyService : Service() {
 
     private var wakeLock: PowerManager.WakeLock? = null
+    private var powerStateReceiver: BroadcastReceiver? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val commandCounter = AtomicLong(0)
     private var startupJob: Job? = null
@@ -110,6 +113,44 @@ class AetherProxyService : Service() {
                 updateNotification()
                 runCatching { AetherWidgetProvider.updateAllWidgets(this@AetherProxyService) }
             }
+        }
+        registerPowerStateMonitor()
+    }
+
+    private fun updatePowerIdleState() {
+        val pm = getSystemService(POWER_SERVICE) as PowerManager
+        val doze = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) pm.isDeviceIdleMode else false
+        val idle = doze || !pm.isInteractive
+        runCatching { getController().setScreenInteractive(!idle) }
+        val status = ConnectionController.status.value
+        if (idle && (status == ConnectionStatus.RUNNING || status == ConnectionStatus.TUN_ACTIVE)) {
+            runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
+        }
+    }
+
+    private fun registerPowerStateMonitor() {
+        if (powerStateReceiver != null) return
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
+            }
+        }
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                updatePowerIdleState()
+            }
+        }
+        runCatching {
+            androidx.core.content.ContextCompat.registerReceiver(
+                this,
+                receiver,
+                filter,
+                androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            powerStateReceiver = receiver
+            updatePowerIdleState()
         }
     }
 
@@ -269,6 +310,7 @@ class AetherProxyService : Service() {
     }
 
     override fun onDestroy() {
+        powerStateReceiver?.let { r -> powerStateReceiver = null; runCatching { unregisterReceiver(r) } }
         runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
         wakeLock = null
         val manager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager

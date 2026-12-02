@@ -53,6 +53,7 @@ class HevTun2SocksEngine {
     private val active = AtomicBoolean(false)
     private val stopping = AtomicBoolean(false)
     private val currentAttemptId = AtomicLong(0)
+    @Volatile private var statsIdlePaused = false
     private var engineJob: Job? = null
     private var statsJob: Job? = null
     private var duplicatedFd: ParcelFileDescriptor? = null
@@ -182,10 +183,20 @@ class HevTun2SocksEngine {
             .onFailure { LogRepository.w("[Hev] UpdateUpstream failed (nativeUpdateUpstream unavailable): ${it.localizedMessage}") }
     }
 
+    fun setStatsIdlePaused(paused: Boolean) {
+        statsIdlePaused = paused
+        if (paused) {
+            stopStatsPolling()
+        } else if (active.get() && _state.value == State.RUNNING) {
+            startStatsPolling(currentAttemptId.get())
+        }
+    }
+
     private fun startStatsPolling(attemptId: Long) {
-        statsJob?.cancel()
+        if (statsIdlePaused) return
+        if (statsJob?.isActive == true) return
         statsJob = scope.launch {
-            while (isActive && _state.value == State.RUNNING && currentAttemptId.get() == attemptId) {
+            while (isActive && !statsIdlePaused && _state.value == State.RUNNING && currentAttemptId.get() == attemptId) {
                 runCatching { HevTun2SocksNative.nativeGetStats() }
                     .getOrNull()
                     ?.takeIf { it.size >= 4 }

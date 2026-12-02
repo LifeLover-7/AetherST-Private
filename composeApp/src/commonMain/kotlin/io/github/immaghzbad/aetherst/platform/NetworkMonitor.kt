@@ -14,6 +14,7 @@ interface NetworkMonitorController {
     fun resetSessionCounters()
 
     suspend fun endProcess(entry: NetworkActivityEntry): NetworkControlResult
+    suspend fun forceStopConnections(entry: NetworkActivityEntry): NetworkControlResult
     suspend fun setAppNetworkBlocked(entry: NetworkActivityEntry, block: Boolean): NetworkControlResult
     suspend fun restoreAllBlocks(): NetworkControlResult
     suspend fun setDeliveryOptimizationLimited(limited: Boolean): NetworkControlResult

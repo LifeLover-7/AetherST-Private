@@ -608,6 +608,7 @@ val prepareAetherWindowsRuntime = tasks.register("prepareAetherWindowsRuntime") 
 }
 
 val prepareDesktopAppResources = tasks.register<Sync>("prepareDesktopAppResources") {
+    notCompatibleWithConfigurationCache("Stages runtime binaries and applies UPX compression on staged Windows executables")
     dependsOn(buildCloakWindows, prepareHevWindowsRuntime, preparePsiphonWindowsRuntime, prepareAetherWindowsRuntime, prepareSingBoxWindows)
     description = "Stage required Windows runtime binaries, DLLs, and routing SRS files for Compose Desktop distribution"
     into(preparedDesktopAppResourcesDir)
@@ -631,6 +632,134 @@ val prepareDesktopAppResources = tasks.register<Sync>("prepareDesktopAppResource
     from(desktopRoutingSourceDir) {
         include("*.srs")
         into("windows/routing")
+    }
+    doLast {
+        if (!isWindowsHost || System.getenv("UPX_SKIP") == "true") return@doLast
+        val stagedBinDir = File(preparedDesktopAppResourcesDir.get().asFile, "windows/bin")
+        val upxRequire = System.getenv("UPX_REQUIRE") == "true"
+
+        fun findOnPath(): File? =
+            System.getenv("PATH")
+                ?.split(File.pathSeparator)
+                ?.map { File(it.trim(), "upx.exe") }
+                ?.firstOrNull { it.isFile }
+
+        fun resolveOrDownloadUpx(): File? {
+            System.getenv("UPX_EXE")?.takeIf { it.isNotBlank() }?.let { path ->
+                val f = File(path)
+                if (f.isFile) return f
+            }
+            findOnPath()?.let { return it }
+
+            val upxVersion = "5.3.1"
+            val expectedZipSha = "9ff51d1646153b33e8c595b02a4f042fe76be6e7f0abcb752918373ac1f9af04"
+            val toolDir = layout.buildDirectory.dir("tools/upx-$upxVersion").get().asFile
+            val existingExe = toolDir.walkTopDown().firstOrNull { it.isFile && it.name.equals("upx.exe", ignoreCase = true) }
+            if (existingExe != null) return existingExe
+
+            toolDir.mkdirs()
+            val zipFile = File(toolDir, "upx-$upxVersion-win64.zip")
+            return try {
+                val url = URI("https://github.com/upx/upx/releases/download/v$upxVersion/upx-$upxVersion-win64.zip").toURL()
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 15000
+                    readTimeout = 45000
+                    instanceFollowRedirects = true
+                }
+                try {
+                    conn.inputStream.use { input -> zipFile.outputStream().use { out -> input.copyTo(out) } }
+                } finally {
+                    conn.disconnect()
+                }
+                val actualSha = MessageDigest.getInstance("SHA-256")
+                    .digest(zipFile.readBytes())
+                    .joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
+                if (actualSha != expectedZipSha) {
+                    zipFile.delete()
+                    throw IOException("UPX archive SHA-256 mismatch: $actualSha")
+                }
+                ZipInputStream(zipFile.inputStream()).use { zis ->
+                    var entry = zis.nextEntry
+                    while (entry != null) {
+                        if (!entry.isDirectory && entry.name.endsWith("upx.exe", ignoreCase = true)) {
+                            val outExe = File(toolDir, "upx.exe")
+                            outExe.outputStream().use { out -> zis.copyTo(out) }
+                            break
+                        }
+                        zis.closeEntry()
+                        entry = zis.nextEntry
+                    }
+                }
+                zipFile.delete()
+                File(toolDir, "upx.exe").takeIf { it.isFile }
+            } catch (e: Exception) {
+                if (upxRequire) throw GradleException("Failed to prepare pinned UPX v$upxVersion: ${e.message}", e)
+                println("WARNING: UPX unavailable (${e.message}); staged desktop binaries left unpacked.")
+                null
+            }
+        }
+
+        val upxExe = resolveOrDownloadUpx() ?: run {
+            if (upxRequire) throw GradleException("UPX executable unavailable with UPX_REQUIRE=true")
+            return@doLast
+        }
+
+        fun runChecked(cmd: List<String>, timeoutSec: Long = 30L): Pair<Int, String> {
+            val proc = ProcessBuilder(cmd).redirectErrorStream(true).start()
+            val out = proc.inputStream.bufferedReader().use { it.readText() }
+            if (!proc.waitFor(timeoutSec, TimeUnit.SECONDS)) {
+                proc.destroyForcibly()
+                return -1 to "timeout"
+            }
+            return proc.exitValue() to out
+        }
+
+        val targets = mapOf(
+            "sing-box.exe" to (listOf("version") to "sing-box version 1.14.7"),
+            "aether.exe" to (listOf("--version") to "2.4.0"),
+            "hev-socks5-tunnel.exe" to (listOf("--version") to "2.20.0"),
+            "cloak.exe" to (emptyList<String>() to "")
+        )
+
+        var totalBefore = 0L
+        var totalAfter = 0L
+        for ((fileName, smokeSpec) in targets) {
+            val target = File(stagedBinDir, fileName)
+            if (!target.isFile) continue
+            val before = target.length()
+            totalBefore += before
+            val backup = File(stagedBinDir, "$fileName.upx.bak")
+            target.copyTo(backup, overwrite = true)
+            try {
+                val (testCode, _) = runChecked(listOf(upxExe.absolutePath, "-t", target.absolutePath), 15L)
+                if (testCode != 0) {
+                    val (packCode, packOut) = runChecked(listOf(upxExe.absolutePath, "--best", "--quiet", target.absolutePath), 90L)
+                    if (packCode != 0) throw IOException("upx --best failed (code=$packCode): $packOut")
+                }
+                val (postTestCode, postTestOut) = runChecked(listOf(upxExe.absolutePath, "-t", target.absolutePath), 20L)
+                if (postTestCode != 0) throw IOException("upx -t failed after packing: $postTestOut")
+
+                val (args, expectedOut) = smokeSpec
+                if (args.isNotEmpty()) {
+                    val (smokeCode, smokeOut) = runChecked(listOf(target.absolutePath) + args, 15L)
+                    if (smokeCode != 0 || (expectedOut.isNotEmpty() && !smokeOut.contains(expectedOut))) {
+                        throw IOException("Post-UPX runtime probe failed for $fileName (code=$smokeCode): $smokeOut")
+                    }
+                }
+                val after = target.length()
+                totalAfter += after
+                val pct = if (before > 0L) ((before - after) * 100L / before) else 0L
+                println("UPX packed $fileName: ${before / 1024} KB -> ${after / 1024} KB (-$pct%)")
+            } catch (e: Exception) {
+                backup.copyTo(target, overwrite = true)
+                if (upxRequire) throw GradleException("UPX packing failed for $fileName: ${e.message}", e)
+                totalAfter += before
+                println("WARNING: Restored unpacked $fileName after UPX issue: ${e.message}")
+            } finally {
+                backup.delete()
+            }
+        }
+        println("UPX staged runtime total: ${totalBefore / 1024} KB -> ${totalAfter / 1024} KB")
     }
 }
 
@@ -678,7 +807,17 @@ compose.desktop {
             vendor = "AetherST"
             description = "AetherST secure proxy and VPN client"
 
-            modules("java.instrument", "jdk.unsupported")
+            modules(
+                *listOfNotNull(
+                    "java.instrument",
+                    "jdk.unsupported",
+                    "jdk.crypto.ec",
+                    "jdk.crypto.cryptoki",
+                    "jdk.crypto.mscapi".takeIf {
+                        System.getProperty("os.name").orEmpty().lowercase().contains("win")
+                    }
+                ).toTypedArray()
+            )
 
             appResourcesRootDir.set(preparedDesktopAppResourcesDir)
 

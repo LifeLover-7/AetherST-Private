@@ -4,8 +4,10 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
@@ -109,6 +111,8 @@ class AetherVpnService : VpnService() {
     private var wasEverRunning = false
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var isNetworkCallbackRegistered = false
+    private var powerStateReceiver: BroadcastReceiver? = null
+    @Volatile private var isDeviceIdleOrScreenOff = false
     private var autoReconnectJob: Job? = null
     private var lastNetworkLostTime: Long = 0L
 
@@ -190,6 +194,61 @@ class AetherVpnService : VpnService() {
             }
         }
         registerNetworkMonitor()
+        registerPowerStateMonitor()
+    }
+
+    private fun updatePowerIdleState() {
+        val pm = getSystemService(POWER_SERVICE) as PowerManager
+        val doze = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) pm.isDeviceIdleMode else false
+        val interactive = pm.isInteractive
+        val idle = doze || !interactive
+        isDeviceIdleOrScreenOff = idle
+        runCatching { getController().setScreenInteractive(!idle) }
+        runCatching { hevEngine?.setStatsIdlePaused(idle) }
+        val status = ConnectionController.status.value
+        val running = status == ConnectionStatus.RUNNING || status == ConnectionStatus.TUN_ACTIVE
+        if (idle) {
+            stopStatsJob()
+            if (running && wakeLock?.isHeld == true) {
+                runCatching { wakeLock?.release() }
+            }
+        } else if (running && wasEverRunning) {
+            startStatsJob()
+        }
+    }
+
+    private fun registerPowerStateMonitor() {
+        if (powerStateReceiver != null) return
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
+            }
+        }
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                updatePowerIdleState()
+            }
+        }
+        runCatching {
+            androidx.core.content.ContextCompat.registerReceiver(
+                this,
+                receiver,
+                filter,
+                androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            powerStateReceiver = receiver
+            updatePowerIdleState()
+        }.onFailure {
+            LogRepository.w("[VpnService] Power/Doze receiver registration failed: ${it.message}")
+        }
+    }
+
+    private fun unregisterPowerStateMonitor() {
+        val r = powerStateReceiver ?: return
+        powerStateReceiver = null
+        runCatching { unregisterReceiver(r) }
     }
 
     private fun registerNetworkMonitor() {
@@ -540,6 +599,9 @@ class AetherVpnService : VpnService() {
                     io.github.immaghzbad.aetherst.shared.platform.Bridge.getTunPerUidTraffic = {
                         socksBridge?.snapshotPerUidTraffic().orEmpty()
                     }
+                    io.github.immaghzbad.aetherst.shared.platform.Bridge.dropTunUidConnections = { uid ->
+                        socksBridge?.forceCloseUidConnections(uid) ?: 0
+                    }
                     lastBridgeUpstream = "$targetHost:$targetPort"
                 }
 
@@ -559,6 +621,13 @@ class AetherVpnService : VpnService() {
             } catch (throwable: Throwable) {
                 if (activeAttemptId.get() == attemptId && commandCounter.get() == commandId) {
                     rollback(attemptId, throwable.localizedMessage ?: "Startup failed")
+                }
+            } finally {
+                val st = ConnectionController.status.value
+                if (activeAttemptId.get() != attemptId || st == ConnectionStatus.RUNNING || st == ConnectionStatus.TUN_ACTIVE || st == ConnectionStatus.STOPPED) {
+                    runCatching {
+                        if (wakeLock?.isHeld == true) wakeLock?.release()
+                    }
                 }
             }
         }
@@ -847,6 +916,7 @@ class AetherVpnService : VpnService() {
                 hevEngine?.requestStop()
                 hevEngine = null
                 io.github.immaghzbad.aetherst.shared.platform.Bridge.getTunPerUidTraffic = null
+                io.github.immaghzbad.aetherst.shared.platform.Bridge.dropTunUidConnections = null
                 socksBridge?.stop()
                 socksBridge = null
                 run {
@@ -897,6 +967,7 @@ class AetherVpnService : VpnService() {
                         LogRepository.i("[Battery] Released startup/recovery WakeLock after VPN became operational")
                     }
                 }
+                updatePowerIdleState()
                 if (!wasEverRunning) return
                 val psiphonUrl = ActiveProxyProvider.psiphonProxyUrl
                 val cfg = AetherConfigRepository.getInstance(getSettings(PlatformContext(this@AetherVpnService))).config.value
@@ -935,7 +1006,7 @@ class AetherVpnService : VpnService() {
                             }
                             delay(250.milliseconds)
                             if (restartDescriptor != null) {
-                                val newEngine = HevTun2SocksEngine()
+                                val newEngine = HevTun2SocksEngine().apply { setStatsIdlePaused(isDeviceIdleOrScreenOff) }
                                 val hevSettings = HevEngineSettings(
                                     logLevel = cfg.hevLogLevel,
                                     connectTimeoutMs = cfg.hevConnectTimeoutMs,
@@ -1006,9 +1077,14 @@ class AetherVpnService : VpnService() {
                 }
             }
             ConnectionStatus.ERROR, ConnectionStatus.FAILED -> {
+                runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
                 if (!wasEverRunning) return
                 stopStatsJob()
                 hevEngine?.pause()
+            }
+            ConnectionStatus.STOPPING, ConnectionStatus.STOPPED -> {
+                runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
+                stopStatsJob()
             }
             else -> {}
         }
@@ -1055,7 +1131,7 @@ class AetherVpnService : VpnService() {
         val cfg = switchCfg ?: return
         val hevSettings = switchHevSettings ?: return
         delay(300.milliseconds)
-        val newEngine = HevTun2SocksEngine()
+        val newEngine = HevTun2SocksEngine().apply { setStatsIdlePaused(isDeviceIdleOrScreenOff) }
         val effectiveMtu = activeTunMtu
         val ok = newEngine.start(descriptor, host, port, effectiveMtu, activeAttemptId.get(), hevSettings, cfg.hevUdpMode)
         stateMutex.withLock {
@@ -1218,13 +1294,14 @@ class AetherVpnService : VpnService() {
         // Status callbacks can arrive more than once for the same active session. Do not
         // cancel/recreate the polling coroutine: that adds scheduler churn and can postpone
         // the independent Layer-2 health deadline.
+        if (isDeviceIdleOrScreenOff) return
         if (statsJob?.isActive == true) return
         lastStatsHealthCheckMs = android.os.SystemClock.elapsedRealtime()
         statsJob = scope.launch {
             var previousCounters: Pair<Long, Long>? = null
             var idleZeroSnapshotPublished = false
             var consecutiveIdleSamples = 0
-            while (isActive) {
+            while (isActive && !isDeviceIdleOrScreenOff) {
                 val counters = readTrafficCounters()
                 if (counters != null) {
                     val countersUnchanged = counters == previousCounters
@@ -1267,13 +1344,16 @@ class AetherVpnService : VpnService() {
                     }
                 }
 
-                // Keep live throughput responsive under load, then back off to 12 seconds
-                // after sustained idleness. Never sleep past the next Layer-2 health deadline.
+                // Suspend polling automatically if device enters Doze or turns off screen.
+                val pm = getSystemService(POWER_SERVICE) as PowerManager
+                val doze = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) pm.isDeviceIdleMode else false
+                val interactive = pm.isInteractive
                 val healthRemainingMs = if (wgExitTunnel != null || firefoxVpnTunnel != null) {
                     (30_000L - (android.os.SystemClock.elapsedRealtime() - lastStatsHealthCheckMs)).coerceAtLeast(1L)
                 } else null
                 val pollIntervalMs = io.github.immaghzbad.aetherst.shared.core.LayeredHealthMonitor
-                    .computeStatsPollIntervalMs(consecutiveIdleSamples, healthRemainingMs)
+                    .computeDozeAwareStatsIntervalMs(interactive, doze, consecutiveIdleSamples, healthRemainingMs)
+                    ?: break
                 delay(pollIntervalMs.milliseconds)
             }
         }
@@ -1456,8 +1536,11 @@ class AetherVpnService : VpnService() {
 
     override fun onDestroy() {
         autoReconnectJob?.cancel()
+        ipInfoJob?.cancel()
+        stopStatsJob()
         scope.cancel()
         unregisterNetworkMonitor()
+        unregisterPowerStateMonitor()
         runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
         wakeLock = null
         val manager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager

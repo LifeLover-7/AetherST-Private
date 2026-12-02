@@ -104,6 +104,20 @@ object LayeredHealthMonitor {
     }
 
     /**
+     * Suspends periodic stats/health timer polling (`null`) whenever the device screen is
+     * off or Android enters Doze idle mode so the active VPN tunnel incurs zero periodic wakeups.
+     */
+    fun computeDozeAwareStatsIntervalMs(
+        isInteractive: Boolean,
+        isDeviceIdleMode: Boolean,
+        consecutiveIdleSamples: Int,
+        healthCheckRemainingMs: Long? = null
+    ): Long? {
+        if (!isInteractive || isDeviceIdleMode) return null
+        return computeStatsPollIntervalMs(consecutiveIdleSamples, healthCheckRemainingMs)
+    }
+
+    /**
      * Keep desktop's expensive Layer-2 WireGuard data-plane checks separate from the
      * lightweight 4-second process/listener checks. Eight watchdog ticks are about 32s.
      */

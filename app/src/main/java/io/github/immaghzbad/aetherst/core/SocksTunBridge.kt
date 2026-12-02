@@ -365,6 +365,11 @@ class SocksTunBridge(
         udpSessions.clear()
         tunOutputQueue.clear()
         perUidCounters.clear()
+        uidCache.clear()
+        blockCache.clear()
+        cachedUnderlyingNetwork = null
+        cachedBlockedPackages = emptySet()
+        cachedBlockedUids = emptySet()
         associatePool.reset()
         dnsResolver.shutdown()
         readThread?.interrupt()
@@ -386,6 +391,34 @@ class SocksTunBridge(
             out[uid] = counter.rxBytes.get() to counter.txBytes.get()
         }
         return out
+    }
+
+    /**
+     * Immediately drops all active TCP and UDP flows attributed to [targetUid] inside the
+     * SOCKS-TUN Bridge without stopping the VPN tunnel.
+     */
+    fun forceCloseUidConnections(targetUid: Int): Int {
+        var closedCount = 0
+        for ((key, session) in tcpSessions) {
+            if (session.uid == targetUid) {
+                if (tcpSessions.remove(key, session)) {
+                    session.forceClose()
+                    closedCount++
+                }
+            }
+        }
+        for ((key, session) in udpSessions) {
+            if (session.uid == targetUid) {
+                if (udpSessions.remove(key, session)) {
+                    session.forceClose()
+                    closedCount++
+                }
+            }
+        }
+        if (closedCount > 0) {
+            LogRepository.i("[TunBridge] Force-closed $closedCount active flows for UID $targetUid")
+        }
+        return closedCount
     }
 
     override fun getStats(): Stats = Stats(txBytes.get(), rxBytes.get(), tunDropCount.get(), sessDropCount.get(), tcpSessions.size, udpSessions.size, rejectedCount.get())
@@ -1044,7 +1077,13 @@ class SocksTunBridge(
     private fun resolveOwnerUid(key: FlowKey, protocol: Int, local: InetSocketAddress, remote: InetSocketAddress): Int {
         uidCache[key]?.let { return it }
         val uid = ownerUid(protocol, local, remote)
-        if (uid != -1) uidCache[key] = uid
+        if (uid != -1) {
+            if (uidCache.size >= 4096) {
+                val it = uidCache.keys.iterator()
+                repeat(512) { if (it.hasNext()) { it.next(); it.remove() } }
+            }
+            uidCache[key] = uid
+        }
         return uid
     }
 

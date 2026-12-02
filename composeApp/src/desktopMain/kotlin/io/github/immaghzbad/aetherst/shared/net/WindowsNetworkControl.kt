@@ -81,6 +81,50 @@ internal object WindowsNetworkControl {
         }
     }
 
+    fun terminateProcessConnections(entry: NetworkActivityEntry): NetworkControlResult {
+        val pid = entry.pid
+        val currentPid = runCatching { ProcessHandle.current().pid() }.getOrDefault(-1L)
+        if (NetworkMonitorPolicies.isProtectedFromProcessKill(
+                pid = pid,
+                currentAppPid = currentPid,
+                imageNameOrPath = entry.executablePath ?: entry.displayName,
+                category = entry.category,
+                isSharedServiceHost = entry.isSharedServiceHost
+            )
+        ) {
+            return NetworkControlResult.DeniedOrProtected(
+                "Protected system process, shared service host, or AetherST tunnel connections cannot be dropped."
+            )
+        }
+        val targetPid = pid ?: return NetworkControlResult.Unsupported("No active PID for '${entry.displayName}'.")
+        val res = WindowsWin32Net.closeProcessTcpConnections(targetPid)
+        return when {
+            res.closed > 0 -> {
+                val ipv6Note = if (res.ipv6Skipped > 0) " (${res.ipv6Skipped} IPv6 sockets skipped by Win32 SetTcpEntry)" else ""
+                LogRepository.i("[NetMon] Force-closed ${res.closed}/${res.attempted} TCP connections for '${entry.displayName}' (PID $targetPid)", "NetMon")
+                NetworkControlResult.Success("Dropped ${res.closed} active IPv4 TCP connection(s) for '${entry.displayName}'$ipv6Note.")
+            }
+            !WindowsWin32Net.isProcessElevated() && (res.lastError == 5 || res.lastError == 740 || res.lastError == 317) -> {
+                NetworkControlResult.RequiresElevation(
+                    "Administrator privileges are required to close active Windows TCP connections (use Relaunch as Admin)."
+                )
+            }
+            res.attempted == 0 && res.ipv6Skipped > 0 -> {
+                NetworkControlResult.Unsupported(
+                    "Only ${res.ipv6Skipped} IPv6 TCP connection(s) active; Win32 SetTcpEntry only closes IPv4 sockets. Use Block Network to cut all IPv4/IPv6 traffic."
+                )
+            }
+            res.attempted == 0 -> {
+                NetworkControlResult.Success("No active non-loopback IPv4 TCP connections open for '${entry.displayName}' (UDP sockets are stateless; use Block Network to drop UDP).")
+            }
+            else -> {
+                NetworkControlResult.Failure(
+                    "Could not drop TCP connections for PID $targetPid (Win32 error=${res.lastError})."
+                )
+            }
+        }
+    }
+
     fun setAppNetworkBlocked(dataDir: File, entry: NetworkActivityEntry, block: Boolean): NetworkControlResult {
         val exePath = entry.executablePath?.takeIf { it.isNotBlank() && File(it).isFile }
             ?: return NetworkControlResult.Unsupported("Cannot create firewall rule: executable path is unavailable for '${entry.displayName}'.")

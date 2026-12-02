@@ -112,6 +112,35 @@ class AndroidNetworkMonitor(private val platformContext: PlatformContext) : Netw
             "Android does not permit third-party apps to terminate other apps cleanly without root; use Open App Settings to manage or Force Stop."
         )
 
+    override suspend fun forceStopConnections(entry: NetworkActivityEntry): NetworkControlResult =
+        withContext(Dispatchers.IO) {
+            val ctx = appContext ?: return@withContext NetworkControlResult.Failure("Android context unavailable.")
+            val uid = entry.uid
+                ?: return@withContext NetworkControlResult.Unsupported("No Android UID available for '${entry.displayName}'.")
+            if (uid == Process.myUid() || uid < Process.FIRST_APPLICATION_UID || entry.category == NetworkConsumerCategory.VPN_ENGINE) {
+                return@withContext NetworkControlResult.DeniedOrProtected(
+                    "Protected system service or AetherST VPN transport connections cannot be dropped."
+                )
+            }
+            val cfg = AetherConfigRepository.getInstance(getSettings(platformContext)).config.value
+            val status = io.github.immaghzbad.aetherst.shared.core.ConnectionController.status.value
+            val isVpnActive = status == ConnectionStatus.RUNNING || status == ConnectionStatus.TUN_ACTIVE
+            val dropHook = Bridge.dropTunUidConnections
+            if (cfg.tunnelEngine.name == "SOCKS_TUN_BRIDGE" && isVpnActive && dropHook != null) {
+                val dropped = runCatching { dropHook(uid) }.getOrDefault(0)
+                collectSample()
+                if (dropped > 0) {
+                    NetworkControlResult.Success("Force-closed $dropped active tunnel flow(s) for '${entry.displayName}'.")
+                } else {
+                    NetworkControlResult.Success("No active flows open in SOCKS-TUN Bridge for '${entry.displayName}'.")
+                }
+            } else {
+                NetworkControlResult.RequiresSettings(
+                    "Live per-flow disconnect requires SOCKS-TUN Bridge mode while VPN is connected, or use Open App Settings -> Force Stop."
+                )
+            }
+        }
+
     override suspend fun setAppNetworkBlocked(entry: NetworkActivityEntry, block: Boolean): NetworkControlResult {
         val ctx = appContext ?: return NetworkControlResult.Failure("Android context unavailable.")
         val pkg = entry.packageName?.takeIf { it.isNotBlank() && it != ctx.packageName }

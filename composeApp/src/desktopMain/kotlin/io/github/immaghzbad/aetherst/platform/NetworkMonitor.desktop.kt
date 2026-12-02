@@ -121,6 +121,14 @@ class WindowsNetworkMonitor(private val context: PlatformContext) : NetworkMonit
             res
         }
 
+    override suspend fun forceStopConnections(entry: NetworkActivityEntry): NetworkControlResult =
+        withContext(Dispatchers.IO) {
+            if (!isWindows) return@withContext NetworkControlResult.Unsupported("Windows TCP connection control unavailable on this OS.")
+            val res = WindowsNetworkControl.terminateProcessConnections(entry)
+            if (res is NetworkControlResult.Success) collectSample()
+            res
+        }
+
     override suspend fun setAppNetworkBlocked(entry: NetworkActivityEntry, block: Boolean): NetworkControlResult =
         withContext(Dispatchers.IO) {
             if (!isWindows) return@withContext NetworkControlResult.Unsupported("Windows Firewall control unavailable on this OS.")

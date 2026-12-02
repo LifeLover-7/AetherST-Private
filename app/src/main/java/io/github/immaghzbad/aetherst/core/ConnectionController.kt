@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.TrafficStats
 import android.os.Process
+import android.os.SystemClock
 import io.github.immaghzbad.aetherst.platform.PlatformContext
 import io.github.immaghzbad.aetherst.platform.getSettings
 import io.github.immaghzbad.aetherst.shared.data.AetherConfigRepository
@@ -57,6 +58,8 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
 
     private var timerJob: Job? = null
     private var durationSeconds = 0L
+    @Volatile private var sessionStartedElapsedMs = 0L
+    @Volatile private var isScreenInteractive = true
     private var baseTx = 0L
     private var baseRx = 0L
     private var accumulatedTx = 0L
@@ -2028,10 +2031,17 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
     }
 
     private fun launchTimerLoop() {
+        if (!isScreenInteractive) return
+        timerJob?.cancel()
         timerJob = scope.launch {
-            while (isActive) {
+            while (isActive && isScreenInteractive) {
                 delay(1000.milliseconds)
-                durationSeconds++
+                val baseMs = sessionStartedElapsedMs
+                durationSeconds = if (baseMs > 0L) {
+                    ((SystemClock.elapsedRealtime() - baseMs).coerceAtLeast(0L)) / 1000L
+                } else {
+                    durationSeconds + 1L
+                }
                 Bridge.elapsedOverride.value = durationSeconds
                 // Throttle TrafficStats IPC fallback to every 2 seconds to cut wakeups and procfs overhead.
                 if (useTrafficStatsFallback && !hasManualTraffic && durationSeconds % 2L == 0L) {
@@ -2041,9 +2051,35 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
         }
     }
 
+    /**
+     * Suspends 1-second duration timer ticks when screen is off / Doze, then catches up elapsed
+     * time accurately via [SystemClock.elapsedRealtime] as soon as the screen wakes up.
+     */
+    fun setScreenInteractive(interactive: Boolean) {
+        isScreenInteractive = interactive
+        val st = status.value
+        val activeSession = st == ConnectionStatus.RUNNING || st == ConnectionStatus.TUN_ACTIVE
+        if (activeSession && sessionStartedElapsedMs > 0L) {
+            durationSeconds = ((SystemClock.elapsedRealtime() - sessionStartedElapsedMs).coerceAtLeast(0L)) / 1000L
+            Bridge.elapsedOverride.value = durationSeconds
+        }
+        if (!interactive) {
+            timerJob?.cancel()
+            timerJob = null
+        } else if (activeSession) {
+            if (useTrafficStatsFallback && !hasManualTraffic) {
+                runCatching { updateTrafficFromStats() }
+            }
+            if (timerJob?.isActive != true) {
+                launchTimerLoop()
+            }
+        }
+    }
+
     private fun startTimer() {
         timerJob?.cancel()
         durationSeconds = 0L
+        sessionStartedElapsedMs = SystemClock.elapsedRealtime()
         prevTotalTx = 0L
         prevTotalRx = 0L
         launchTimerLoop()
@@ -2055,6 +2091,7 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
     }
 
     private fun resumeTimer() {
+        if (!isScreenInteractive) return
         if (timerJob?.isActive == true) return
         launchTimerLoop()
     }
@@ -2062,6 +2099,7 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
     private fun stopTimer() {
         timerJob?.cancel()
         timerJob = null
+        sessionStartedElapsedMs = 0L
         durationSeconds = 0L
         Bridge.elapsedOverride.value = 0L
         Bridge.trafficOverride.value = SessionTraffic()

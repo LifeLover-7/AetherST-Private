@@ -17,6 +17,7 @@ import javax.net.ssl.SSLPeerUnverifiedException
 import javax.net.ssl.SSLSession
 import javax.net.ssl.StandardConstants
 import javax.net.ssl.TrustManager
+import javax.net.ssl.X509ExtendedTrustManager
 
 /**
  * Official GlobalSign cross-signed intermediate certificate (`r5e46cross2019.crt`):
@@ -68,7 +69,46 @@ private val globalSignR5E46CrossIntermediate: X509Certificate? by lazy {
     }.getOrNull()
 }
 
+internal expect fun createFirefoxPlatformTrustManager(): X509ExtendedTrustManager
+
 internal expect fun createFirefoxEdgeTrustManagers(expectedHost: String): Array<TrustManager>
+
+/**
+ * Distinguishes actual X.509 certificate / hostname / trust-anchor failures (never retried)
+ * from transient TLS transport / TCP handshake interruptions over proxy tunnels (safe to retry).
+ */
+internal fun isCertificateVerificationFailure(error: Throwable?): Boolean {
+    var current = error
+    val visited = HashSet<Throwable>()
+    while (current != null && visited.add(current)) {
+        if (current is CertificateException ||
+            current is CertPathValidatorException ||
+            current is CertPathBuilderException ||
+            current is SSLPeerUnverifiedException
+        ) {
+            return true
+        }
+        val msg = current.message.orEmpty().lowercase()
+        if (msg.contains("certificate") ||
+            msg.contains("certpath") ||
+            msg.contains("trust anchor") ||
+            msg.contains("certification path") ||
+            msg.contains("subjectaltname") ||
+            msg.contains("hostname") ||
+            msg.contains("pkix path") ||
+            msg.contains("unknown_ca") ||
+            msg.contains("bad_certificate") ||
+            msg.contains("expired") ||
+            msg.contains("revoked") ||
+            msg.contains("self signed") ||
+            msg.contains("self-signed")
+        ) {
+            return true
+        }
+        current = current.cause
+    }
+    return false
+}
 
 internal fun formatCertChainSummary(chain: Array<out X509Certificate>?): String =
     chain.orEmpty().mapIndexed { index, cert ->
