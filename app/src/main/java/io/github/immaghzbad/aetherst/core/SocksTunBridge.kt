@@ -1079,8 +1079,13 @@ class SocksTunBridge(
         val uid = ownerUid(protocol, local, remote)
         if (uid != -1) {
             if (uidCache.size >= 4096) {
-                val it = uidCache.keys.iterator()
-                repeat(512) { if (it.hasNext()) { it.next(); it.remove() } }
+                val iter = uidCache.keys.iterator()
+                var evicted = 0
+                while (evicted < 512 && iter.hasNext()) {
+                    iter.next()
+                    iter.remove()
+                    evicted++
+                }
             }
             uidCache[key] = uid
         }
