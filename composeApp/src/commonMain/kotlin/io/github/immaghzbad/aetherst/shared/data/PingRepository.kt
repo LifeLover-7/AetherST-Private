@@ -74,22 +74,29 @@ object PingRepository {
                 val (tcpMs, tcpErr) = measureTcpConnect(target.host, target.port, resolvedHost, resolvedPort, useProxy)
                 if (tcpMs < 0) {
                     evictPooledConnections()
-                    return@withContext -1L to (tcpErr ?: "TCP failed")
+                    return@withContext Triple(-1L, -1L, tcpErr ?: "TCP failed")
                 }
                 val (httpMs, httpErr) = measureHttpWarm(url, resolvedHost, resolvedPort, useProxy)
                 if (httpMs < 0) {
                     evictPooledConnections()
-                    return@withContext -1L to (httpErr ?: "HTTP failed")
+                    return@withContext Triple(-1L, tcpMs, httpErr ?: "HTTPS probe failed")
                 }
-                httpMs to null
+                // Report proxy TCP-connect latency as the ping metric. The HTTPS request
+                // remains a separate reachability check; TLS/HTTP server time must not be
+                // mislabeled as network latency.
+                Triple(tcpMs, httpMs, null)
             }
             if (result.first >= 0) {
                 _pingState.value = PingState(ms = result.first, isPinging = false)
-                LogRepository.i("Ping: ${result.first}ms via $pingUrl", "Ping")
+                LogRepository.i("Ping: ${result.first}ms TCP connect (HTTPS probe=${result.second}ms) via $pingUrl", "Ping")
             } else {
-                val reason = result.second ?: "Timeout"
+                val reason = result.third ?: "Timeout"
                 _pingState.value = PingState(ms = -1, isPinging = false, error = reason)
-                LogRepository.w("Ping failed: $reason", "Ping")
+                if (result.second >= 0) {
+                    LogRepository.w("TCP connect completed in ${result.second}ms but HTTPS probe failed: $reason", "Ping")
+                } else {
+                    LogRepository.w("Ping failed: $reason", "Ping")
+                }
             }
         } finally {
             mutex.unlock()
