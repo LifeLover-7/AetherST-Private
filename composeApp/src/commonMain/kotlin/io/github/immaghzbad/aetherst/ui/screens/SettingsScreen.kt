@@ -591,7 +591,11 @@ private fun ConnectionPage(
                 val providerIdx = if (config.chainProvider == ChainProvider.TOR) 1 else 0
                 IosPickerRow(icon = Icons.Default.Shield, iconBg = AppPalette.accentVariant, title = strings.CHAIN_PROVIDER, value = providerOptions[providerIdx], options = providerOptions, onOptionSelected = { idx ->
                     val provider = if (idx == 1) ChainProvider.TOR else ChainProvider.PSIPHON
-                    onUpdateConfig(config.copy(chainProvider = provider, psiphonEnabled = if (provider == ChainProvider.TOR) false else config.psiphonEnabled, torEnabled = if (provider == ChainProvider.PSIPHON) false else config.torEnabled))
+                    onUpdateConfig(config.copy(
+                        chainProvider = provider,
+                        psiphonEnabled = if (provider == ChainProvider.TOR) false else config.psiphonEnabled,
+                        torEnabled = provider == ChainProvider.TOR
+                    ))
                 })
                 if (config.chainProvider == ChainProvider.PSIPHON) {
                     AppDivider()
