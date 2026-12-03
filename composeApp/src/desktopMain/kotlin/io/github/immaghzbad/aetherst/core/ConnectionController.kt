@@ -84,6 +84,7 @@ actual object ConnectionController {
         @Volatile private var tunnelModeStarted = false
         @Volatile private var activeTargetPort = 2020
         @Volatile private var activeUpstreamPort = -1
+        @Volatile private var activeUpstreamHost = "127.0.0.1"
         @Volatile private var isPsiphonActive = false
         @Volatile private var isUserInitiatedStop = false
         @Volatile private var lastTrafficFetchMs = 0L
@@ -176,10 +177,14 @@ actual object ConnectionController {
             val isWindowsOs = System.getProperty("os.name").orEmpty().lowercase().contains("win")
 
             // Pre-flight validation BEFORE touching Layer-1 core, firewall, or Wintun
-            if ((rawConfig.connectionMode == ConnectionMode.TUNNEL || rawConfig.killSwitch) &&
+            if ((rawConfig.connectionMode.isFullSystemTun() || rawConfig.killSwitch) &&
                 isWindowsOs && !Elevation.isElevated()
             ) {
                 throw IllegalStateException("Administrator privileges are required for TUN mode and Kill Switch on Windows.")
+            }
+            if (rawConfig.connectionMode == ConnectionMode.HOTSPOT_TUNNEL) {
+                doStartHotspotTunnel(attemptId, rawConfig, workDir)
+                return
             }
             if (rawConfig.exitNodeMode == ExitNodeMode.FIREFOX_VPN && rawConfig.firefoxVpnToken.isBlank()) {
                 throw IllegalStateException("Firefox VPN requires signing in first. Open the Firefox VPN login dialog to authenticate.")
@@ -641,6 +646,456 @@ actual object ConnectionController {
             }
         }
 
+        private suspend fun doStartHotspotTunnel(
+            attemptId: Long,
+            rawConfig: AetherConfig,
+            workDir: File
+        ) {
+            val requestedPort = rawConfig.hotspotSocksPort.takeIf { it in 1..65535 } ?: 2028
+            val manualHost = rawConfig.hotspotSocksHost.trim()
+            LogRepository.i(
+                "[HotspotTun] Initializing Proxy to Full-System Tunnel mode (host=${manualHost.ifEmpty { "Auto-Gateway" }}, port=$requestedPort, attempt=$attemptId)...",
+                "HotspotTun"
+            )
+            HotspotTunnelStatusRegistry.update {
+                HotspotTunnelDiagnostics(
+                    active = false,
+                    stageMessage = "Stage 1/6: Discovering active Wi-Fi Hotspot adapter & gateway...",
+                    wifiAdapter = "Scanning...",
+                    gatewayIp = manualHost.ifEmpty { "Auto-Detecting..." },
+                    targetSocksEndpoint = "${manualHost.ifEmpty { "Auto" }}:$requestedPort",
+                    socksProbeStatus = "Pending",
+                    tunAdapterStatus = "Preparing",
+                    dnsProtectionStatus = "Pending",
+                    ipv6ProtectionStatus = "Pending",
+                    killSwitchStatus = if (rawConfig.killSwitch) "Preparing" else "Disabled"
+                )
+            }
+
+            val (physicalInfo, coreExesForSecurity, singBoxBin) = coroutineScope {
+                val physDef = async(Dispatchers.IO) { DesktopRoutingManager.detectPhysicalInterface() }
+                val srsDef = async(Dispatchers.IO) { runCatching { DesktopRoutingManager.resolveSrsBundle(workDir) } }
+                val binsDef = async(Dispatchers.IO) {
+                    requiredDesktopBinaryNames(rawConfig)
+                        .mapNotNull { name ->
+                            runCatching { io.github.immaghzbad.aetherst.shared.core.getBinaryManager(context).prepareBinary(name) }.getOrNull()
+                        }
+                        .toSet()
+                }
+                val sbDef = async(Dispatchers.IO) {
+                    io.github.immaghzbad.aetherst.shared.core.getBinaryManager(context).prepareBinary("sing-box")
+                }
+                srsDef.await()
+                Triple(physDef.await(), binsDef.await(), sbDef.await())
+            }
+            ensureAttemptActive(attemptId)
+
+            val candidates = DesktopRoutingManager.discoverHotspotGatewayCandidates(manualHost, physicalInfo)
+            if (candidates.isEmpty()) {
+                val msg = "No active Wi-Fi/Hotspot gateway IP detected. Connect Windows to your Android hotspot or enter the gateway IP manually."
+                HotspotTunnelStatusRegistry.update {
+                    it.copy(
+                        stageMessage = msg,
+                        wifiAdapter = physicalInfo.interfaceAlias.ifBlank { "No Active Gateway" },
+                        gatewayIp = "Not Found",
+                        socksProbeStatus = "Failed (No Gateway)",
+                        lastError = msg
+                    )
+                }
+                throw IllegalStateException(msg)
+            }
+
+            val candidatePorts = buildList {
+                add(requestedPort)
+                if (manualHost.isEmpty() && requestedPort == 2028) {
+                    add(2020)
+                    add(10808)
+                }
+            }.distinct()
+
+            var verifiedCandidate: DesktopRoutingManager.HotspotEndpointCandidate? = null
+            var verifiedPort = requestedPort
+            var lastProbeOutcome = DesktopRoutingManager.SocksProbeOutcome.UNREACHABLE
+
+            _status.value = ConnectionStatus.VALIDATING
+            for (cand in candidates) {
+                for (p in candidatePorts) {
+                    ensureAttemptActive(attemptId)
+                    HotspotTunnelStatusRegistry.update {
+                        it.copy(
+                            stageMessage = "Stage 2/6: Probing Android SOCKS5 proxy at ${cand.gatewayIp}:$p...",
+                            wifiAdapter = cand.interfaceAlias,
+                            gatewayIp = if (cand.autoDiscovered) "${cand.gatewayIp} (Auto)" else "${cand.gatewayIp} (Manual)",
+                            targetSocksEndpoint = "${cand.gatewayIp}:$p",
+                            socksProbeStatus = "Probing ${cand.gatewayIp}:$p..."
+                        )
+                    }
+                    val outcome = withContext(Dispatchers.IO) {
+                        DesktopRoutingManager.probeSocks5Greeting(cand.gatewayIp, p, timeoutMs = 2_400)
+                    }
+                    lastProbeOutcome = outcome
+                    if (outcome == DesktopRoutingManager.SocksProbeOutcome.OK) {
+                        verifiedCandidate = cand
+                        verifiedPort = p
+                        break
+                    }
+                }
+                if (verifiedCandidate != null) break
+            }
+
+            val chosen = verifiedCandidate ?: run {
+                val primaryGw = candidates.first().gatewayIp
+                val msg = when (lastProbeOutcome) {
+                    DesktopRoutingManager.SocksProbeOutcome.NOT_SOCKS5 ->
+                        "Endpoint $primaryGw:$requestedPort is reachable but rejected RFC 1928 SOCKS5 negotiation."
+                    else ->
+                        "Cannot reach Android SOCKS5 proxy at $primaryGw:$requestedPort (connection refused/timed out). Verify that AetherST VPN is connected on your phone and 'Share via Hotspot' is enabled."
+                }
+                HotspotTunnelStatusRegistry.update {
+                    it.copy(
+                        stageMessage = msg,
+                        socksProbeStatus = "Failed (${lastProbeOutcome.name})",
+                        lastError = msg
+                    )
+                }
+                throw IllegalStateException(msg)
+            }
+
+            val gatewayIp = chosen.gatewayIp
+            LogRepository.i(
+                "[HotspotTun] Verified SOCKS5 greeting on $gatewayIp:$verifiedPort via interface '${chosen.interfaceAlias}' (auto=${chosen.autoDiscovered})",
+                "HotspotTun"
+            )
+
+            // Verify end-to-end HTTP connectivity through the phone's SOCKS5 proxy before touching Windows routes/DNS
+            HotspotTunnelStatusRegistry.update {
+                it.copy(
+                    stageMessage = "Stage 3/6: Verifying end-to-end internet connectivity via $gatewayIp:$verifiedPort...",
+                    socksProbeStatus = "Handshake OK — Verifying E2E HTTP..."
+                )
+            }
+            val phoneE2eOk = verifyLayer1EgressConnectivity(gatewayIp, verifiedPort, timeoutMs = 2_500L)
+            if (!phoneE2eOk) {
+                val msg = "Android SOCKS5 proxy at $gatewayIp:$verifiedPort is open, but end-to-end internet probe failed. Check that the VPN tunnel on your phone has active internet access."
+                HotspotTunnelStatusRegistry.update {
+                    it.copy(
+                        stageMessage = msg,
+                        socksProbeStatus = "Handshake OK, No Upstream Internet",
+                        lastError = msg
+                    )
+                }
+                throw IllegalStateException(msg)
+            }
+            HotspotTunnelStatusRegistry.update {
+                it.copy(
+                    socksProbeStatus = "Verified ($gatewayIp:$verifiedPort SOCKS5 + E2E OK)"
+                )
+            }
+
+            ensureAttemptActive(attemptId)
+            _status.value = ConnectionStatus.DATAPLANE_VALIDATED
+
+            val bypassPrecomputeDeferred = scope.async(Dispatchers.IO) {
+                computeBypassExesLocked(rawConfig, coreExesForSecurity)
+            }
+
+            if (rawConfig.killSwitch) {
+                HotspotTunnelStatusRegistry.update {
+                    it.copy(
+                        stageMessage = "Stage 4/6: Activating scoped Windows Firewall Kill Switch...",
+                        killSwitchStatus = "Activating..."
+                    )
+                }
+                val ksBypassExes = when {
+                    rawConfig.strictKillSwitch -> emptySet()
+                    rawConfig.tunnelAllApps -> rawConfig.excludedPackages
+                    else -> bypassPrecomputeDeferred.await()
+                }
+                val ksOk = DesktopKillSwitch.enable(
+                    dataDir = workDir,
+                    mode = ConnectionMode.HOTSPOT_TUNNEL,
+                    coreExes = coreExesForSecurity,
+                    bypassExes = ksBypassExes,
+                    strict = rawConfig.strictKillSwitch,
+                    tunName = TunHelper.TUN_NAME,
+                    hotspotGatewayIp = gatewayIp,
+                    hotspotSocksPort = verifiedPort
+                )
+                if (!ksOk) {
+                    val msg = "Failed to activate Windows Firewall Kill Switch for Hotspot Tunnel (ensure Administrator rights)"
+                    HotspotTunnelStatusRegistry.update { it.copy(killSwitchStatus = "Failed", lastError = msg) }
+                    throw IllegalStateException(msg)
+                }
+                HotspotTunnelStatusRegistry.update {
+                    it.copy(killSwitchStatus = "Active (Scoped $gatewayIp:$verifiedPort + DHCP, Direct :53 Blocked)")
+                }
+            } else {
+                HotspotTunnelStatusRegistry.update {
+                    it.copy(killSwitchStatus = "Inactive (Standard Wintun Route & DNS Protection)")
+                }
+            }
+
+            baseRx = 0L
+            lastTrafficFetchMs = 0L
+            lastWintunPair = Pair(0L, 0L)
+
+            val configuredUserSocks = rawConfig.socksPort.toIntOrNull() ?: 2020
+            val configuredUserHttp = (rawConfig.httpPort.toIntOrNull() ?: 2021).let {
+                if (it == configuredUserSocks) configuredUserSocks + 1 else it
+            }
+
+            activeUpstreamHost = gatewayIp
+            activeUpstreamPort = verifiedPort
+
+            HotspotTunnelStatusRegistry.update {
+                it.copy(stageMessage = "Stage 4/6: Starting Unified Sing-box Router -> $gatewayIp:$verifiedPort...")
+            }
+            val routerStarted = DesktopRoutingManager.start(
+                singBoxPath = singBoxBin,
+                dataDir = workDir,
+                config = rawConfig,
+                routerSocksPort = configuredUserSocks,
+                routerHttpPort = configuredUserHttp,
+                upstreamSocksPort = verifiedPort,
+                physicalInfo = physicalInfo,
+                attemptId = attemptId,
+                upstreamSocksHost = gatewayIp
+            )
+            if (!routerStarted) {
+                val msg = DesktopRoutingManager.lastErrorMessage ?: "Unified Sing-box Router failed to start for Hotspot Tunnel"
+                HotspotTunnelStatusRegistry.update { it.copy(lastError = msg) }
+                throw IllegalStateException(msg)
+            }
+
+            activeTargetPort = configuredUserSocks
+            _status.value = ConnectionStatus.SOCKS_READY
+            LogRepository.i(
+                "[HotspotTun] Stage 4/6: Local router ready on 127.0.0.1:$configuredUserSocks/$configuredUserHttp -> Android Hotspot $gatewayIp:$verifiedPort",
+                "HotspotTun"
+            )
+
+            _status.value = ConnectionStatus.VALIDATING
+            HotspotTunnelStatusRegistry.update {
+                it.copy(
+                    stageMessage = "Stage 5/6: Starting Wintun (${TunHelper.TUN_NAME}) & binding DNS/IPv6 leak protection...",
+                    tunAdapterStatus = "Starting Wintun..."
+                )
+            }
+            val precomputedBypass = bypassPrecomputeDeferred.await()
+            startTunnelMode(
+                config = rawConfig,
+                targetPort = configuredUserSocks,
+                precomputedCoreExes = coreExesForSecurity,
+                precomputedBypassExes = precomputedBypass,
+                extraHotspotEndpointIps = listOf(gatewayIp)
+            )
+            ensureAttemptActive(attemptId)
+            _status.value = ConnectionStatus.TUN_ACTIVE
+            HotspotTunnelStatusRegistry.update {
+                it.copy(
+                    stageMessage = "Stage 6/6: Verifying full-system TUN data plane...",
+                    tunAdapterStatus = "Active (${TunHelper.TUN_NAME} ${TunHelper.TUN_IPV4})",
+                    dnsProtectionStatus = "Protected (${TunHelper.DNS_FAKE} -> Tunnel TCP DNS)",
+                    ipv6ProtectionStatus = if (rawConfig.ipv6Leak) "Blocked (2000::/3 + IPv6 DNS Stripped)" else "Permitted"
+                )
+            }
+
+            val (e2eOk, tunDataplaneOk) = coroutineScope {
+                val e2eDef = async { verifyEndToEndConnectivity("127.0.0.1", configuredUserSocks, timeoutMs = 6000L) }
+                val tunDef = async { verifyTunDataplaneConnectivity(timeoutMs = 3500L) }
+                e2eDef.await() to tunDef.await()
+            }
+            if (!e2eOk) {
+                val msg = "End-to-end traffic verification through local router (127.0.0.1:$configuredUserSocks -> $gatewayIp:$verifiedPort) failed"
+                HotspotTunnelStatusRegistry.update { it.copy(lastError = msg) }
+                throw IllegalStateException(msg)
+            }
+            if (!tunDataplaneOk) {
+                val msg = "Wintun is active, but direct OS-routed HTTPS traffic did not pass through the Hotspot TUN data plane"
+                HotspotTunnelStatusRegistry.update { it.copy(lastError = msg) }
+                throw IllegalStateException(msg)
+            }
+
+            ensureAttemptActive(attemptId)
+            _status.value = ConnectionStatus.RUNNING
+            HotspotTunnelStatusRegistry.update {
+                it.copy(
+                    active = true,
+                    stageMessage = "Connected — Full-System Wintun via Android Hotspot ($gatewayIp:$verifiedPort)",
+                    lastError = null
+                )
+            }
+            LogRepository.i(
+                "[HotspotTun] Full-System Hotspot Tunnel ACTIVE via $gatewayIp:$verifiedPort (interface=${chosen.interfaceAlias})",
+                "HotspotTun"
+            )
+            startTimer()
+            startHotspotTunnelWatchdog(
+                attemptId = attemptId,
+                effectiveConfig = rawConfig,
+                initialGatewayIp = gatewayIp,
+                initialHotspotPort = verifiedPort,
+                userSocksPort = configuredUserSocks,
+                userHttpPort = configuredUserHttp
+            )
+            DesktopRoutingManager.scheduleSafeSrsUpdateIfNeeded(singBoxBin, workDir, configuredUserSocks)
+            scope.launch {
+                delay(400.milliseconds)
+                if (activeAttemptId.get() != attemptId || isUserInitiatedStop) return@launch
+                IpInfoRepository.fetchIpInfo("127.0.0.1", configuredUserSocks, useProxy = true, provider = rawConfig.ipInfoProvider)
+            }
+        }
+
+        private fun startHotspotTunnelWatchdog(
+            attemptId: Long,
+            effectiveConfig: AetherConfig,
+            initialGatewayIp: String,
+            initialHotspotPort: Int,
+            userSocksPort: Int,
+            userHttpPort: Int
+        ) {
+            watchdogJob?.cancel()
+            watchdogJob = scope.launch {
+                var currentGw = initialGatewayIp
+                var currentPort = initialHotspotPort
+                var consecutiveFailures = 0
+                while (isActive && !isUserInitiatedStop && activeAttemptId.get() == attemptId) {
+                    delay(4000.milliseconds)
+                    if (isUserInitiatedStop || activeAttemptId.get() != attemptId) break
+                    val routerAlive = DesktopRoutingManager.isActive() && probePort("127.0.0.1", userSocksPort)
+                    val tunAlive = TunHelper.isActive()
+                    val upstreamAlive = withContext(Dispatchers.IO) {
+                        DesktopRoutingManager.probeSocks5Greeting(currentGw, currentPort, timeoutMs = 1_800) ==
+                            DesktopRoutingManager.SocksProbeOutcome.OK
+                    }
+                    if (routerAlive && tunAlive && upstreamAlive) {
+                        consecutiveFailures = 0
+                        if (_status.value == ConnectionStatus.RECONNECTING) {
+                            _status.value = ConnectionStatus.RUNNING
+                        }
+                        continue
+                    }
+
+                    consecutiveFailures++
+                    LogRepository.w(
+                        "[HotspotTun] Watchdog detected degradation (#$consecutiveFailures): upstream=$upstreamAlive ($currentGw:$currentPort), router=$routerAlive, tun=$tunAlive",
+                        "HotspotTun"
+                    )
+                    if (consecutiveFailures < 2 && routerAlive && tunAlive) {
+                        continue
+                    }
+
+                    if (!effectiveConfig.smartReconnect) {
+                        val msg = "Android Hotspot SOCKS5 connection dropped ($currentGw:$currentPort)"
+                        HotspotTunnelStatusRegistry.update {
+                            it.copy(active = false, stageMessage = msg, socksProbeStatus = "Disconnected", lastError = msg)
+                        }
+                        _lastError.value = msg
+                        _status.value = ConnectionStatus.ERROR
+                        doStop(clearKillSwitch = !(effectiveConfig.killSwitch && effectiveConfig.strictKillSwitch))
+                        break
+                    }
+
+                    _status.value = ConnectionStatus.RECONNECTING
+                    HotspotTunnelStatusRegistry.update {
+                        it.copy(
+                            active = false,
+                            stageMessage = "Reconnecting to Android Hotspot SOCKS5 proxy...",
+                            socksProbeStatus = "Reconnecting ($currentGw:$currentPort)..."
+                        )
+                    }
+
+                    val workDir = File(getSystemUtils(context).getFilesDir()).apply { mkdirs() }
+                    val phys = withContext(Dispatchers.IO) { DesktopRoutingManager.detectPhysicalInterface() }
+                    val candidates = DesktopRoutingManager.discoverHotspotGatewayCandidates(effectiveConfig.hotspotSocksHost, phys)
+                    val requestedPort = effectiveConfig.hotspotSocksPort.takeIf { it in 1..65535 } ?: 2028
+                    val ports = if (effectiveConfig.hotspotSocksHost.isBlank() && requestedPort == 2028) {
+                        listOf(2028, 2020, 10808)
+                    } else {
+                        listOf(requestedPort)
+                    }
+
+                    var recoveredGw: String? = null
+                    var recoveredPort = currentPort
+                    var recoveredAlias = phys.interfaceAlias.ifBlank { "Wi-Fi" }
+                    for (c in candidates) {
+                        for (p in ports) {
+                            val ok = withContext(Dispatchers.IO) {
+                                DesktopRoutingManager.probeSocks5Greeting(c.gatewayIp, p, timeoutMs = 2_000) ==
+                                    DesktopRoutingManager.SocksProbeOutcome.OK
+                            }
+                            if (ok && verifyLayer1EgressConnectivity(c.gatewayIp, p, timeoutMs = 2_200L)) {
+                                recoveredGw = c.gatewayIp
+                                recoveredPort = p
+                                recoveredAlias = c.interfaceAlias
+                                break
+                            }
+                        }
+                        if (recoveredGw != null) break
+                    }
+
+                    if (recoveredGw == null) {
+                        continue
+                    }
+
+                    val gwChanged = recoveredGw != currentGw || recoveredPort != currentPort
+                    currentGw = recoveredGw
+                    currentPort = recoveredPort
+                    activeUpstreamHost = currentGw
+                    activeUpstreamPort = currentPort
+
+                    val singBoxBin = runCatching {
+                        io.github.immaghzbad.aetherst.shared.core.getBinaryManager(context).prepareBinary("sing-box")
+                    }.getOrNull() ?: continue
+
+                    if (!routerAlive || gwChanged) {
+                        DesktopRoutingManager.start(
+                            singBoxPath = singBoxBin,
+                            dataDir = workDir,
+                            config = effectiveConfig,
+                            routerSocksPort = userSocksPort,
+                            routerHttpPort = userHttpPort,
+                            upstreamSocksPort = currentPort,
+                            physicalInfo = phys,
+                            attemptId = attemptId,
+                            upstreamSocksHost = currentGw
+                        )
+                    }
+                    if (!tunAlive || gwChanged) {
+                        if (gwChanged && TunHelper.isActive()) {
+                            TunHelper.stop(waitMs = 4_000L)
+                        }
+                        tunnelModeStarted = false
+                        runCatching {
+                            startTunnelMode(
+                                config = effectiveConfig,
+                                targetPort = userSocksPort,
+                                extraHotspotEndpointIps = listOf(currentGw)
+                            )
+                        }
+                    }
+
+                    if (verifyEndToEndConnectivity("127.0.0.1", userSocksPort, timeoutMs = 4500L)) {
+                        consecutiveFailures = 0
+                        _status.value = ConnectionStatus.RUNNING
+                        HotspotTunnelStatusRegistry.update {
+                            it.copy(
+                                active = true,
+                                wifiAdapter = recoveredAlias,
+                                gatewayIp = "$currentGw (Auto)",
+                                targetSocksEndpoint = "$currentGw:$currentPort",
+                                socksProbeStatus = "Verified ($currentGw:$currentPort SOCKS5 + E2E OK)",
+                                tunAdapterStatus = "Active (${TunHelper.TUN_NAME} ${TunHelper.TUN_IPV4})",
+                                stageMessage = "Connected — Full-System Wintun via Android Hotspot ($currentGw:$currentPort)",
+                                lastError = null
+                            )
+                        }
+                        LogRepository.i("[HotspotTun] Watchdog recovered Hotspot Tunnel on $currentGw:$currentPort", "HotspotTun")
+                    }
+                }
+            }
+        }
+
         private suspend fun runLayer1Attempt(
             attemptConfig: AetherConfig,
             internalCoreSocks: Int,
@@ -732,9 +1187,14 @@ actual object ConnectionController {
         }
 
         private fun requiredDesktopBinaryNames(config: AetherConfig): List<String> = buildList {
+            if (config.connectionMode == ConnectionMode.HOTSPOT_TUNNEL) {
+                add("sing-box")
+                add("hev-socks5-tunnel")
+                return@buildList
+            }
             add("aether")
             add("sing-box")
-            if (config.connectionMode == ConnectionMode.TUNNEL) {
+            if (config.connectionMode.isFullSystemTun()) {
                 add("hev-socks5-tunnel")
             }
             if (config.exitNodeMode == ExitNodeMode.PSIPHON_POOL || config.psiphonEnabled) {
@@ -750,7 +1210,7 @@ actual object ConnectionController {
             precomputed: Set<String>
         ): Set<String> {
             if (precomputed.isNotEmpty()) return precomputed
-            if (!config.killSwitch && config.connectionMode != ConnectionMode.TUNNEL) return emptySet()
+            if (!config.killSwitch && !config.connectionMode.isFullSystemTun()) return emptySet()
             return withContext(Dispatchers.IO) {
                 requiredDesktopBinaryNames(config)
                     .mapNotNull { name ->
@@ -1496,7 +1956,8 @@ actual object ConnectionController {
             config: AetherConfig,
             targetPort: Int,
             precomputedCoreExes: Set<String> = emptySet(),
-            precomputedBypassExes: Set<String>? = null
+            precomputedBypassExes: Set<String>? = null,
+            extraHotspotEndpointIps: List<String> = emptyList()
         ) {
             if (tunnelModeStarted) return
             tunnelModeStarted = true
@@ -1533,10 +1994,14 @@ actual object ConnectionController {
                     .toSet()
             }
 
-            // Only Layer-1 outer physical endpoints need direct host routes; Layer-2 exits dial over 127.0.0.1:$internalCoreSocks
+            // Only Layer-1 outer physical endpoints (or the Android hotspot gateway IP in HOTSPOT_TUNNEL mode)
+            // need direct host routes; Layer-2 exits dial over 127.0.0.1:$internalCoreSocks
             val extraEndpointIps = buildList {
-                if (config.peer.isNotBlank()) add(config.peer)
-                if (config.wgPeer.isNotBlank()) add(config.wgPeer)
+                if (config.connectionMode != ConnectionMode.HOTSPOT_TUNNEL) {
+                    if (config.peer.isNotBlank()) add(config.peer)
+                    if (config.wgPeer.isNotBlank()) add(config.wgPeer)
+                }
+                addAll(extraHotspotEndpointIps)
             }
 
             val effectiveBypassExes = precomputedBypassExes ?: computeBypassExesLocked(config, coreExes)
@@ -1715,6 +2180,10 @@ actual object ConnectionController {
             ActiveProxyProvider.firefoxVpnPort = null
             ActiveProxyProvider.customSocks5Port = null
             isPsiphonActive = false
+            activeUpstreamHost = "127.0.0.1"
+            if (isUserInitiatedStop) {
+                HotspotTunnelStatusRegistry.reset()
+            }
 
             try { getSystemUtils(context).clearSystemProxy() } catch (_: Throwable) {}
         }

@@ -127,13 +127,15 @@ object DesktopKillSwitch {
         tunName: String,
         coreExes: Set<String>,
         bypassExes: Set<String>,
-        strict: Boolean
+        strict: Boolean,
+        hotspotGatewayIp: String = "",
+        hotspotSocksPort: Int = 2028
     ): String {
         val statePath = File(dataDir, STATE_FILE).absolutePath.replace("'", "''")
         val validCores = coreExes
             .filter { it.isNotBlank() && it.endsWith(".exe", ignoreCase = true) }
             .distinctBy { it.lowercase() }
-        val validBypass = if (mode == ConnectionMode.TUNNEL && !strict) {
+        val validBypass = if (mode.isFullSystemTun() && !strict) {
             bypassExes
                 .filter { it.isNotBlank() && it.endsWith(".exe", ignoreCase = true) }
                 .distinctBy { it.lowercase() }
@@ -153,6 +155,8 @@ object DesktopKillSwitch {
         val safeTun = tunName.ifBlank { TunHelper.TUN_NAME }.replace("'", "''")
         val modeStr = mode.name
         val strictLit = if (strict) "\$true" else "\$false"
+        val safeHotspotGw = hotspotGatewayIp.trim().replace("'", "''")
+        val safeHotspotPort = hotspotSocksPort.coerceIn(1, 65535)
 
         val inner = """
             |${'$'}ErrorActionPreference = 'Stop'
@@ -253,9 +257,17 @@ object DesktopKillSwitch {
             |    Add-FastKsRule '${RULE_PREFIX}Allow_LAN4' '10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16'
             |    try { Add-FastKsRule '${RULE_PREFIX}Allow_LAN6' 'fe80::/10,fc00::/7' } catch {}
             |    Add-FastKsRule '${RULE_PREFIX}Allow_DHCP' ${'$'}null ${'$'}null ${'$'}null 17 '68' '67'
-            |    if ('$modeStr' -eq 'TUNNEL') {
+            |    if ('$modeStr' -eq 'TUNNEL' -or '$modeStr' -eq 'HOTSPOT_TUNNEL') {
             |      ${'$'}tunExists = [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | Where-Object { ${'$'}_.Name -eq '$safeTun' } | Select-Object -First 1
             |      if (${'$'}tunExists) { Add-FastKsRule '${RULE_PREFIX}Allow_TUN' ${'$'}null ${'$'}null '$safeTun' }
+            |    }
+            |    if ('$modeStr' -eq 'HOTSPOT_TUNNEL' -and '$safeHotspotGw' -ne '') {
+            |      Add-FastKsRule '${RULE_PREFIX}Allow_HotspotGateway_SOCKS' '$safeHotspotGw/32' ${'$'}null ${'$'}null 6 ${'$'}null '$safeHotspotPort'
+            |      ${'$'}blkDnsU = New-Object -ComObject HNetCfg.FWRule
+            |      ${'$'}blkDnsU.Name = '${RULE_PREFIX}Block_HotspotGateway_DNS_UDP'
+            |      ${'$'}blkDnsU.Direction = 2; ${'$'}blkDnsU.Action = 0; ${'$'}blkDnsU.Profiles = 0x7FFFFFFF; ${'$'}blkDnsU.Enabled = ${'$'}true
+            |      ${'$'}blkDnsU.Protocol = 17; ${'$'}blkDnsU.RemoteAddresses = '$safeHotspotGw/32'; ${'$'}blkDnsU.RemotePorts = '53'
+            |      ${'$'}fw.Rules.Add(${'$'}blkDnsU)
             |    }
             |    ${'$'}cores = @($coreEntries)
             |    foreach (${'$'}c in ${'$'}cores) {
@@ -274,10 +286,14 @@ object DesktopKillSwitch {
             |    New-NetFirewallRule -DisplayName '${RULE_PREFIX}Allow_LAN4' -Direction Outbound -Action Allow -Profile Any -RemoteAddress @('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16','169.254.0.0/16') -ErrorAction Stop | Out-Null
             |    New-NetFirewallRule -DisplayName '${RULE_PREFIX}Allow_LAN6' -Direction Outbound -Action Allow -Profile Any -RemoteAddress @('fe80::/10','fc00::/7') -ErrorAction SilentlyContinue | Out-Null
             |    New-NetFirewallRule -DisplayName '${RULE_PREFIX}Allow_DHCP' -Direction Outbound -Action Allow -Profile Any -Protocol UDP -LocalPort 68 -RemotePort 67 -ErrorAction Stop | Out-Null
-            |    if ('$modeStr' -eq 'TUNNEL') {
+            |    if ('$modeStr' -eq 'TUNNEL' -or '$modeStr' -eq 'HOTSPOT_TUNNEL') {
             |      if (Get-NetAdapter -Name '$safeTun' -ErrorAction SilentlyContinue) {
             |        New-NetFirewallRule -DisplayName '${RULE_PREFIX}Allow_TUN' -Direction Outbound -Action Allow -Profile Any -InterfaceAlias '$safeTun' -ErrorAction Stop | Out-Null
             |      }
+            |    }
+            |    if ('$modeStr' -eq 'HOTSPOT_TUNNEL' -and '$safeHotspotGw' -ne '') {
+            |      New-NetFirewallRule -DisplayName '${RULE_PREFIX}Allow_HotspotGateway_SOCKS' -Direction Outbound -Action Allow -Profile Any -Protocol TCP -RemoteAddress '$safeHotspotGw' -RemotePort $safeHotspotPort -ErrorAction Stop | Out-Null
+            |      New-NetFirewallRule -DisplayName '${RULE_PREFIX}Block_HotspotGateway_DNS_UDP' -Direction Outbound -Action Block -Profile Any -Protocol UDP -RemoteAddress '$safeHotspotGw' -RemotePort 53 -ErrorAction SilentlyContinue | Out-Null
             |    }
             |    ${'$'}cores = @($coreEntries)
             |    foreach (${'$'}c in ${'$'}cores) {
@@ -430,7 +446,9 @@ object DesktopKillSwitch {
         coreExes: Set<String>,
         bypassExes: Set<String> = emptySet(),
         strict: Boolean = false,
-        tunName: String = TunHelper.TUN_NAME
+        tunName: String = TunHelper.TUN_NAME,
+        hotspotGatewayIp: String = "",
+        hotspotSocksPort: Int = 2028
     ): Boolean {
         if (!System.getProperty("os.name").orEmpty().lowercase().contains("win")) return false
         if (!Elevation.isElevated()) {
@@ -441,7 +459,7 @@ object DesktopKillSwitch {
             try {
                 dataDir.mkdirs()
                 val scriptFile = File(dataDir, ENABLE_SCRIPT)
-                scriptFile.writeText(buildEnableScript(dataDir, mode, tunName, coreExes, bypassExes, strict), Charsets.UTF_8)
+                scriptFile.writeText(buildEnableScript(dataDir, mode, tunName, coreExes, bypassExes, strict, hotspotGatewayIp, hotspotSocksPort), Charsets.UTF_8)
                 val proc = ProcessBuilder(
                     "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
                     "-File", scriptFile.absolutePath

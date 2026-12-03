@@ -264,6 +264,96 @@ object DesktopRoutingManager {
         )
     }
 
+    data class HotspotEndpointCandidate(
+        val interfaceAlias: String,
+        val gatewayIp: String,
+        val autoDiscovered: Boolean
+    )
+
+    enum class SocksProbeOutcome {
+        OK,
+        UNREACHABLE,
+        NOT_SOCKS5
+    }
+
+    internal fun isPrivateHotspotGatewayIpv4(ip: String): Boolean {
+        val clean = ip.trim()
+        if (!isValidIpv4(clean)) return false
+        return isIpInCidr(clean, "192.168.0.0/16") ||
+            isIpInCidr(clean, "172.16.0.0/12") ||
+            isIpInCidr(clean, "10.0.0.0/8") ||
+            isIpInCidr(clean, "100.64.0.0/10")
+    }
+
+    /**
+     * Resolves ordered Android hotspot gateway candidates without ever hardcoding a single IP.
+     * If [manualHost] is provided, validates and uses it first; otherwise inspects the active
+     * Wi-Fi/physical adapter's default gateway, additional discovered gateways, and active /24
+     * subnet `.1` gateways from JVM NetworkInterfaces.
+     */
+    fun discoverHotspotGatewayCandidates(
+        manualHost: String,
+        physicalInfo: PhysicalInterfaceInfo = detectPhysicalInterface()
+    ): List<HotspotEndpointCandidate> {
+        val out = ArrayList<HotspotEndpointCandidate>()
+        val seen = HashSet<String>()
+        val manual = manualHost.trim()
+        val ifaceLabel = physicalInfo.interfaceAlias.ifBlank { "Wi-Fi / LAN" }
+        if (manual.isNotEmpty() && isValidIpv4(manual)) {
+            seen.add(manual)
+            out.add(HotspotEndpointCandidate(ifaceLabel, manual, autoDiscovered = false))
+        }
+        if (isPrivateHotspotGatewayIpv4(physicalInfo.gateway) && seen.add(physicalInfo.gateway)) {
+            out.add(HotspotEndpointCandidate(ifaceLabel, physicalInfo.gateway, autoDiscovered = true))
+        }
+        for (gw in physicalInfo.localGateways) {
+            if (isPrivateHotspotGatewayIpv4(gw) && seen.add(gw)) {
+                out.add(HotspotEndpointCandidate(ifaceLabel, gw, autoDiscovered = true))
+            }
+        }
+        for (cidr in physicalInfo.localSubnets) {
+            val slash = cidr.indexOf('/')
+            val netIp = if (slash > 0) cidr.substring(0, slash) else cidr
+            val parts = netIp.split('.')
+            if (parts.size == 4 && parts[3] == "0") {
+                val inferredGw = "${parts[0]}.${parts[1]}.${parts[2]}.1"
+                if (isPrivateHotspotGatewayIpv4(inferredGw) && seen.add(inferredGw)) {
+                    out.add(HotspotEndpointCandidate(ifaceLabel, inferredGw, autoDiscovered = true))
+                }
+            }
+        }
+        return out
+    }
+
+    /**
+     * Performs a real RFC 1928 SOCKS5 greeting (`0x05 0x01 0x00` -> `0x05 0x00`) against
+     * `<host>:<port>` so Windows verifies an active SOCKS5 listener on the phone before
+     * modifying system routes or starting Wintun.
+     */
+    fun probeSocks5Greeting(host: String, port: Int, timeoutMs: Int = 2_200): SocksProbeOutcome {
+        if (host.isBlank() || port !in 1..65535) return SocksProbeOutcome.UNREACHABLE
+        return try {
+            Socket().use { sock ->
+                sock.tcpNoDelay = true
+                sock.soTimeout = timeoutMs
+                sock.connect(InetSocketAddress(host, port), timeoutMs)
+                val out = sock.getOutputStream()
+                val ins = sock.getInputStream()
+                out.write(byteArrayOf(0x05, 0x01, 0x00))
+                out.flush()
+                val b0 = ins.read()
+                val b1 = ins.read()
+                if (b0 == 0x05 && b1 == 0x00) {
+                    SocksProbeOutcome.OK
+                } else {
+                    SocksProbeOutcome.NOT_SOCKS5
+                }
+            }
+        } catch (_: Exception) {
+            SocksProbeOutcome.UNREACHABLE
+        }
+    }
+
     fun detectPhysicalInterface(): PhysicalInterfaceInfo {
         val jvmSubnets = detectLocalIpv4SubnetsFromJvm()
         if (!System.getProperty("os.name").orEmpty().lowercase().contains("win")) {
@@ -283,7 +373,7 @@ object DesktopRoutingManager {
                   foreach (${'$'}ni in ${'$'}nis) {
                     if (${'$'}ni.OperationalStatus -ne [System.Net.NetworkInformation.OperationalStatus]::Up) { continue }
                     if (${'$'}ni.NetworkInterfaceType -eq [System.Net.NetworkInformation.NetworkInterfaceType]::Loopback) { continue }
-                    if (${'$'}ni.Name -eq 'AetherST' -or ${'$'}ni.Name -like '*Loopback*' -or ${'$'}ni.Description -like '*Loopback*') { continue }
+                    if (${'$'}ni.Name -eq 'AetherST' -or ${'$'}ni.Name -like '*Loopback*' -or ${'$'}ni.Description -like '*Loopback*' -or ${'$'}ni.Description -like '*VMware*' -or ${'$'}ni.Description -like '*VirtualBox*' -or ${'$'}ni.Name -like '*vEthernet*' -or ${'$'}ni.Name -like '*WSL*') { continue }
                     ${'$'}ipProps = ${'$'}ni.GetIPProperties()
                     foreach (${'$'}u4 in ${'$'}ipProps.UnicastAddresses) {
                       if (${'$'}u4.Address.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
@@ -314,7 +404,9 @@ object DesktopRoutingManager {
                       ${'$'}v4Props = ${'$'}ipProps.GetIPv4Properties()
                       if (${'$'}v4Props) { ${'$'}metric = [int]${'$'}v4Props.Index }
                     } catch {}
-                    if (${'$'}ni.NetworkInterfaceType -eq [System.Net.NetworkInformation.NetworkInterfaceType]::Ethernet -or ${'$'}ni.NetworkInterfaceType -eq [System.Net.NetworkInformation.NetworkInterfaceType]::Wireless80211) {
+                    if (${'$'}ni.NetworkInterfaceType -eq [System.Net.NetworkInformation.NetworkInterfaceType]::Wireless80211) {
+                      ${'$'}metric = ${'$'}metric - 200000
+                    } elseif (${'$'}ni.NetworkInterfaceType -eq [System.Net.NetworkInformation.NetworkInterfaceType]::Ethernet) {
                       ${'$'}metric = ${'$'}metric - 100000
                     }
                     if (${'$'}metric -lt ${'$'}bestMetric) {
@@ -454,7 +546,8 @@ object DesktopRoutingManager {
         routerHttpPort: Int,
         upstreamSocksPort: Int,
         physicalInfo: PhysicalInterfaceInfo,
-        attemptId: Long = -1L
+        attemptId: Long = -1L,
+        upstreamSocksHost: String = "127.0.0.1"
     ): Boolean = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
         synchronized(routerLifecycleLock) {
             stopLocked()
@@ -468,20 +561,23 @@ object DesktopRoutingManager {
                 val routerDir = File(dataDir, "routing").apply { mkdirs() }
                 val cfgFile = File(routerDir, "desktop-router.json")
 
-                val bindIface = if (config.connectionMode == ConnectionMode.TUNNEL) {
+                val isFullTun = config.connectionMode.isFullSystemTun()
+                val bindIface = if (isFullTun) {
                     physicalInfo.interfaceAlias.ifBlank { null }
                 } else {
                     null
                 }
 
                 val clashPort = runCatching { findFreeLoopbackPort(routerSocksPort, routerHttpPort, upstreamSocksPort) }.getOrNull()
-                val tcpOnlyUpstream = config.exitNodeMode == io.github.immaghzbad.aetherst.shared.model.ExitNodeMode.PSIPHON_POOL ||
-                    config.exitNodeMode == io.github.immaghzbad.aetherst.shared.model.ExitNodeMode.FIREFOX_VPN
-                val ipv4OnlyStack = config.connectionMode == ConnectionMode.TUNNEL ||
+                val tcpOnlyUpstream = config.connectionMode != ConnectionMode.HOTSPOT_TUNNEL && (
+                    config.exitNodeMode == io.github.immaghzbad.aetherst.shared.model.ExitNodeMode.PSIPHON_POOL ||
+                        config.exitNodeMode == io.github.immaghzbad.aetherst.shared.model.ExitNodeMode.FIREFOX_VPN
+                    )
+                val ipv4OnlyStack = isFullTun ||
                     config.ipv6Leak ||
                     config.effectiveIpMode() == io.github.immaghzbad.aetherst.shared.model.AetherIpMode.IPV4 ||
                     !physicalInfo.hasIpv6DefaultRoute
-                val routerListenAddr = if (config.shareHotspot) "0.0.0.0" else "127.0.0.1"
+                val routerListenAddr = if (config.shareHotspot && config.connectionMode != ConnectionMode.HOTSPOT_TUNNEL) "0.0.0.0" else "127.0.0.1"
 
                 val configJson = buildRouterConfig(
                     routerSocksPort = routerSocksPort,
@@ -495,12 +591,16 @@ object DesktopRoutingManager {
                     clashApiPort = clashPort,
                     preferIpv4OnlyDirect = ipv4OnlyStack,
                     forceIpv4TunnelDns = ipv4OnlyStack,
-                    directDnsServer = physicalInfo.primaryDns.takeIf { it.isNotBlank() && config.connectionMode == ConnectionMode.TUNNEL },
-                    rejectQuicUdp443 = shouldRejectQuicUdp443(config),
+                    // In HOTSPOT_TUNNEL mode without bypassIran, never send direct UDP DNS to the hotspot gateway
+                    directDnsServer = physicalInfo.primaryDns.takeIf {
+                        it.isNotBlank() && (config.connectionMode == ConnectionMode.TUNNEL || (config.connectionMode == ConnectionMode.HOTSPOT_TUNNEL && config.bypassIran))
+                    },
+                    rejectQuicUdp443 = if (config.connectionMode == ConnectionMode.HOTSPOT_TUNNEL) false else shouldRejectQuicUdp443(config),
                     rejectAllNonDnsUdp = tcpOnlyUpstream,
                     listenAddress = routerListenAddr,
                     localLanCidrs = physicalInfo.localSubnets,
-                    localGateways = physicalInfo.localGateways
+                    localGateways = physicalInfo.localGateways,
+                    upstreamSocksHost = upstreamSocksHost
                 )
                 cfgFile.writeText(configJson, Charsets.UTF_8)
 
@@ -611,7 +711,7 @@ object DesktopRoutingManager {
                 }
 
                 LogRepository.i(
-                    "[$TAG] Unified Sing-box Router active (pid=$launchedPid, attempt=$attemptId, SOCKS=$routerListenAddr:$routerSocksPort HTTP=$routerListenAddr:$routerHttpPort -> upstream 127.0.0.1:$upstreamSocksPort, bypassIran=${config.bypassIran}, customRules=${config.routingRules.size}, bindIface=${bindIface ?: "auto"})",
+                    "[$TAG] Unified Sing-box Router active (pid=$launchedPid, attempt=$attemptId, SOCKS=$routerListenAddr:$routerSocksPort HTTP=$routerListenAddr:$routerHttpPort -> upstream $upstreamSocksHost:$upstreamSocksPort, bypassIran=${config.bypassIran}, customRules=${config.routingRules.size}, bindIface=${bindIface ?: "auto"})",
                     TAG
                 )
                 true
@@ -815,7 +915,8 @@ object DesktopRoutingManager {
         rejectAllNonDnsUdp: Boolean = false,
         listenAddress: String = "127.0.0.1",
         localLanCidrs: List<String> = emptyList(),
-        localGateways: List<String> = emptyList()
+        localGateways: List<String> = emptyList(),
+        upstreamSocksHost: String = "127.0.0.1"
     ): String {
         val blockRules = userRules.filter { it.mode == RoutingMode.BLOCK }
         val tunnelRules = userRules.filter { it.mode == RoutingMode.TUNNEL }
@@ -888,12 +989,22 @@ object DesktopRoutingManager {
             }
         }
 
+        val cleanUpstreamHost = upstreamSocksHost.trim().ifBlank { "127.0.0.1" }
+        val isRemoteHotspotUpstream = cleanUpstreamHost != "127.0.0.1" &&
+            !cleanUpstreamHost.equals("localhost", ignoreCase = true) &&
+            cleanUpstreamHost != "::1"
         val outbounds = buildJsonArray {
             add(buildJsonObject {
                 put("type", "socks")
                 put("tag", "tunnel-out")
-                put("server", "127.0.0.1")
+                put("server", cleanUpstreamHost)
                 put("server_port", upstreamSocksPort)
+                // When upstreamSocksHost is the Android hotspot gateway (e.g. 192.168.43.1:2028),
+                // bind tunnel-out directly to the physical Wi-Fi NIC so upstream SOCKS5 packets
+                // never loop back into the Wintun adapter.
+                if (isRemoteHotspotUpstream && !bindInterface.isNullOrBlank()) {
+                    put("bind_interface", bindInterface)
+                }
             })
             add(buildJsonObject {
                 put("type", "direct")
