@@ -17,7 +17,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 class LocalDnsResolver(
     private val vpnService: VpnService,
     socksHost: String,
-    socksPort: Int
+    socksPort: Int,
+    private val useDoh: Boolean = false
 ) {
     @Volatile private var upstreamTarget: Pair<String, Int> = socksHost to socksPort
     private val dnsCache = DnsQueryCache()
@@ -62,21 +63,24 @@ class LocalDnsResolver(
     private data class DohResolver(val ip: String, val host: String)
 
     private fun resolveViaSocksWithRetry(query: ByteArray, serverIp: String): ByteArray? {
-        if (closed.get()) return null
-        val selected = dohResolverFor(serverIp)
-        val candidates = listOfNotNull(selected, DohResolver("1.1.1.1", "cloudflare-dns.com"))
-            .distinctBy { it.ip to it.host }
-        for (resolver in candidates) {
-            resolveViaSocksDoh(query, resolver)?.let { return it }
+        if (useDoh) {
             if (closed.get()) return null
+            val resolver = dohResolverFor(serverIp)
+            return resolveViaSocksDoh(query, resolver)
+                ?: if (!closed.get() && resolver.ip != "1.1.1.1") {
+                    resolveViaSocksDoh(query, DohResolver("1.1.1.1", "cloudflare-dns.com"))
+                } else null
         }
-        LogRepository.w("[DnsResolver] Encrypted DoH resolution failed; no plaintext DNS fallback was attempted.")
+        resolveViaSocksTcp(query, serverIp)?.let { return it }
+        if (closed.get()) return null
+        if (serverIp.contains(':')) return resolveViaSocksTcp(query, "1.1.1.1")
         return null
     }
 
+    private data class DohResolver(val ip: String, val host: String)
+
     private fun dohResolverFor(serverIp: String): DohResolver {
-        val normalized = serverIp.trim().lowercase()
-        return when (normalized) {
+        return when (serverIp.trim().lowercase()) {
             "8.8.8.8", "8.8.4.4", "2001:4860:4860::8888", "2001:4860:4860::8844" ->
                 DohResolver("8.8.8.8", "dns.google")
             "9.9.9.9", "149.112.112.112", "2620:fe::fe", "2620:fe::9" ->
@@ -181,6 +185,42 @@ class LocalDnsResolver(
         } finally {
             runCatching { tlsSocket?.close() }
             runCatching { proxySocket.close() }
+        }
+    }
+
+
+    private fun resolveViaSocksTcp(query: ByteArray, serverIp: String): ByteArray? {
+        if (closed.get()) return null
+        val address = runCatching { InetAddress.getByName(serverIp) }.getOrNull() ?: return null
+        val (currentHost, currentPort) = upstreamTarget
+        val socket = Socket()
+        runCatching { vpnService.protect(socket) }
+        return try {
+            socket.tcpNoDelay = true
+            socket.connect(InetSocketAddress(currentHost, currentPort), 2500)
+            socket.soTimeout = 4000
+            val ins = socket.getInputStream()
+            val out = socket.getOutputStream()
+            out.write(byteArrayOf(5, 1, 0))
+            out.flush()
+            val greeting = ByteArray(2)
+            if (!readExact(ins, greeting) || greeting[0] != 5.toByte() || greeting[1] != 0.toByte()) return null
+            out.write(connectRequest(address, 53))
+            out.flush()
+            if (!readSocksReply(ins)) return null
+            out.write(byteArrayOf((query.size shr 8).toByte(), (query.size and 0xFF).toByte()))
+            out.write(query)
+            out.flush()
+            val lenHeader = ByteArray(2)
+            if (!readExact(ins, lenHeader)) return null
+            val len = ((lenHeader[0].toInt() and 0xFF) shl 8) or (lenHeader[1].toInt() and 0xFF)
+            if (len !in 12..65_535) return null
+            ByteArray(len).also { if (!readExact(ins, it)) return null }
+        } catch (e: Exception) {
+            LogRepository.w("[DnsResolver] SOCKS DNS/TCP failed server=$serverIp: ${e.localizedMessage}")
+            null
+        } finally {
+            runCatching { socket.close() }
         }
     }
 
