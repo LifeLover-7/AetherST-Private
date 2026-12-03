@@ -70,14 +70,13 @@ class LocalDnsResolver(
             // the CONNECT tunnel remains alive. Try independent HTTPS resolvers instead
             // of retrying the same Cloudflare endpoint forever.
             val preferred = dohResolverFor(serverIp)
-            val candidates = buildList {
-                add(preferred)
-                add(DohResolver("8.8.8.8", "dns.google"))
-                add(DohResolver("9.9.9.9", "dns.quad9.net"))
-                add(DohResolver("1.1.1.1", "cloudflare-dns.com"))
-            }.distinctBy { it.ip }
+            val fallback = if (preferred.ip == "1.1.1.1") {
+                DohResolver("8.8.8.8", "dns.google")
+            } else {
+                DohResolver("1.1.1.1", "cloudflare-dns.com")
+            }
 
-            for (resolver in candidates) {
+            for (resolver in listOf(preferred, fallback).distinctBy { it.ip }) {
                 if (closed.get()) return null
                 resolveViaSocksDoh(query, resolver)?.let { return it }
             }
@@ -124,7 +123,7 @@ class LocalDnsResolver(
         return try {
             proxySocket.tcpNoDelay = true
             proxySocket.connect(InetSocketAddress(currentHost, currentPort), 2500)
-            proxySocket.soTimeout = 5000
+            proxySocket.soTimeout = 3500
             val proxyIn = proxySocket.getInputStream()
             val proxyOut = proxySocket.getOutputStream()
             proxyOut.write(byteArrayOf(5, 1, 0))
@@ -138,7 +137,7 @@ class LocalDnsResolver(
             val activeTlsSocket = (SSLSocketFactory.getDefault() as SSLSocketFactory)
                 .createSocket(proxySocket, resolver.host, 443, true) as SSLSocket
             tlsSocket = activeTlsSocket
-            activeTlsSocket.soTimeout = 5000
+            activeTlsSocket.soTimeout = 3500
             val sslParams = activeTlsSocket.sslParameters
             sslParams.endpointIdentificationAlgorithm = "HTTPS"
             runCatching { sslParams.serverNames = listOf(SNIHostName(resolver.host)) }
