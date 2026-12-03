@@ -173,7 +173,7 @@ object StringsEn : AppStrings {
     override val TUNNEL_DNS = "Tunnel DNS Servers"
     override val TUNNEL_DNS_DESKTOP = "DNS Servers (Windows - TUN & System Proxy)"
     override val CUSTOM_DNS = "Custom Tunnel DNS"
-    override val CUSTOM_DNS_SUB = "Override resolvers inside the tunnel (off = core default)"
+    override val CUSTOM_DNS_SUB = "Choose DNS servers advertised to apps inside the tunnel. Firefox exits use encrypted DoH over HTTPS."
     override val FORCED_PEER_IP = "Forced Peer IP"
     override val KEEPALIVE_PACKETS = "Keepalive Packets"
     override val KEEPALIVE_ON_SUB = "Maintain NAT binding with periodic pings"
