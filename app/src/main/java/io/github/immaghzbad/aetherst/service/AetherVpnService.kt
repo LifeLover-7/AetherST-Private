@@ -599,9 +599,9 @@ class AetherVpnService : VpnService() {
                         onUpstreamUnhealthy = { reason ->
                             triggerExitHealthRecovery(reason)
                         },
-                        // Firefox's local SOCKS5 server intercepts TCP/53 and performs its own
-                        // DoH-over-443 relay. Do not wrap DNS in a second DoH tunnel here.
-                        dnsOverHttpsOnly = false,
+                        // Fastly/MASQUE only accepts TCP 80/443. Raw DNS over TCP/53 cannot
+                        // traverse this exit, so resolve TUN DNS as DoH over SOCKS CONNECT/443.
+                        dnsOverHttpsOnly = config.exitNodeMode == ExitNodeMode.FIREFOX_VPN,
                         firefoxExitMode = config.exitNodeMode == ExitNodeMode.FIREFOX_VPN
                     ).apply { start() }
                     io.github.immaghzbad.aetherst.shared.platform.Bridge.getTunPerUidTraffic = {
