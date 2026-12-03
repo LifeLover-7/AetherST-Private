@@ -1922,7 +1922,7 @@ class FirefoxVpnExitTunnel(
 
     private fun resolveDnsOverInTunnelDoH(dnsQuery: ByteArray): ByteArray? {
         val dohEndpoints = listOf(
-            "https://1.1.1.1/dns-query",
+            "https://cloudflare-dns.com/dns-query",
             "https://dns.google/dns-query",
             "https://dns.quad9.net/dns-query"
         )
