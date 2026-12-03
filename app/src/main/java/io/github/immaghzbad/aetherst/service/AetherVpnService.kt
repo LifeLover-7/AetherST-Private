@@ -599,7 +599,9 @@ class AetherVpnService : VpnService() {
                         onUpstreamUnhealthy = { reason ->
                             triggerExitHealthRecovery(reason)
                         },
-                        dnsOverHttpsOnly = config.exitNodeMode == ExitNodeMode.FIREFOX_VPN
+                        // Firefox's local SOCKS5 server intercepts TCP/53 and performs its own
+                        // DoH-over-443 relay. Do not wrap DNS in a second DoH tunnel here.
+                        dnsOverHttpsOnly = false
                     ).apply { start() }
                     io.github.immaghzbad.aetherst.shared.platform.Bridge.getTunPerUidTraffic = {
                         socksBridge?.snapshotPerUidTraffic().orEmpty()
