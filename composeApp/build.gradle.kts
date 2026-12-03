@@ -2,6 +2,8 @@ import com.android.build.api.dsl.LibraryExtension
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URI
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipInputStream
@@ -175,14 +177,39 @@ val prepareHevWindowsRuntime = tasks.register("prepareHevWindowsRuntime") {
     doLast {
         fun probeHevVersion(exeFile: File): Pair<String, String>? = runCatching {
             val proc = ProcessBuilder(exeFile.absolutePath, "--version").redirectErrorStream(true).start()
-            val out = proc.inputStream.bufferedReader().use { it.readText() }
-            if (!proc.waitFor(10, TimeUnit.SECONDS)) {
-                proc.destroyForcibly()
-                return@runCatching null
+            try {
+                val out = proc.inputStream.bufferedReader().use { it.readText() }
+                if (!proc.waitFor(10, TimeUnit.SECONDS)) {
+                    proc.destroyForcibly()
+                    return@runCatching null
+                }
+                val match = Regex("""Version:\s+(\S+)\s+([0-9a-fA-F]{6,})""").find(out) ?: return@runCatching null
+                match.groupValues[1].trim() to match.groupValues[2].trim().lowercase()
+            } finally {
+                runCatching { proc.inputStream.close() }
+                runCatching { proc.outputStream.close() }
+                runCatching { proc.errorStream.close() }
+                runCatching { proc.destroyForcibly() }
             }
-            val match = Regex("""Version:\s+(\S+)\s+([0-9a-fA-F]{6,})""").find(out) ?: return@runCatching null
-            match.groupValues[1].trim() to match.groupValues[2].trim().lowercase()
         }.getOrNull()
+
+        fun replaceFileWithRetry(src: File, dst: File, label: String) {
+            var lastErr: Throwable? = null
+            for (attempt in 1..6) {
+                try {
+                    Files.move(
+                        src.toPath(),
+                        dst.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING
+                    )
+                    return
+                } catch (t: Throwable) {
+                    lastErr = t
+                    Thread.sleep(150L * attempt)
+                }
+            }
+            throw IOException("Could not install $label: ${lastErr?.message}", lastErr)
+        }
 
         val probedExisting = if (hevExe.isFile && hevExe.length() > 100_000L &&
             wintunDll.isFile && wintunDll.length() > 100_000L
@@ -269,9 +296,8 @@ val prepareHevWindowsRuntime = tasks.register("prepareHevWindowsRuntime") {
                 if (!foundWintun || tempWintun.length() <= 100_000L || !hasValidPe64Machine(tempWintun)) {
                     throw IOException("HEV snapshot archive is missing a valid matching x64 Wintun PE DLL. Entries: " + archiveEntries.joinToString("; "))
                 }
-                if (!tempExe.renameTo(hevExe)) throw IOException("Could not install HEV snapshot executable")
-                wintunDll.delete()
-                if (!tempWintun.renameTo(wintunDll)) throw IOException("Could not install matching Wintun DLL")
+                replaceFileWithRetry(tempExe, hevExe, "HEV snapshot executable")
+                replaceFileWithRetry(tempWintun, wintunDll, "matching Wintun DLL")
                 val installed = probeHevVersion(hevExe)
                 if (installed == null || !installed.first.startsWith("2.20.0")) {
                     throw IOException("Downloaded HEV binary version mismatch: ${installed?.let { "${it.first} ${it.second}" } ?: "unreadable"}")
