@@ -8,6 +8,10 @@ import java.io.OutputStream
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
+import javax.net.ssl.SNIHostName
+import javax.net.ssl.SSLParameters
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
 import java.util.concurrent.atomic.AtomicBoolean
 
 class LocalDnsResolver(
@@ -55,15 +59,32 @@ class LocalDnsResolver(
         dnsCache.clear()
     }
 
+    private data class DohResolver(val ip: String, val host: String)
+
     private fun resolveViaSocksWithRetry(query: ByteArray, serverIp: String): ByteArray? {
-        resolveViaSocks(query, serverIp)?.let { return it }
         if (closed.get()) return null
-        // When an IPv6 DNS address (e.g. 2606:4700:4700::1111) fails through an IPv4-only exit tunnel,
-        // fall back immediately to IPv4 DNS rather than repeating the same dead IPv6 attempt.
-        if (serverIp.contains(':')) {
-            return resolveViaSocks(query, "1.1.1.1")
+        val selected = dohResolverFor(serverIp)
+        val candidates = listOfNotNull(selected, DohResolver("1.1.1.1", "cloudflare-dns.com"))
+            .distinctBy { it.ip to it.host }
+        for (resolver in candidates) {
+            resolveViaSocksDoh(query, resolver)?.let { return it }
+            if (closed.get()) return null
         }
+        LogRepository.w("[DnsResolver] Encrypted DoH resolution failed; no plaintext DNS fallback was attempted.")
         return null
+    }
+
+    private fun dohResolverFor(serverIp: String): DohResolver {
+        val normalized = serverIp.trim().lowercase()
+        return when (normalized) {
+            "8.8.8.8", "8.8.4.4", "2001:4860:4860::8888", "2001:4860:4860::8844" ->
+                DohResolver("8.8.8.8", "dns.google")
+            "9.9.9.9", "149.112.112.112", "2620:fe::fe", "2620:fe::9" ->
+                DohResolver("9.9.9.9", "dns.quad9.net")
+            "94.140.14.14", "94.140.15.15", "2a10:50c0::ad1:ff", "2a10:50c0::ad2:ff" ->
+                DohResolver("94.140.14.14", "dns.adguard-dns.com")
+            else -> DohResolver("1.1.1.1", "cloudflare-dns.com")
+        }
     }
 
     private fun isUsableQuery(data: ByteArray): Boolean {
@@ -73,78 +94,144 @@ class LocalDnsResolver(
         return qdCount in 1..8
     }
 
-    private fun resolveViaSocks(query: ByteArray, serverIp: String): ByteArray? {
+    /**
+     * DNS is carried as RFC 8484 DoH over a SOCKS CONNECT to TCP/443.
+     * This is essential for restricted exits such as Mozilla Fastly, which reject
+     * arbitrary TCP/53. The socket to the local SOCKS listener is protected from
+     * Android's VpnService; the SOCKS proxy then carries TLS through the active exit.
+     */
+    private fun resolveViaSocksDoh(query: ByteArray, resolver: DohResolver): ByteArray? {
         if (closed.get()) return null
-        val address = runCatching { InetAddress.getByName(serverIp) }.getOrNull() ?: return null
+        val address = runCatching { InetAddress.getByName(resolver.ip) }.getOrNull() ?: return null
         val (currentHost, currentPort) = upstreamTarget
-        val socket = Socket()
-        runCatching { vpnService.protect(socket) }
+        val proxySocket = Socket()
+        runCatching { vpnService.protect(proxySocket) }
+        var tlsSocket: SSLSocket? = null
         return try {
-            socket.tcpNoDelay = true
-            socket.connect(InetSocketAddress(currentHost, currentPort), 2500)
-            socket.soTimeout = 3000
-            val ins = socket.getInputStream()
-            val out = socket.getOutputStream()
-            out.write(byteArrayOf(5, 1, 0))
-            out.flush()
+            proxySocket.tcpNoDelay = true
+            proxySocket.connect(InetSocketAddress(currentHost, currentPort), 2500)
+            proxySocket.soTimeout = 5000
+            val proxyIn = proxySocket.getInputStream()
+            val proxyOut = proxySocket.getOutputStream()
+            proxyOut.write(byteArrayOf(5, 1, 0))
+            proxyOut.flush()
             val greeting = ByteArray(2)
-            if (!readExact(ins, greeting) || greeting[0] != 5.toByte() || greeting[1] != 0.toByte()) return null
-            out.write(connectRequest(address))
-            out.flush()
-            if (!readSocksReply(ins)) return null
-            exchange(socket, ins, out, query)
+            if (!readExact(proxyIn, greeting) || greeting[0] != 5.toByte() || greeting[1] != 0.toByte()) return null
+            proxyOut.write(connectRequest(address, 443))
+            proxyOut.flush()
+            if (!readSocksReply(proxyIn)) return null
+
+            tlsSocket = (SSLSocketFactory.getDefault() as SSLSocketFactory)
+                .createSocket(proxySocket, resolver.host, 443, true) as SSLSocket
+            tlsSocket.soTimeout = 5000
+            val sslParams = tlsSocket.sslParameters ?: SSLParameters()
+            sslParams.endpointIdentificationAlgorithm = "HTTPS"
+            runCatching { sslParams.serverNames = listOf(SNIHostName(resolver.host)) }
+            tlsSocket.sslParameters = sslParams
+            tlsSocket.startHandshake()
+
+            val tlsIn = tlsSocket.inputStream
+            val tlsOut = tlsSocket.outputStream
+            val requestHeaders = (
+                "POST /dns-query HTTP/1.1\\r\\n" +
+                "Host: ${resolver.host}\\r\\n" +
+                "Accept: application/dns-message\\r\\n" +
+                "Content-Type: application/dns-message\\r\\n" +
+                "Content-Length: ${query.size}\\r\\n" +
+                "Connection: close\\r\\n\\r\\n"
+            ).toByteArray(Charsets.US_ASCII)
+            tlsOut.write(requestHeaders)
+            tlsOut.write(query)
+            tlsOut.flush()
+
+            val statusLine = readHttpLine(tlsIn) ?: return null
+            val statusCode = statusLine.split(' ').getOrNull(1)?.toIntOrNull() ?: return null
+            val headers = LinkedHashMap<String, String>()
+            var headerBytes = statusLine.length
+            while (true) {
+                val line = readHttpLine(tlsIn) ?: return null
+                headerBytes += line.length
+                if (headerBytes > 16_384) return null
+                if (line.isEmpty()) break
+                val colon = line.indexOf(':')
+                if (colon > 0) headers[line.substring(0, colon).trim().lowercase()] =
+                    line.substring(colon + 1).trim()
+            }
+            if (statusCode != 200) {
+                LogRepository.w("[DnsResolver] DoH endpoint ${resolver.host} returned HTTP $statusCode")
+                return null
+            }
+            val body = when {
+                headers["transfer-encoding"]?.contains("chunked", ignoreCase = true) == true ->
+                    readChunkedBody(tlsIn)
+                headers["content-length"]?.toIntOrNull() != null -> {
+                    val length = headers["content-length"]!!.toInt()
+                    if (length !in 12..65_535) return null
+                    ByteArray(length).also { if (!readExact(tlsIn, it)) return null }
+                }
+                else -> return null
+            }
+            if (body.size < 12 || body[0] != query[0] || body[1] != query[1] ||
+                (body[2].toInt() and 0x80) == 0
+            ) return null
+            body
         } catch (e: Exception) {
-            LogRepository.w("[DnsResolver] SOCKS resolve failed server=$serverIp: ${e.localizedMessage}")
+            LogRepository.w("[DnsResolver] SOCKS DoH failed via ${resolver.host}: ${e.localizedMessage}")
             null
         } finally {
-            runCatching { socket.close() }
+            runCatching { tlsSocket?.close() }
+            runCatching { proxySocket.close() }
         }
     }
 
-    private fun connectRequest(address: InetAddress): ByteArray {
+    private fun connectRequest(address: InetAddress, port: Int): ByteArray {
         val ip = address.address
         val req = ByteArray(6 + ip.size)
         req[0] = 5
         req[1] = 1
         req[3] = if (ip.size == 4) 1 else 4
         System.arraycopy(ip, 0, req, 4, ip.size)
-        req[4 + ip.size] = 0
-        req[5 + ip.size] = 53
+        req[4 + ip.size] = ((port shr 8) and 0xFF).toByte()
+        req[5 + ip.size] = (port and 0xFF).toByte()
         return req
     }
 
-    private fun readSocksReply(ins: InputStream): Boolean {
-        val header = ByteArray(4)
-        if (!readExact(ins, header)) return false
-        if (header[0] != 5.toByte() || header[1] != 0.toByte()) return false
-        return when (header[3].toInt() and 0xFF) {
-            1 -> readExact(ins, ByteArray(6))
-            4 -> readExact(ins, ByteArray(18))
-            3 -> {
-                val len = ByteArray(1)
-                if (!readExact(ins, len)) false else readExact(ins, ByteArray((len[0].toInt() and 0xFF) + 2))
+    private fun readHttpLine(input: InputStream): String? {
+        val bytes = java.io.ByteArrayOutputStream()
+        var previous = -1
+        while (bytes.size() < 8192) {
+            val next = input.read()
+            if (next < 0) return null
+            if (previous == 13 && next == 10) {
+                val line = bytes.toByteArray()
+                return String(line, 0, (line.size - 1).coerceAtLeast(0), Charsets.US_ASCII)
             }
-            else -> false
+            bytes.write(next)
+            previous = next
         }
+        return null
     }
 
-    private fun exchange(socket: Socket, ins: InputStream, out: OutputStream, query: ByteArray): ByteArray? {
-        return try {
-            socket.soTimeout = 4000
-            out.write(byteArrayOf((query.size shr 8).toByte(), (query.size and 0xFF).toByte()))
-            out.write(query)
-            out.flush()
-            val lenHeader = ByteArray(2)
-            if (!readExact(ins, lenHeader)) return null
-            val len = ((lenHeader[0].toInt() and 0xFF) shl 8) or (lenHeader[1].toInt() and 0xFF)
-            if (len < 12) return null
-            val response = ByteArray(len)
-            if (!readExact(ins, response)) return null
-            response
-        } catch (e: Exception) {
-            LogRepository.w("[DnsResolver] DNS exchange failed: ${e.localizedMessage}")
-            null
+    private fun readChunkedBody(input: InputStream): ByteArray? {
+        val body = java.io.ByteArrayOutputStream()
+        while (body.size() <= 65_535) {
+            val sizeLine = readHttpLine(input) ?: return null
+            val size = sizeLine.substringBefore(';').trim().toIntOrNull(16) ?: return null
+            if (size == 0) {
+                while (true) {
+                    val trailer = readHttpLine(input) ?: return null
+                    if (trailer.isEmpty()) break
+                }
+                return body.toByteArray().takeIf { it.size in 12..65_535 }
+            }
+            if (size < 0 || body.size() + size > 65_535) return null
+            val chunk = ByteArray(size)
+            if (!readExact(input, chunk)) return null
+            body.write(chunk)
+            val crlf = ByteArray(2)
+            if (!readExact(input, crlf) || crlf[0] != 13.toByte() || crlf[1] != 10.toByte()) return null
         }
+        return null
     }
 
     private fun readExact(ins: InputStream, buffer: ByteArray): Boolean {
