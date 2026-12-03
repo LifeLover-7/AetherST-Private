@@ -113,6 +113,7 @@ class SocksTunBridge(
         private const val CONNECT_WARMUP_MS = 1500
         private const val CONNECT_READY_MS = 4000
         private const val SOCKS_HANDSHAKE_SO_TIMEOUT_MS = 8000
+        private const val FIREFOX_SOCKS_HANDSHAKE_SO_TIMEOUT_MS = 12000
         private const val TCP_READ_SO_TIMEOUT_MS = 15000
         private const val BLOCK_CACHE_TTL_MS = 300000L
         private val CLOSE_SIGNAL = ByteArray(0)
@@ -477,6 +478,8 @@ class SocksTunBridge(
         }
     }
     private fun connectTimeoutMs(): Int = if (gateReady()) CONNECT_READY_MS else CONNECT_WARMUP_MS
+    private fun socksHandshakeTimeoutMs(): Int =
+        if (dnsOverHttpsOnly) FIREFOX_SOCKS_HANDSHAKE_SO_TIMEOUT_MS else SOCKS_HANDSHAKE_SO_TIMEOUT_MS
     private fun blockKey(ip: String, port: Int, domain: String?): String {
         val n = domain?.trim()?.trimEnd('.')?.lowercase() ?: ""
         return "$ip:$port:$n"
@@ -549,7 +552,7 @@ class SocksTunBridge(
                 s.keepAlive = true
                 try {
                     s.connect(InetSocketAddress(uHost, uPort), connectTimeoutMs())
-                    s.soTimeout = SOCKS_HANDSHAKE_SO_TIMEOUT_MS
+                    s.soTimeout = socksHandshakeTimeoutMs()
                     val ins = s.getInputStream()
                     val out = s.getOutputStream()
                     if (!socksHandshake(ins, out)) {
@@ -1404,7 +1407,7 @@ class SocksTunBridge(
                     val (uHost, uPort) = upstreamTarget
                     try {
                         s.connect(InetSocketAddress(uHost, uPort), connectTimeoutMs())
-                        s.soTimeout = SOCKS_HANDSHAKE_SO_TIMEOUT_MS
+                        s.soTimeout = socksHandshakeTimeoutMs()
                     } catch (e: Exception) {
                         val gate = SocksGate.readiness.value
                         LogRepository.w("[TunBridge] upstream connect failed target=$targetIpStr:$serverPort gate=$gate err=${e.message}")
@@ -1702,7 +1705,7 @@ class SocksTunBridge(
                         ctrl.tcpNoDelay = true
                         try {
                             ctrl.connect(InetSocketAddress(uHost, uPort), connectTimeoutMs())
-                            ctrl.soTimeout = SOCKS_HANDSHAKE_SO_TIMEOUT_MS
+                            ctrl.soTimeout = socksHandshakeTimeoutMs()
                         } catch (e: Exception) {
                             LogRepository.w("[TunBridge] UDP upstream connect failed target=$targetIpStr:$serverPort gate=${SocksGate.readiness.value} err=${e.message}")
                             recordUpstreamAttempt(false, "UDP upstream connect failed ($uHost:$uPort): ${e.message}")
