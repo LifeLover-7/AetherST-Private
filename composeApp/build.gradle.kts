@@ -335,7 +335,7 @@ val prepareSingBoxWindows = tasks.register("prepareSingBoxWindows") {
                             connectTimeout = 15000
                             readTimeout = 45000
                             instanceFollowRedirects = true
-                            setRequestProperty("User-Agent", "AetherST-Build/2.5.6")
+                            setRequestProperty("User-Agent", "AetherST-Build/2.5.7")
                         }
                         try {
                             val code = conn.responseCode
@@ -676,7 +676,7 @@ compose.desktop {
         nativeDistributions {
             targetFormats(org.jetbrains.compose.desktop.application.dsl.TargetFormat.Msi, org.jetbrains.compose.desktop.application.dsl.TargetFormat.Exe)
             packageName = "AetherST-Tunnel"
-            packageVersion = "2.5.6"
+            packageVersion = "2.5.7"
             vendor = "AetherST"
             description = "AetherST secure proxy and VPN client"
 
