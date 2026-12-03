@@ -165,7 +165,7 @@ class LocalDnsResolver(
             }
             val body = when {
                 headers["transfer-encoding"]?.contains("chunked", ignoreCase = true) == true ->
-                    readChunkedBody(tlsIn)
+                    readChunkedBody(tlsIn) ?: return null
                 headers["content-length"]?.toIntOrNull() != null -> {
                     val length = headers["content-length"]!!.toInt()
                     if (length !in 12..65_535) return null
