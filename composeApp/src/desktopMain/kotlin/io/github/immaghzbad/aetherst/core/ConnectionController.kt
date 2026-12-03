@@ -1588,11 +1588,10 @@ actual object ConnectionController {
          * Blocking shutdown wrapper intended ONLY for JVM shutdown hooks and non-UI CLI cleanup
          * (`UninstallCleanup`). UI/Swing/Compose callers MUST use [stop] or [stopAsync].
          */
-        fun stopBlocking(timeoutMs: Long = 30_000L) {
+        fun stopBlocking(timeoutMs: Long = 30_000L): Boolean =
             runBlocking(Dispatchers.IO) {
                 stopAndAwait(clearKillSwitch = true, timeoutMs = timeoutMs)
             }
-        }
 
         fun stop() {
             scope.launch {
