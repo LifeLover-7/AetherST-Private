@@ -123,8 +123,8 @@ class LocalDnsResolver(
         var tlsSocket: SSLSocket? = null
         return try {
             proxySocket.tcpNoDelay = true
-            proxySocket.connect(InetSocketAddress(currentHost, currentPort), 2500)
-            proxySocket.soTimeout = 3500
+            proxySocket.connect(InetSocketAddress(currentHost, currentPort), 5000)
+            proxySocket.soTimeout = 6000
             val proxyIn = proxySocket.getInputStream()
             val proxyOut = proxySocket.getOutputStream()
             proxyOut.write(byteArrayOf(5, 1, 0))
@@ -138,7 +138,7 @@ class LocalDnsResolver(
             val activeTlsSocket = (SSLSocketFactory.getDefault() as SSLSocketFactory)
                 .createSocket(proxySocket, resolver.host, 443, true) as SSLSocket
             tlsSocket = activeTlsSocket
-            activeTlsSocket.soTimeout = 3500
+            activeTlsSocket.soTimeout = 6000
             val sslParams = activeTlsSocket.sslParameters
             sslParams.endpointIdentificationAlgorithm = "HTTPS"
             runCatching { sslParams.serverNames = listOf(SNIHostName(resolver.host)) }
