@@ -102,6 +102,12 @@ data class FirefoxAccountUsage(
  *       them via in-tunnel DNS-over-HTTPS (`POST https://1.1.1.1/dns-query` over an H2 CONNECT stream to `1.1.1.1:443`)
  *       because Mozilla's Fastly edge permits TCP ports 80 and 443 only.
  */
+internal class FirefoxH2SessionLifecycle {
+    private val retired = AtomicBoolean(false)
+    fun canOpenStreams(): Boolean = !retired.get()
+    fun retireOnGoAway(): Boolean = retired.compareAndSet(false, true)
+}
+
 class FirefoxVpnExitTunnel(
     private val token: String = "",
     private val country: String = "",
@@ -420,11 +426,16 @@ class FirefoxVpnExitTunnel(
     fun isHealthy(): Boolean =
         isRunning.get() && activeH2Session?.isAlive() == true && probePort("127.0.0.1", localListenPort)
 
+    @Synchronized
     private fun ensureActiveSession(): H2ConnectSession? {
         val current = activeH2Session
         if (current != null && current.isAlive()) return current
         if (!isRunning.get()) return null
 
+        // GOAWAY/dead sockets must be detached before dialing. Serialize replacement
+        // so concurrent local SOCKS clients cannot create competing H2 sessions.
+        if (activeH2Session === current) activeH2Session = null
+        runCatching { current?.close() }
         val session = H2ConnectSession(
             edgeHost = currentEdgeHost,
             edgePort = currentEdgePort,
@@ -435,13 +446,12 @@ class FirefoxVpnExitTunnel(
             warmHttp1Pool = warmHttp1Pool,
             onPassRefused = { rejected -> refreshProxyPassOnAuthFailed(rejected) }
         )
-        return if (session.connect()) {
-            activeH2Session = session
-            session
-        } else {
+        if (!session.connect() || !isRunning.get()) {
             session.close()
-            null
+            return null
         }
+        activeH2Session = session
+        return session
     }
 
     private fun refreshProxyPassOnAuthFailed(rejectedToken: String): String? {
@@ -698,6 +708,7 @@ class FirefoxVpnExitTunnel(
             windowLock.withLock { windowChanged.signalAll() }
         }
         private val closed = AtomicBoolean(false)
+        private val lifecycle = FirefoxH2SessionLifecycle()
         private val nextStreamId = AtomicInteger(1)
         private val streams = ConcurrentHashMap<Int, H2Stream>()
 
@@ -705,7 +716,8 @@ class FirefoxVpnExitTunnel(
         val peerInitialWindowSize = AtomicInteger(65_535)
         private val peerConnectionSendWindow = AtomicLong(65_535L)
 
-        fun isAlive(): Boolean = !closed.get() && sslSocket?.isClosed == false && sslSocket?.isConnected == true
+        fun isAlive(): Boolean =
+            !closed.get() && lifecycle.canOpenStreams() && sslSocket?.isClosed == false && sslSocket?.isConnected == true
 
         private fun verifyEdgeHostname(ssl: SSLSocket, expectedHost: String) {
             if (edgeTrustManagersOverride != null && (expectedHost == "127.0.0.1" || expectedHost.equals("localhost", ignoreCase = true))) {
@@ -1008,9 +1020,14 @@ class FirefoxVpnExitTunnel(
                                 val goAwayMsg = "GOAWAY(lastStream=$lastSid, err=$errCode${if (debugStr.isNotEmpty()) ", debug=$debugStr" else ""})"
                                 lastGoAwaySummary = goAwayMsg
                                 lastStageFailure = goAwayMsg
+                                // GOAWAY retires this connection for new streams. Field logs
+                                // show Fastly err=5 ("closed stream id in HEADERS frame");
+                                // close it now so future SOCKS requests dial a fresh H2 session.
+                                lifecycle.retireOnGoAway()
                                 if (runningCheck()) {
-                                    LogRepository.w("[FirefoxVpn] Edge $edgeHost:$edgePort sent $goAwayMsg", "FirefoxVpn")
+                                    LogRepository.w("[FirefoxVpn] Edge $edgeHost:$edgePort sent $goAwayMsg; retiring H2 session", "FirefoxVpn")
                                 }
+                                close()
                                 break
                             }
                             0x08 -> { // WINDOW_UPDATE (RFC 7540 Section 6.9)
@@ -1437,6 +1454,7 @@ class FirefoxVpnExitTunnel(
         }
 
         fun close() {
+            lifecycle.retireOnGoAway()
             if (closed.getAndSet(true)) return
             streams.values.forEach { it.onReset() }
             streams.clear()
