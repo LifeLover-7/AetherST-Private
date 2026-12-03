@@ -195,6 +195,8 @@ private fun HubBadge(
 @Composable
 fun RoutingModalDialog(
     config: AetherConfig,
+    connectionStatus: ConnectionStatus,
+    onToggleHotspotTunnel: () -> Unit,
     onUpdateConfig: (AetherConfig) -> Unit,
     onUpdateProtocol: (AetherProtocol) -> Unit,
     onOpenPsiphonSheet: () -> Unit,
@@ -294,6 +296,7 @@ fun RoutingModalDialog(
 
                     HorizontalDivider(color = Color(0xFF262C3D), thickness = 1.dp)
 
+                    if (config.connectionMode != ConnectionMode.HOTSPOT_TUNNEL) {
                     // Section 1: Primary Protocol
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
@@ -329,6 +332,8 @@ fun RoutingModalDialog(
                         )
                     }
 
+                    }
+
                     // Section 3: Connection Mode (Desktop Windows only)
                     if (isDesktop && isWindows) {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -341,11 +346,16 @@ fun RoutingModalDialog(
                             IosConnectionModeSegmentedControl(
                                 selectedMode = config.connectionMode,
                                 onModeSelected = { onUpdateConfig(config.copy(connectionMode = it)) },
+                                enabled = connectionStatus == ConnectionStatus.STOPPED ||
+                                    connectionStatus == ConnectionStatus.ERROR ||
+                                    connectionStatus == ConnectionStatus.FAILED,
                                 scaleFactor = scaleFactor
                             )
                             if (config.connectionMode == ConnectionMode.HOTSPOT_TUNNEL) {
                                 HotspotTunnelDiagnosticsPanel(
                                     config = config,
+                                    connectionStatus = connectionStatus,
+                                    onToggleHotspotTunnel = onToggleHotspotTunnel,
                                     onUpdateConfig = onUpdateConfig,
                                     scaleFactor = scaleFactor
                                 )
@@ -380,6 +390,8 @@ fun RoutingModalDialog(
 @Composable
 fun HotspotTunnelDiagnosticsPanel(
     config: AetherConfig,
+    connectionStatus: ConnectionStatus,
+    onToggleHotspotTunnel: () -> Unit,
     onUpdateConfig: (AetherConfig) -> Unit,
     scaleFactor: Float = 1f
 ) {
@@ -449,6 +461,45 @@ fun HotspotTunnelDiagnosticsPanel(
                 HotspotDiagRow("7. IPv6 Leak Protection", diag.ipv6ProtectionStatus, scaleFactor)
                 HotspotDiagRow("8. Kill Switch Status", diag.killSwitchStatus, scaleFactor)
             }
+            val isBusy = connectionStatus == ConnectionStatus.STARTING ||
+                connectionStatus == ConnectionStatus.VALIDATING ||
+                connectionStatus == ConnectionStatus.STOPPING
+            val isRunning = connectionStatus == ConnectionStatus.RUNNING
+            Button(
+                onClick = onToggleHotspotTunnel,
+                enabled = !isBusy,
+                modifier = Modifier.fillMaxWidth().height((46 * scaleFactor).dp),
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = AppPalette.accent,
+                    disabledContainerColor = Color(0xFF263244)
+                )
+            ) {
+                Text(
+                    text = when {
+                        connectionStatus == ConnectionStatus.STOPPING ->
+                            if (strings is StringsFa) "در حال قطع..." else "Disconnecting..."
+                        connectionStatus == ConnectionStatus.STARTING || connectionStatus == ConnectionStatus.VALIDATING ->
+                            if (strings is StringsFa) "در حال اتصال..." else "Connecting..."
+                        isRunning ->
+                            if (strings is StringsFa) "قطع تونل هات‌اسپات" else "Disconnect Hotspot Tunnel"
+                        else ->
+                            if (strings is StringsFa) "اتصال تونل هات‌اسپات" else "Connect Hotspot Tunnel"
+                    },
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = (13 * scaleFactor).sp
+                )
+            }
+            Text(
+                text = if (strings is StringsFa) {
+                    "این حالت مستقل از پروتکل اصلی و Exit Node انتخاب‌شده است؛ فقط پراکسی SOCKS5 گوشی را به تونل سراسری ویندوز تبدیل می‌کند."
+                } else {
+                    "Independent of the selected primary protocol and exit node. It converts the phone's SOCKS5 proxy into a full-system Windows tunnel."
+                },
+                color = Color(0xFF94A3B8),
+                fontSize = (10 * scaleFactor).sp
+            )
         }
     }
 }
