@@ -52,10 +52,12 @@ class FinalStabilityRepairTest {
     private class FakeManagedExitTunnel(
         override val configKey: String,
         override val boundPort: Int,
-        var healthy: Boolean = true
+        var healthy: Boolean = true,
+        var inPlaceRefreshResult: Boolean = false
     ) : ManagedExitTunnel {
         val stopped = AtomicBoolean(false)
         override fun isHealthy(): Boolean = healthy && !stopped.get()
+        override fun tryInPlaceRefresh(): Boolean = inPlaceRefreshResult
         override fun stop() {
             stopped.set(true)
             healthy = false
@@ -140,9 +142,36 @@ class FinalStabilityRepairTest {
         assertTrue(firstFailed.isFailure)
         assertTrue("Unready listener must never be published to downstream target", verifiedTargets.isEmpty())
 
-        // Now mark 10825 ready and establish healthy handle
+        // Now mark 10825 ready and establish healthy handle that supports in-place refresh
         socksReadySet.add(10825)
+        val firstTunnel = FakeManagedExitTunnel("wg:profile1", 10825, inPlaceRefreshResult = true)
         val active = coordinator.acquireOrReuseExit(
+            configKey = "wg:profile1",
+            preferredPort = 10825,
+            excludePorts = emptySet(),
+            forceRefresh = true,
+            createCandidate = { _, _ -> firstTunnel },
+            onTargetVerified = { h, p -> verifiedTargets.add(h to p) }
+        )
+        assertEquals(10825, active.port)
+        assertTrue(active.handle.isHealthy())
+
+        // Force-refresh with in-place refresh enabled reuses the exact handle & port without replacement
+        val refreshed = coordinator.acquireOrReuseExit(
+            configKey = "wg:profile1",
+            preferredPort = 10825,
+            excludePorts = emptySet(),
+            forceRefresh = true,
+            createCandidate = { _, _ -> throw AssertionError("In-place refresh must avoid recreating candidate") },
+            onTargetVerified = { h, p -> verifiedTargets.add(h to p) }
+        )
+        assertTrue(refreshed.reused)
+        assertEquals(10825, refreshed.port)
+        assertTrue(active.handle.isHealthy())
+
+        // When in-place refresh declines, coordinator stops old handle before allocating preferredPort 10825
+        firstTunnel.inPlaceRefreshResult = false
+        val rebound = coordinator.acquireOrReuseExit(
             configKey = "wg:profile1",
             preferredPort = 10825,
             excludePorts = emptySet(),
@@ -150,21 +179,9 @@ class FinalStabilityRepairTest {
             createCandidate = { p, _ -> FakeManagedExitTunnel("wg:profile1", p) },
             onTargetVerified = { h, p -> verifiedTargets.add(h to p) }
         )
-        assertEquals(10825, active.port)
-        assertTrue(active.handle.isHealthy())
-
-        // Force-refresh replacement fails on new port -> old still-healthy handle is kept alive
-        val fallback = coordinator.acquireOrReuseExit(
-            configKey = "wg:profile1",
-            preferredPort = 10826,
-            excludePorts = emptySet(),
-            forceRefresh = true,
-            createCandidate = { _, _ -> throw IllegalStateException("Handshake failed") },
-            onTargetVerified = { h, p -> verifiedTargets.add(h to p) }
-        )
-        assertTrue(fallback.keptPreviousOnFailure)
-        assertEquals(10825, fallback.port)
-        assertTrue(active.handle.isHealthy())
+        assertFalse(rebound.reused)
+        assertEquals(10825, rebound.port)
+        assertTrue("Previous handle must stop before rebinding preferredPort", firstTunnel.stopped.get())
     }
 
     @Test
