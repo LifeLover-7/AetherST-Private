@@ -278,6 +278,22 @@ class AndroidNetworkMonitor(private val platformContext: PlatformContext) : Netw
             val tunPair = tunPerUid[uid]
             val nsPair = periodStatsByUid[uid]
             val isOwnVpn = uid == ownUid
+            val packagesForUid = runCatching {
+                ctx.packageManager.getPackagesForUid(uid)?.toSet().orEmpty()
+            }.getOrDefault(emptySet()).ifEmpty {
+                setOfNotNull(meta?.packageName)
+            }
+            val expectedToUseTunnel = when {
+                isOwnVpn -> true
+                packagesForUid.isEmpty() -> false
+                cfg.tunnelAllApps -> packagesForUid.any { it !in cfg.excludedPackages }
+                else -> packagesForUid.any { it in cfg.tunneledPackages }
+            }
+
+            // OS-wide UID buckets include direct/bypassed apps too. Keep them out of the
+            // tunnel view unless the app is configured to traverse this VPN; live bridge
+            // counters always win because they prove the flow actually crossed the TUN.
+            if (tunPair == null && !expectedToUseTunnel) continue
 
             val category = when {
                 isOwnVpn -> NetworkConsumerCategory.VPN_ENGINE
@@ -321,7 +337,11 @@ class AndroidNetworkMonitor(private val platformContext: PlatformContext) : Netw
                     isSessionScoped = false
                     accuracy = NetworkMeasurementAccuracy.SYSTEM_BUCKET_DELAYED
                     source = "Android NetworkStatsManager (24h Bucket)"
-                    detail = "OS aggregated network usage; Android updates buckets with reporting delay (not 1-second real-time)."
+                    detail = if (packagesForUid.size > 1) {
+                        "OS aggregated 24h UID bucket, delayed by Android. Shared UID includes multiple packages; exact app-by-app separation is unavailable."
+                    } else {
+                        "OS aggregated 24h UID bucket for an app configured to use this VPN; Android updates it with reporting delay, not live 1-second precision."
+                    }
                 }
                 else -> continue
             }
