@@ -65,11 +65,23 @@ class LocalDnsResolver(
     private fun resolveViaSocksWithRetry(query: ByteArray, serverIp: String): ByteArray? {
         if (useDoh) {
             if (closed.get()) return null
-            val resolver = dohResolverFor(serverIp)
-            return resolveViaSocksDoh(query, resolver)
-                ?: if (!closed.get() && resolver.ip != "1.1.1.1") {
-                    resolveViaSocksDoh(query, DohResolver("1.1.1.1", "cloudflare-dns.com"))
-                } else null
+
+            // Firefox/Fastly exits can intermittently stall one DoH provider even while
+            // the CONNECT tunnel remains alive. Try independent HTTPS resolvers instead
+            // of retrying the same Cloudflare endpoint forever.
+            val preferred = dohResolverFor(serverIp)
+            val candidates = buildList {
+                add(preferred)
+                add(DohResolver("8.8.8.8", "dns.google"))
+                add(DohResolver("9.9.9.9", "dns.quad9.net"))
+                add(DohResolver("1.1.1.1", "cloudflare-dns.com"))
+            }.distinctBy { it.ip }
+
+            for (resolver in candidates) {
+                if (closed.get()) return null
+                resolveViaSocksDoh(query, resolver)?.let { return it }
+            }
+            return null
         }
         resolveViaSocksTcp(query, serverIp)?.let { return it }
         if (closed.get()) return null
