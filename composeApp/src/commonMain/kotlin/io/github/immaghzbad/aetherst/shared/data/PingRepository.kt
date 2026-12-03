@@ -10,7 +10,7 @@ import java.net.Proxy
 import java.net.Socket
 import java.util.concurrent.TimeUnit
 import io.github.immaghzbad.aetherst.shared.core.NetworkClient
-import okhttp3.ConnectionPool
+import io.github.immaghzbad.aetherst.shared.net.Socks5RemoteDnsClient
 import okhttp3.OkHttpClient
 import okhttp3.Request
 
@@ -35,16 +35,26 @@ object PingRepository {
                 runCatching { existing.connectionPool.evictAll() }
                 runCatching { existing.dispatcher.executorService.shutdown() }
             }
-            val proxy = if (useProxy) Proxy(Proxy.Type.SOCKS, InetSocketAddress(socksHost, socksPort)) else Proxy.NO_PROXY
-            val created = NetworkClient.instance.newBuilder()
-                .proxy(proxy)
-                .connectTimeout(HTTP_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
-                .readTimeout(HTTP_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
-                .writeTimeout(HTTP_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
-                .retryOnConnectionFailure(false)
-                .followRedirects(false)
-                .followSslRedirects(false)
-                .build()
+            val created = if (useProxy) {
+                Socks5RemoteDnsClient.buildClient(
+                    base = NetworkClient.instance,
+                    socksHost = socksHost,
+                    socksPort = socksPort,
+                    timeoutMs = HTTP_TIMEOUT_MS.toLong(),
+                    followRedirects = false,
+                    retryOnConnectionFailure = false
+                )
+            } else {
+                NetworkClient.instance.newBuilder()
+                    .proxy(Proxy.NO_PROXY)
+                    .connectTimeout(HTTP_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
+                    .readTimeout(HTTP_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
+                    .writeTimeout(HTTP_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
+                    .retryOnConnectionFailure(false)
+                    .followRedirects(false)
+                    .followSslRedirects(false)
+                    .build()
+            }
             cachedClient = created
             cachedClientKey = key
             return created

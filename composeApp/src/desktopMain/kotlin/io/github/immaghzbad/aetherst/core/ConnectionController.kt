@@ -1356,6 +1356,15 @@ actual object ConnectionController {
                                     escalateRecovery(attemptId, effectiveConfig, internalCoreSocks, internalCoreHttp, userSocksPort, userHttpPort, reason)
                                 }
                                 LayeredHealthMonitor.RecoveryAction.RECOVER_LAYER2_ONLY -> {
+                                    if (effectiveConfig.exitNodeMode == ExitNodeMode.FIREFOX_VPN &&
+                                        firefoxVpnTunnel?.refreshUpstreamSessionInPlace() == true &&
+                                        verifyEndToEndConnectivity("127.0.0.1", userSocksPort, timeoutMs = 4500L)
+                                    ) {
+                                        consecutiveFailures = 0
+                                        _status.value = ConnectionStatus.RUNNING
+                                        LogRepository.i("[Watchdog] Firefox VPN upstream HTTP/2 session rotated in-place without router restart.", "FirefoxVpn")
+                                        continue
+                                    }
                                     if (exitRecoveriesInWindow < 2 && effectiveConfig.smartReconnect) {
                                         exitRecoveriesInWindow++
                                         val ok = tryRecoverLayer2Only(attemptId, effectiveConfig, internalCoreSocks, internalCoreHttp, userSocksPort, userHttpPort)

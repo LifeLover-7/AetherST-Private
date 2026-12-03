@@ -28,6 +28,7 @@ import io.github.immaghzbad.aetherst.shared.model.RoutingMode
 import io.github.immaghzbad.aetherst.shared.model.RoutingRule
 import io.github.immaghzbad.aetherst.shared.model.TunnelEngine
 import io.github.immaghzbad.aetherst.shared.model.UpdateInfo
+import io.github.immaghzbad.aetherst.shared.net.LocalHttpToSocks5Bridge
 import io.github.immaghzbad.aetherst.shared.platform.Bridge
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -708,6 +709,17 @@ private fun hasActiveNetworkInterface(): Boolean {
         }
     }
 
+    private fun resolveActiveProbeEndpoint(cfg: AetherConfig): Pair<String, Int> {
+        val tor = ActiveProxyProvider.torProxyUrl
+        if (!tor.isNullOrEmpty()) {
+            val body = tor.removePrefix("socks5://").removePrefix("socks://")
+            val parts = body.split(":", limit = 2)
+            return parts.first().ifBlank { "127.0.0.1" } to (parts.getOrNull(1)?.toIntOrNull() ?: 3081)
+        }
+        val port = LocalHttpToSocks5Bridge.resolveActiveUpstreamSocksPort(cfg)
+        return "127.0.0.1" to port
+    }
+
     private suspend fun fetchPublicIp() {
         val cfg = config.value
         if (cfg.isTorActive() && ActiveProxyProvider.torProxyUrl.isNullOrEmpty()) {
@@ -719,39 +731,8 @@ private fun hasActiveNetworkInterface(): Boolean {
             return
         }
 
-        val effectivePort = when (cfg.exitNodeMode) {
-            ExitNodeMode.CUSTOM_WG -> ActiveProxyProvider.customWgPort ?: 10805
-            ExitNodeMode.CUSTOM_SOCKS5 -> 10806
-            ExitNodeMode.FIREFOX_VPN -> ActiveProxyProvider.firefoxVpnPort ?: cfg.firefoxVpnPort
-            ExitNodeMode.PSIPHON_POOL -> {
-                val psiphon = ActiveProxyProvider.psiphonProxyUrl
-                if (!psiphon.isNullOrEmpty()) {
-                    psiphon.removePrefix("socks5://").removePrefix("socks://").split(":").getOrNull(1)?.toIntOrNull()
-                        ?: cfg.psiphonSocksPort.toIntOrNull() ?: 3080
-                } else {
-                    cfg.psiphonSocksPort.toIntOrNull() ?: 3080
-                }
-            }
-            ExitNodeMode.DIRECT -> {
-                val psiphon = ActiveProxyProvider.psiphonProxyUrl
-                if (!psiphon.isNullOrEmpty()) {
-                    psiphon.removePrefix("socks5://").removePrefix("socks://").split(":").getOrNull(1)?.toIntOrNull() ?: 3080
-                } else {
-                    cfg.socksPort.toIntOrNull() ?: 2020
-                }
-            }
-        }
-
-        val tor = ActiveProxyProvider.torProxyUrl
-        if (!tor.isNullOrEmpty()) {
-            val body = tor.removePrefix("socks5://").removePrefix("socks://")
-            val parts = body.split(":", limit = 2)
-            val host = parts.first()
-            val port = parts.getOrNull(1)?.toIntOrNull() ?: 3081
-            IpInfoRepository.fetchIpInfo(host, port, useProxy = true, provider = cfg.ipInfoProvider)
-        } else {
-            IpInfoRepository.fetchIpInfo("127.0.0.1", effectivePort, useProxy = true, provider = cfg.ipInfoProvider)
-        }
+        val (host, effectivePort) = resolveActiveProbeEndpoint(cfg)
+        IpInfoRepository.fetchIpInfo(host, effectivePort, useProxy = true, provider = cfg.ipInfoProvider)
     }
 
     fun refreshPing() {
@@ -767,36 +748,8 @@ private fun hasActiveNetworkInterface(): Boolean {
                     PingRepository.reset()
                     return@launch
                 }
-                val tor = ActiveProxyProvider.torProxyUrl
-                if (!tor.isNullOrEmpty()) {
-                    val body = tor.removePrefix("socks5://").removePrefix("socks://")
-                    val parts = body.split(":", limit = 2)
-                    PingRepository.runPing(parts.first(), parts.getOrNull(1)?.toIntOrNull() ?: 3081, useProxy = true, pingUrl = cfg.pingUrl)
-                } else {
-                    val exitPort = when (cfg.exitNodeMode) {
-                        ExitNodeMode.CUSTOM_WG -> ActiveProxyProvider.customWgPort ?: 10805
-                        ExitNodeMode.CUSTOM_SOCKS5 -> 10806
-                        ExitNodeMode.FIREFOX_VPN -> ActiveProxyProvider.firefoxVpnPort ?: cfg.firefoxVpnPort
-                        ExitNodeMode.PSIPHON_POOL -> {
-                            val psiphon = ActiveProxyProvider.psiphonProxyUrl
-                            if (!psiphon.isNullOrEmpty()) {
-                                psiphon.removePrefix("socks5://").removePrefix("socks://").split(":").getOrNull(1)?.toIntOrNull()
-                                    ?: cfg.psiphonSocksPort.toIntOrNull() ?: 3080
-                            } else {
-                                cfg.psiphonSocksPort.toIntOrNull() ?: 3080
-                            }
-                        }
-                        ExitNodeMode.DIRECT -> {
-                            val psiphon = ActiveProxyProvider.psiphonProxyUrl
-                            if (!psiphon.isNullOrEmpty()) {
-                                psiphon.removePrefix("socks5://").removePrefix("socks://").split(":").getOrNull(1)?.toIntOrNull() ?: 3080
-                            } else {
-                                cfg.socksPort.toIntOrNull() ?: 2020
-                            }
-                        }
-                    }
-                    PingRepository.runPing(cfg.socksHost, exitPort, useProxy = true, pingUrl = cfg.pingUrl)
-                }
+                val (host, exitPort) = resolveActiveProbeEndpoint(cfg)
+                PingRepository.runPing(host, exitPort, useProxy = true, pingUrl = cfg.pingUrl)
             } else {
                 PingRepository.reset()
             }
@@ -851,39 +804,6 @@ private fun hasActiveNetworkInterface(): Boolean {
                             LogRepository.i("MIM guard active, deferring IP/ping until final RUNNING", "IpWhois")
                             return@collect
                         }
-                        val tor = ActiveProxyProvider.torProxyUrl
-                        val host: String
-                        val port: Int
-                        if (!tor.isNullOrEmpty()) {
-                            val body = tor.removePrefix("socks5://").removePrefix("socks://")
-                            val parts = body.split(":", limit = 2)
-                            host = parts.first()
-                            port = parts.getOrNull(1)?.toIntOrNull() ?: 3081
-                        } else {
-                            host = "127.0.0.1"
-                            port = when (cfg.exitNodeMode) {
-                                ExitNodeMode.CUSTOM_WG -> ActiveProxyProvider.customWgPort ?: 10805
-                                ExitNodeMode.CUSTOM_SOCKS5 -> 10806
-                                ExitNodeMode.FIREFOX_VPN -> ActiveProxyProvider.firefoxVpnPort ?: cfg.firefoxVpnPort
-                                ExitNodeMode.PSIPHON_POOL -> {
-                                    val psiphon = ActiveProxyProvider.psiphonProxyUrl
-                                    if (!psiphon.isNullOrEmpty()) {
-                                        psiphon.removePrefix("socks5://").removePrefix("socks://").split(":").getOrNull(1)?.toIntOrNull()
-                                            ?: cfg.psiphonSocksPort.toIntOrNull() ?: 3080
-                                    } else {
-                                        cfg.psiphonSocksPort.toIntOrNull() ?: 3080
-                                    }
-                                }
-                                ExitNodeMode.DIRECT -> {
-                                    val psiphon = ActiveProxyProvider.psiphonProxyUrl
-                                    if (!psiphon.isNullOrEmpty()) {
-                                        psiphon.removePrefix("socks5://").removePrefix("socks://").split(":").getOrNull(1)?.toIntOrNull() ?: 3080
-                                    } else {
-                                        cfg.socksPort.toIntOrNull() ?: 2020
-                                    }
-                                }
-                            }
-                        }
                         val pingUrl = cfg.pingUrl
                         runningProbeJob?.cancel()
                         runningProbeJob = viewModelScope.launch {
@@ -902,9 +822,15 @@ private fun hasActiveNetworkInterface(): Boolean {
                                 }
                             }
                             if (connectionStatus.value != ConnectionStatus.RUNNING) return@launch
-                            PingRepository.runPing(host, port, useProxy = true, pingUrl = pingUrl)
-                            delay(if (isDesktop) 1200.milliseconds else 500.milliseconds)
-                            if (connectionStatus.value != ConnectionStatus.RUNNING) return@launch
+                            val (probeHost, probePort) = resolveActiveProbeEndpoint(cfg)
+                            val pingJob = launch {
+                                PingRepository.runPing(probeHost, probePort, useProxy = true, pingUrl = pingUrl)
+                            }
+                            delay(150.milliseconds)
+                            if (connectionStatus.value != ConnectionStatus.RUNNING) {
+                                pingJob.cancel()
+                                return@launch
+                            }
                             val snap = IpInfoRepository.ipInfo.value
                             if (!isDesktop || snap.ip.isEmpty() || snap.countryCode.isEmpty()) {
                                 fetchPublicIp()

@@ -457,6 +457,24 @@ class AetherVpnService : VpnService() {
         }
     }
 
+    private fun scheduleExitIpFetchIfDue(
+        cfg: io.github.immaghzbad.aetherst.shared.model.AetherConfig,
+        targetHost: String,
+        targetPort: Int,
+        force: Boolean = false
+    ) {
+        val nowElapsed = android.os.SystemClock.elapsedRealtime()
+        val shouldRefresh = force || lastIpInfoFetchAtMs == 0L || (nowElapsed - lastIpInfoFetchAtMs >= 5 * 60_000L)
+        if (!shouldRefresh) return
+        lastIpInfoFetchAtMs = nowElapsed
+        ipInfoJob?.cancel()
+        ipInfoJob = scope.launch {
+            IpInfoRepository.fetchIpInfo(
+                targetHost, targetPort, useProxy = true, provider = cfg.ipInfoProvider
+            )
+        }
+    }
+
     private fun startAttempt(commandId: Long) {
         startupJob?.cancel()
         startupJob = scope.launch {
@@ -614,6 +632,7 @@ class AetherVpnService : VpnService() {
                     lastBridgeUpstream = "$targetHost:$targetPort"
                 }
 
+                val exitTargetChanged = lastReadyExitTarget != "$targetHost:$targetPort"
                 lastReadyExitTarget = "$targetHost:$targetPort"
                 wasEverRunning = true
                 consecutiveExitRecoveries.set(0)
@@ -621,6 +640,7 @@ class AetherVpnService : VpnService() {
                     getController().ensureFrontendProxy(config, targetHost, targetPort, vpnService = this@AetherVpnService)
                 }
                 getController().promoteToRunning()
+                scheduleExitIpFetchIfDue(config, targetHost, targetPort, force = exitTargetChanged)
                 startStatsJob()
                 LogRepository.i("[VpnService] VPN tunnel active on $targetHost:$targetPort (MTU=$effectiveMtu)")
 
@@ -1015,17 +1035,8 @@ class AetherVpnService : VpnService() {
                 if (isUserInitiatedStop || activeAttemptId.get() != attemptId) return
                 val target = "$targetHost:$targetPort"
                 val exitTargetChanged = lastReadyExitTarget != target
-                val nowElapsed = android.os.SystemClock.elapsedRealtime()
-                val shouldRefreshIpInfo = exitTargetChanged || nowElapsed - lastIpInfoFetchAtMs >= 5 * 60_000L
-                if (shouldRefreshIpInfo) {
-                    lastIpInfoFetchAtMs = nowElapsed
-                    ipInfoJob?.cancel()
-                    ipInfoJob = scope.launch {
-                        IpInfoRepository.fetchIpInfo(
-                            targetHost, targetPort, useProxy = true, provider = cfg.ipInfoProvider
-                        )
-                    }
-                }
+                lastReadyExitTarget = target
+                scheduleExitIpFetchIfDue(cfg, targetHost, targetPort, force = exitTargetChanged)
             }
             ConnectionStatus.ERROR, ConnectionStatus.FAILED -> {
                 runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }

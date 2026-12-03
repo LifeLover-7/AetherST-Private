@@ -24,6 +24,7 @@ import java.nio.file.Files
 import java.security.KeyStore
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLServerSocket
@@ -901,5 +902,349 @@ class FirefoxVpnTest {
         val v6Sinkhole = engine.resolve("2001:4188:2:600:10:10:34:35", 443, null, null, null)
         assertEquals(io.github.immaghzbad.aetherst.shared.model.RoutingMode.BLOCK, v4Sinkhole.mode)
         assertEquals(io.github.immaghzbad.aetherst.shared.model.RoutingMode.BLOCK, v6Sinkhole.mode)
+    }
+
+    @Test
+    fun resolveCountryExitCandidatesUsesDiskCacheAndFastEdgeCacheWithoutNetwork() {
+        FirefoxVpnExitTunnel.clearCachesForTest()
+        val tempDir = Files.createTempDirectory("aether-ff-rs-cache").toFile()
+        val closedSocks = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        val deadSocksPort = closedSocks.localPort
+        closedSocks.close()
+        try {
+            File(tempDir, "firefox-remote-settings.json").writeText(
+                """
+                {
+                  "data": [
+                    {
+                      "code": "de",
+                      "name": "Germany",
+                      "cities": [
+                        {
+                          "name": "Frankfurt",
+                          "servers": [
+                            {
+                              "hostname": "de-fra-wg-999",
+                              "protocols": [
+                                { "name": "connect", "host": "fra999.m1.fastly-masque.net", "port": 2499 }
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                }
+                """.trimIndent()
+            )
+            val startedMs = System.currentTimeMillis()
+            val candidates = FirefoxVpnExitTunnel.resolveCountryExitCandidates(
+                countryCode = "DE",
+                socksHost = "127.0.0.1",
+                socksPort = deadSocksPort,
+                workingDir = tempDir.absolutePath
+            )
+            val elapsedMs = System.currentTimeMillis() - startedMs
+            assertTrue("Cached Remote Settings lookup should not hit network (elapsed=${elapsedMs}ms)", elapsedMs < 1_000L)
+            assertTrue(
+                "Cached DE server fra999.m1.fastly-masque.net:2499 should be present",
+                candidates.any { it.host == "fra999.m1.fastly-masque.net" && it.port == 2499 }
+            )
+            assertFalse(
+                "Fastly MASQUE edges must never add port 443",
+                candidates.any { it.host.contains("fastly-masque", ignoreCase = true) && it.port == 443 }
+            )
+
+            FirefoxVpnExitTunnel.rememberWorkingEdge(
+                "DE",
+                FirefoxVpnExitTunnel.EdgeEndpoint("fast-de.m1.fastly-masque.net", 2499, "DE")
+            )
+            val prioritized = FirefoxVpnExitTunnel.resolveCountryExitCandidates(
+                countryCode = "DE",
+                socksHost = "127.0.0.1",
+                socksPort = deadSocksPort,
+                workingDir = tempDir.absolutePath
+            )
+            assertEquals("fast-de.m1.fastly-masque.net", prioritized.first().host)
+            assertEquals(2499, prioritized.first().port)
+        } finally {
+            FirefoxVpnExitTunnel.clearCachesForTest()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun resolveDnsOverInTunnelDoHReusesKeepAliveTlsConnection() {
+        val tlsAccepted = AtomicInteger(0)
+        val queriesServed = AtomicInteger(0)
+        val dohServer = startTlsServer("http/1.1")
+        val dohThread = thread(start = true, isDaemon = true) {
+            while (!dohServer.isClosed) {
+                val sock = runCatching { dohServer.accept() }.getOrNull() as? SSLSocket ?: break
+                tlsAccepted.incrementAndGet()
+                thread(start = true, isDaemon = true) {
+                    sock.use { tls ->
+                        runCatching {
+                            val ins = tls.inputStream
+                            val out = tls.outputStream
+                            while (!tls.isClosed) {
+                                val headerBuf = ByteArrayOutputStream()
+                                var matchedEnd = false
+                                var prev = 0
+                                var state = 0
+                                while (true) {
+                                    val b = ins.read()
+                                    if (b < 0) break
+                                    headerBuf.write(b)
+                                    state = when {
+                                        (state == 0 || state == 2) && b == '\r'.code -> state + 1
+                                        state == 1 && b == '\n'.code -> 2
+                                        state == 3 && b == '\n'.code -> { matchedEnd = true; break }
+                                        else -> 0
+                                    }
+                                    prev = b
+                                }
+                                if (!matchedEnd || prev < 0) break
+                                val headerText = headerBuf.toString(Charsets.US_ASCII.name())
+                                val contentLength = Regex("""(?im)^Content-Length:\s*(\d+)""")
+                                    .find(headerText)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                                val reqBody = ByteArray(contentLength)
+                                DataInputStream(ins).readFully(reqBody)
+                                queriesServed.incrementAndGet()
+
+                                val dnsResp = ByteArray(28).apply {
+                                    if (reqBody.size >= 2) {
+                                        this[0] = reqBody[0]
+                                        this[1] = reqBody[1]
+                                    }
+                                    this[2] = 0x81.toByte()
+                                    this[3] = 0x80.toByte()
+                                }
+                                val httpRespHeaders = (
+                                    "HTTP/1.1 200 OK\r\n" +
+                                    "Content-Type: application/dns-message\r\n" +
+                                    "Content-Length: ${dnsResp.size}\r\n" +
+                                    "Connection: keep-alive\r\n\r\n"
+                                ).toByteArray(Charsets.US_ASCII)
+                                out.write(httpRespHeaders)
+                                out.write(dnsResp)
+                                out.flush()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        val edgeServer = startTlsServer("h2")
+        val h2ConnectStreamsOpened = AtomicInteger(0)
+        val edgeThread = thread(start = true, isDaemon = true) {
+            val edgeSock = runCatching { edgeServer.accept() as SSLSocket }.getOrNull() ?: return@thread
+            edgeSock.use { client ->
+                val inp = DataInputStream(client.inputStream)
+                val out = client.outputStream
+                val writeLock = Any()
+                val preface = ByteArray(24)
+                inp.readFully(preface)
+                synchronized(writeLock) {
+                    writeH2Frame(out, type = 0x04, flags = 0x00, streamId = 0, payload = byteArrayOf(
+                        0x00, 0x04, 0x00, 0x10, 0x00, 0x00 // INITIAL_WINDOW_SIZE = 1 MiB
+                    ))
+                    out.flush()
+                }
+                val upstreamSockets = mutableMapOf<Int, Socket>()
+                try {
+                    while (!client.isClosed) {
+                        val (type, flags, idPayload) = readH2Frame(inp)
+                        val (streamId, payload) = idPayload
+                        when (type) {
+                            0x04 -> if ((flags and 0x01) == 0) {
+                                synchronized(writeLock) {
+                                    writeH2Frame(out, type = 0x04, flags = 0x01, streamId = 0, payload = ByteArray(0))
+                                    out.flush()
+                                }
+                            }
+                            0x01 -> {
+                                h2ConnectStreamsOpened.incrementAndGet()
+                                val upstream = Socket("127.0.0.1", dohServer.localPort)
+                                upstreamSockets[streamId] = upstream
+                                val hdrPayload = hpackLiteralIncremental(":status", "200")
+                                synchronized(writeLock) {
+                                    writeH2Frame(out, type = 0x01, flags = 0x04, streamId = streamId, payload = hdrPayload)
+                                    out.flush()
+                                }
+                                thread(start = true, isDaemon = true) {
+                                    val buf = ByteArray(4096)
+                                    try {
+                                        val uIn = upstream.getInputStream()
+                                        while (!client.isClosed && !upstream.isClosed) {
+                                            val n = uIn.read(buf)
+                                            if (n <= 0) break
+                                            synchronized(writeLock) {
+                                                writeH2Frame(out, type = 0x00, flags = 0x00, streamId = streamId, payload = buf.copyOf(n))
+                                                out.flush()
+                                            }
+                                        }
+                                    } catch (_: Exception) {
+                                    } finally {
+                                        synchronized(writeLock) {
+                                            runCatching {
+                                                writeH2Frame(out, type = 0x00, flags = 0x01, streamId = streamId, payload = ByteArray(0))
+                                                out.flush()
+                                            }
+                                        }
+                                        runCatching { upstream.close() }
+                                    }
+                                }
+                            }
+                            0x00 -> {
+                                val u = upstreamSockets[streamId]
+                                if (u != null && payload.isNotEmpty()) {
+                                    runCatching {
+                                        u.getOutputStream().write(payload)
+                                        u.getOutputStream().flush()
+                                    }
+                                }
+                                if ((flags and 0x01) != 0) {
+                                    runCatching { u?.close() }
+                                }
+                            }
+                            0x03 -> {
+                                runCatching { upstreamSockets.remove(streamId)?.close() }
+                            }
+                            0x06 -> if ((flags and 0x01) == 0 && payload.size == 8) {
+                                synchronized(writeLock) {
+                                    writeH2Frame(out, type = 0x06, flags = 0x01, streamId = 0, payload = payload)
+                                    out.flush()
+                                }
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                } finally {
+                    upstreamSockets.values.forEach { runCatching { it.close() } }
+                }
+            }
+        }
+
+        val tempDir = Files.createTempDirectory("aether-ff-doh-pool").toFile()
+        val tunnel = FirefoxVpnExitTunnel(
+            binaryPath = null,
+            workingDir = tempDir.absolutePath,
+            localListenPort = 0
+        )
+        val session = FirefoxVpnExitTunnel.H2ConnectSession(
+            edgeHost = "127.0.0.1",
+            edgePort = edgeServer.localPort,
+            socksHost = "127.0.0.1",
+            socksPort = 0,
+            proxyPassProvider = { "test.jwt.token" },
+            directTcpWithoutSocks = true,
+            edgeTrustManagersOverride = clientTrustManagers,
+            probeTrustManagersOverride = clientTrustManagers
+        )
+        try {
+            assertTrue(session.connect())
+            tunnel.setRunningForTest(true)
+            tunnel.setActiveH2SessionForTest(session)
+
+            fun buildDnsQuery(txIdHi: Int, txIdLo: Int, domain: String): ByteArray {
+                val out = ByteArrayOutputStream()
+                out.write(txIdHi); out.write(txIdLo)
+                out.write(byteArrayOf(0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00))
+                for (label in domain.split('.')) {
+                    out.write(label.length)
+                    out.write(label.toByteArray(Charsets.US_ASCII))
+                }
+                out.write(0)
+                out.write(byteArrayOf(0x00, 0x01, 0x00, 0x01))
+                return out.toByteArray()
+            }
+
+            val q1 = buildDnsQuery(0x12, 0x34, "alpha-pool-test.example")
+            val r1 = tunnel.resolveDnsOverInTunnelDoH(q1)
+            assertNotNull("First in-tunnel DoH query should succeed", r1)
+            assertEquals(0x12.toByte(), r1!![0])
+            assertEquals(0x34.toByte(), r1[1])
+
+            val q2 = buildDnsQuery(0x56, 0x78, "beta-pool-test.example")
+            val r2 = tunnel.resolveDnsOverInTunnelDoH(q2)
+            assertNotNull("Second in-tunnel DoH query should succeed", r2)
+            assertEquals(0x56.toByte(), r2!![0])
+            assertEquals(0x78.toByte(), r2[1])
+
+            assertEquals("Both uncached DNS queries must hit server", 2, queriesServed.get())
+            assertEquals("Keep-Alive DoH pool must reuse 1 TLS socket across both queries", 1, tlsAccepted.get())
+            assertEquals("Only 1 H2 CONNECT stream should open for pooled DoH reuse", 1, h2ConnectStreamsOpened.get())
+        } finally {
+            tunnel.stop()
+            session.close()
+            runCatching { edgeServer.close() }
+            runCatching { dohServer.close() }
+            edgeThread.join(1000)
+            dohThread.join(1000)
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun h2PingAckHandledCleanlyAndGoAwayTriggersSessionClose() {
+        val edgeServer = startTlsServer("h2")
+        val pingAckObserved = CountDownLatch(1)
+        val serverThread = thread(start = true, isDaemon = true) {
+            val client = runCatching { edgeServer.accept() as SSLSocket }.getOrNull() ?: return@thread
+            client.use { s ->
+                val inp = DataInputStream(s.inputStream)
+                val out = s.outputStream
+                inp.readFully(ByteArray(24))
+                // Wait for client SETTINGS
+                readH2Frame(inp)
+                writeH2Frame(out, type = 0x04, flags = 0x01, streamId = 0, payload = ByteArray(0))
+                val pingPayload = byteArrayOf(1, 2, 3, 4, 5, 6, 7, 8)
+                writeH2Frame(out, type = 0x06, flags = 0x00, streamId = 0, payload = pingPayload)
+                out.flush()
+
+                val deadline = System.currentTimeMillis() + 3_000L
+                while (System.currentTimeMillis() < deadline) {
+                    val (type, flags, idPayload) = runCatching { readH2Frame(inp) }.getOrNull() ?: break
+                    if (type == 0x06 && (flags and 0x01) != 0 && idPayload.second.contentEquals(pingPayload)) {
+                        pingAckObserved.countDown()
+                        writeH2Frame(
+                            out,
+                            type = 0x07,
+                            flags = 0x00,
+                            streamId = 0,
+                            payload = byteArrayOf(0, 0, 0, 0, 0, 0, 0, 0) + "idle-retire".toByteArray()
+                        )
+                        out.flush()
+                        break
+                    }
+                }
+            }
+        }
+
+        val session = FirefoxVpnExitTunnel.H2ConnectSession(
+            edgeHost = "127.0.0.1",
+            edgePort = edgeServer.localPort,
+            socksHost = "127.0.0.1",
+            socksPort = 0,
+            proxyPassProvider = { "jwt" },
+            directTcpWithoutSocks = true,
+            edgeTrustManagersOverride = clientTrustManagers
+        )
+        try {
+            assertTrue(session.connect())
+            assertTrue("Client should ACK server PING cleanly", pingAckObserved.await(3, TimeUnit.SECONDS))
+            val waitClose = System.currentTimeMillis() + 3_000L
+            while (session.isAlive() && System.currentTimeMillis() < waitClose) {
+                Thread.sleep(25)
+            }
+            assertFalse("Session must become non-alive after GOAWAY", session.isAlive())
+            assertTrue(session.lastFailureSummary()?.contains("GOAWAY") == true)
+        } finally {
+            session.close()
+            runCatching { edgeServer.close() }
+            serverThread.join(1000)
+        }
     }
 }

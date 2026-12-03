@@ -85,9 +85,20 @@ class LocalDnsResolver(
             }
             return null
         }
-        resolveViaSocksTcp(query, serverIp)?.let { return it }
+        val tcpAttemptTimeoutMs = minOf(socksReadTimeoutMs, 2_800).coerceAtLeast(1_500)
+        val tcpCandidates = buildList {
+            if (serverIp.isNotBlank()) add(serverIp.trim())
+            add("1.1.1.1")
+            add("8.8.8.8")
+            add("1.0.0.1")
+        }.distinct()
+        for (candidate in tcpCandidates) {
+            if (closed.get()) return null
+            resolveViaSocksTcp(query, candidate, readTimeoutOverrideMs = tcpAttemptTimeoutMs)?.let { return it }
+        }
         if (closed.get()) return null
-        if (serverIp.contains(':')) return resolveViaSocksTcp(query, "1.1.1.1")
+        // Fall back to DoH over TCP/443 if TCP/53 stalls or is filtered upstream.
+        resolveViaSocksDoh(query, DohResolver("8.8.8.8", "dns.google"))?.let { return it }
         return null
     }
 
@@ -202,7 +213,11 @@ class LocalDnsResolver(
     }
 
 
-    private fun resolveViaSocksTcp(query: ByteArray, serverIp: String): ByteArray? {
+    private fun resolveViaSocksTcp(
+        query: ByteArray,
+        serverIp: String,
+        readTimeoutOverrideMs: Int = socksReadTimeoutMs
+    ): ByteArray? {
         if (closed.get()) return null
         val address = runCatching { InetAddress.getByName(serverIp) }.getOrNull() ?: return null
         val (currentHost, currentPort) = upstreamTarget
@@ -211,7 +226,7 @@ class LocalDnsResolver(
         return try {
             socket.tcpNoDelay = true
             socket.connect(InetSocketAddress(currentHost, currentPort), 2500)
-            socket.soTimeout = socksReadTimeoutMs.coerceIn(1_000, 15_000)
+            socket.soTimeout = readTimeoutOverrideMs.coerceIn(1_000, 15_000)
             val ins = socket.getInputStream()
             val out = socket.getOutputStream()
             out.write(byteArrayOf(5, 1, 0))

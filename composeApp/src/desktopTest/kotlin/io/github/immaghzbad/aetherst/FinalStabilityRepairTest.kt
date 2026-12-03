@@ -4,10 +4,14 @@ import io.github.immaghzbad.aetherst.platform.Settings
 import io.github.immaghzbad.aetherst.shared.core.DesktopRoutingManager
 import io.github.immaghzbad.aetherst.shared.core.DesktopShutdownCoordinator
 import io.github.immaghzbad.aetherst.shared.core.DesktopShutdownCoordinator.ShutdownPhase
+import io.github.immaghzbad.aetherst.shared.core.NetworkClient
 import io.github.immaghzbad.aetherst.shared.core.TunHelper
 import io.github.immaghzbad.aetherst.shared.data.ActiveProxyProvider
 import io.github.immaghzbad.aetherst.shared.data.AetherConfigRepository
+import io.github.immaghzbad.aetherst.shared.data.IpInfo
+import io.github.immaghzbad.aetherst.shared.data.IpInfoRepository
 import io.github.immaghzbad.aetherst.shared.model.AetherPerfProfile
+import io.github.immaghzbad.aetherst.shared.model.IpInfoProvider
 import io.github.immaghzbad.aetherst.shared.model.RoutingRule
 import io.github.immaghzbad.aetherst.shared.net.DirectProbeClassifier
 import io.github.immaghzbad.aetherst.shared.net.DirectProbeClassifier.ResultCode
@@ -18,6 +22,7 @@ import io.github.immaghzbad.aetherst.shared.net.FirefoxH2SessionLifecycle
 import io.github.immaghzbad.aetherst.shared.net.Layer2ExitCoordinator
 import io.github.immaghzbad.aetherst.shared.net.Layer2ExitCoordinator.ManagedExitTunnel
 import io.github.immaghzbad.aetherst.shared.net.MobileResourceBudget
+import io.github.immaghzbad.aetherst.shared.net.Socks5RemoteDnsClient
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
@@ -538,5 +543,146 @@ class FinalStabilityRepairTest {
         } finally {
             tempDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun socks5RemoteDnsClientSendsDomainNameType3InsteadOfLocalDns() {
+        val httpServer = java.net.ServerSocket(0, 4, java.net.InetAddress.getByName("127.0.0.1"))
+        val httpPort = httpServer.localPort
+        val httpThread = kotlin.concurrent.thread(start = true, isDaemon = true) {
+            while (!httpServer.isClosed) {
+                val s = runCatching { httpServer.accept() }.getOrNull() ?: break
+                kotlin.concurrent.thread(start = true, isDaemon = true) {
+                    s.use { sock ->
+                        val reader = sock.getInputStream().bufferedReader()
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            if (line.isEmpty()) break
+                        }
+                        val body = "ok-remote-dns"
+                        val resp = "HTTP/1.1 200 OK\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body"
+                        sock.getOutputStream().write(resp.toByteArray(Charsets.US_ASCII))
+                        sock.getOutputStream().flush()
+                    }
+                }
+            }
+        }
+
+        val observedRequests = mutableListOf<Triple<Int, String, Int>>()
+        val socksServer = java.net.ServerSocket(0, 4, java.net.InetAddress.getByName("127.0.0.1"))
+        val socksPort = socksServer.localPort
+        val socksThread = kotlin.concurrent.thread(start = true, isDaemon = true) {
+            while (!socksServer.isClosed) {
+                val client = runCatching { socksServer.accept() }.getOrNull() ?: break
+                kotlin.concurrent.thread(start = true, isDaemon = true) {
+                    try {
+                        val ins = java.io.DataInputStream(client.getInputStream())
+                        val out = client.getOutputStream()
+                        ins.readUnsignedByte() // 0x05
+                        val nMethods = ins.readUnsignedByte()
+                        ins.readFully(ByteArray(nMethods))
+                        out.write(byteArrayOf(0x05, 0x00))
+                        out.flush()
+
+                        ins.readUnsignedByte() // 0x05
+                        ins.readUnsignedByte() // 0x01 CONNECT
+                        ins.readUnsignedByte() // RSV
+                        val atyp = ins.readUnsignedByte()
+                        val targetDesc = when (atyp) {
+                            0x01 -> {
+                                val b = ByteArray(4)
+                                ins.readFully(b)
+                                "${b[0].toInt() and 0xFF}.${b[1].toInt() and 0xFF}.${b[2].toInt() and 0xFF}.${b[3].toInt() and 0xFF}"
+                            }
+                            0x03 -> {
+                                val len = ins.readUnsignedByte()
+                                val b = ByteArray(len)
+                                ins.readFully(b)
+                                String(b, Charsets.UTF_8)
+                            }
+                            else -> "atyp-$atyp"
+                        }
+                        val dstPort = (ins.readUnsignedByte() shl 8) or ins.readUnsignedByte()
+                        synchronized(observedRequests) {
+                            observedRequests.add(Triple(atyp, targetDesc, dstPort))
+                        }
+                        out.write(byteArrayOf(0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0))
+                        out.flush()
+
+                        val upstream = java.net.Socket("127.0.0.1", dstPort)
+                        val t1 = kotlin.concurrent.thread(start = true, isDaemon = true) {
+                            runCatching { ins.copyTo(upstream.getOutputStream()) }
+                            runCatching { upstream.shutdownOutput() }
+                        }
+                        runCatching { upstream.getInputStream().copyTo(out) }
+                        runCatching { upstream.close() }
+                        t1.join(1000)
+                    } catch (_: Exception) {
+                    } finally {
+                        runCatching { client.close() }
+                    }
+                }
+            }
+        }
+
+        try {
+            val client = Socks5RemoteDnsClient.buildClient(
+                base = NetworkClient.instance,
+                socksHost = "127.0.0.1",
+                socksPort = socksPort,
+                timeoutMs = 5_000L
+            )
+            val domainReq = okhttp3.Request.Builder().url("http://vpn.mozilla.org:$httpPort/api/v1/fpn/token").build()
+            val domainBody = client.newCall(domainReq).execute().use { it.body?.string() }
+            assertEquals("ok-remote-dns", domainBody)
+
+            val ipReq = okhttp3.Request.Builder().url("http://127.0.0.1:$httpPort/ping").build()
+            val ipBody = client.newCall(ipReq).execute().use { it.body?.string() }
+            assertEquals("ok-remote-dns", ipBody)
+
+            synchronized(observedRequests) {
+                assertEquals(2, observedRequests.size)
+                assertEquals(Triple(0x03, "vpn.mozilla.org", httpPort), observedRequests[0])
+                assertEquals(Triple(0x01, "127.0.0.1", httpPort), observedRequests[1])
+            }
+        } finally {
+            runCatching { socksServer.close() }
+            runCatching { httpServer.close() }
+            socksThread.join(1000)
+            httpThread.join(1000)
+        }
+    }
+
+    @Test
+    fun fetchExitCountryWinnerRaceDoesNotWaitForStalledProvider() = runBlocking {
+        val stalledCancelled = AtomicBoolean(false)
+        val startedMs = System.currentTimeMillis()
+        val winner = IpInfoRepository.raceExitCountrySources(
+            sources = listOf(
+                IpInfoProvider.CLOUDFLARE to suspend {
+                    try {
+                        delay(10_000)
+                        IpInfo(ip = "203.0.113.10", countryCode = "US")
+                    } catch (e: CancellationException) {
+                        stalledCancelled.set(true)
+                        throw e
+                    }
+                },
+                IpInfoProvider.IPSB to suspend { null },
+                IpInfoProvider.IPWHOIS to suspend { IpInfo(ip = "198.51.100.7", countryCode = "") },
+                IpInfoProvider.FREEIPAPI to suspend {
+                    delay(40)
+                    IpInfo(ip = "198.51.100.99", countryCode = "de")
+                }
+            ),
+            timeoutMs = 15_000L
+        )
+        val elapsedMs = System.currentTimeMillis() - startedMs
+        assertNotNull(winner)
+        assertEquals("198.51.100.99", winner?.ip)
+        assertEquals("DE", winner?.countryCode)
+        assertEquals(IpInfoProvider.FREEIPAPI.rawValue, winner?.source)
+        assertTrue("Winner race must finish quickly without waiting 10s (elapsed=${elapsedMs}ms)", elapsedMs < 2_500L)
+        assertTrue("Stalled coroutine must be cancelled once winner resolves", stalledCancelled.get())
     }
 }
