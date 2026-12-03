@@ -697,21 +697,40 @@ class AetherVpnService : VpnService() {
         }
 
         if (engine == TunnelEngine.HEV_TUN2SOCKS) {
+            // HEV's synthetic MapDNS address is resolved through its SOCKS upstream.
+            // The Aether core receives the selected resolver list via --dns separately.
             builder.addDnsServer(HevTun2SocksConfig.MAP_DNS_ADDRESS)
         } else {
-            builder.addDnsServer("1.1.1.1")
-            builder.addDnsServer("8.8.8.8")
-            // Do not advertise IPv6 DNS servers when IPv6 leak blocking is active or when using a
-            // nested WireGuard exit node (DNS over IPv4 1.1.1.1/8.8.8.8 still returns AAAA records
-            // without triggering 2m IPv6 TCP SYN blackholes on IPv4-only Proton/WARP hops).
+            // Keep IPv6 resolvers out when the selected mode is IPv4-only or IPv6 leak
+            // protection is enabled; the TUN still captures IPv6 to prevent physical bypass.
             val advertiseIpv6Dns = includeIpv6 &&
                 !config.ipv6Leak &&
                 config.exitNodeMode != ExitNodeMode.CUSTOM_WG &&
                 config.effectiveIpMode() != AetherIpMode.IPV4
-            if (advertiseIpv6Dns) {
-                builder.addDnsServer("2606:4700:4700::1111")
-                builder.addDnsServer("2001:4860:4860::8888")
+            val defaultDns = buildList {
+                add("1.1.1.1")
+                add("8.8.8.8")
+                if (advertiseIpv6Dns) {
+                    add("2606:4700:4700::1111")
+                    add("2001:4860:4860::8888")
+                }
             }
+            val configuredDns = if (config.dnsEnabled) {
+                config.dnsList.split(",").map { it.trim() }.filter { candidate ->
+                    if (candidate.contains(":")) {
+                        advertiseIpv6Dns && candidate.matches(Regex("[0-9a-fA-F:.]+"))
+                    } else {
+                        val octets = candidate.split(".")
+                        octets.size == 4 && octets.all { it.toIntOrNull()?.let { n -> n in 0..255 } == true }
+                    }
+                }.distinct()
+            } else emptyList()
+            val activeDns = configuredDns.ifEmpty { defaultDns }
+            activeDns.forEach { server ->
+                runCatching { builder.addDnsServer(server) }
+                    .onFailure { LogRepository.w("[Tun] Ignoring invalid DNS server '$server': ${it.message}") }
+            }
+            LogRepository.i("[Tun] DNS servers active: ${activeDns.joinToString(",")} source=${if (configuredDns.isNotEmpty()) "custom" else "default"}")
         }
 
         if (config.tunnelAllApps) {
