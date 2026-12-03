@@ -288,7 +288,19 @@ fun DashboardScreen(
                             true
                         }
                     }
-                    if (config.connectButtonStyle != "swipe_manual") {
+                    if (isDesktop && isWindowsOs && config.connectionMode == ConnectionMode.HOTSPOT_TUNNEL) {
+                        Text(
+                            text = if (strings is StringsFa) {
+                                "برای اتصال، دکمهٔ «اتصال تونل هات‌اسپات» را در تنظیمات مسیریابی بزنید."
+                            } else {
+                                "Use the Connect Hotspot Tunnel button in Routing Configuration."
+                            },
+                            color = IosSecondaryLabel,
+                            fontSize = (12 * scaleFactor).sp,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp)
+                        )
+                    } else if (config.connectButtonStyle != "swipe_manual") {
                         CapsuleConnectButton(
                             connectionStatus = connectionStatus,
                             onToggle = handleToggle,
@@ -345,6 +357,20 @@ fun DashboardScreen(
         if (showRoutingModal) {
             RoutingModalDialog(
                 config = config,
+                connectionStatus = connectionStatus,
+                onToggleHotspotTunnel = {
+                    val isWindowsHost = runCatching {
+                        System.getProperty("os.name")?.lowercase()?.contains("win") == true
+                    }.getOrDefault(false)
+                    val starting = connectionStatus == ConnectionStatus.STOPPED ||
+                        connectionStatus == ConnectionStatus.ERROR ||
+                        connectionStatus == ConnectionStatus.FAILED
+                    if (starting && isWindowsHost && systemUtils?.isAdministrator() == false) {
+                        showAdminRequiredDialog = true
+                    } else {
+                        onToggleVpn()
+                    }
+                },
                 onUpdateConfig = onUpdateConfig,
                 onUpdateProtocol = onUpdateProtocol,
                 onOpenPsiphonSheet = {
