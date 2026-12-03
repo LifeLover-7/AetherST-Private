@@ -361,7 +361,7 @@ object StringsEn : AppStrings {
     override val ABOUT_ARCH_SINGBOX = "Sing-box 1.14.7"
     override val ABOUT_ARCH_SINGBOX_DESC = "A separate outbound engine used for selected Layer-2 WireGuard/SOCKS exit profiles. It is not the main Aether transport core and is not active in every connection."
     override val ABOUT_ARCH_TOR = "Integrated Tor (Arti)"
-    override val ABOUT_ARCH_TOR_DESC = "Tor is integrated into the Aether core, not shipped as a separate tor.exe or tor binary. Aether supports Tor inside the tunnel, tunnel-over-Tor, and Tor-only modes."
+    override val ABOUT_ARCH_TOR_DESC = "Tor is integrated into Aether core (Arti), not shipped as a separate tor.exe. The upstream core supports three modes; AetherST currently exposes Tor as an in-tunnel chain provider."
     override val ABOUT_ARCH_PSIPHON_DESC = "Optional second layer that routes traffic via Psiphon for a non-Iran exit IP. Chains over MASQUE, WireGuard, or Gool with Auto, Fallback, and Always modes plus selectable egress region."
     override val ABOUT_LINK_MAINTAINER = "Project Maintainer"
     override val ABOUT_LINK_TELEGRAM = "Telegram Channel"
