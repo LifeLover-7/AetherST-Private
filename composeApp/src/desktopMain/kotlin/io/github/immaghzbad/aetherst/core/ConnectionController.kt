@@ -1588,7 +1588,7 @@ actual object ConnectionController {
          * Blocking shutdown wrapper intended ONLY for JVM shutdown hooks and non-UI CLI cleanup
          * (`UninstallCleanup`). UI/Swing/Compose callers MUST use [stop] or [stopAsync].
          */
-        fun stopBlocking(timeoutMs: Long = 8000L) {
+        fun stopBlocking(timeoutMs: Long = 30_000L) {
             runBlocking(Dispatchers.IO) {
                 stopAndAwait(clearKillSwitch = true, timeoutMs = timeoutMs)
             }
@@ -1596,12 +1596,12 @@ actual object ConnectionController {
 
         fun stop() {
             scope.launch {
-                stopAndAwait(clearKillSwitch = true, timeoutMs = 8000L)
+                stopAndAwait(clearKillSwitch = true, timeoutMs = 30_000L)
             }
         }
 
         fun stopAsync(
-            timeoutMs: Long = 9000L,
+            timeoutMs: Long = 30_000L,
             onComplete: (Boolean) -> Unit
         ) {
             scope.launch {
@@ -1612,15 +1612,19 @@ actual object ConnectionController {
 
         fun restartAsync(caller: String = "restart", reason: String = "requested") {
             scope.launch {
-                stopAndAwait(clearKillSwitch = false, timeoutMs = 6000L)
-                LogRepository.i("[Controller] Restarting after ordered stop (caller=$caller, reason=$reason)")
-                start()
+                val stopped = stopAndAwait(clearKillSwitch = false, timeoutMs = 30_000L)
+                if (stopped) {
+                    LogRepository.i("[Controller] Restarting after ordered stop (caller=$caller, reason=$reason)")
+                    start()
+                } else {
+                    LogRepository.e("[Controller] Restart aborted because Wintun/network cleanup could not be verified; Kill Switch remains active")
+                }
             }
         }
 
         suspend fun stopAndAwait(
             clearKillSwitch: Boolean = true,
-            timeoutMs: Long = 9000L
+            timeoutMs: Long = 30_000L
         ): Boolean = withContext(Dispatchers.IO) {
             actionMutex.withLock {
                 isUserInitiatedStop = true
@@ -1666,8 +1670,8 @@ actual object ConnectionController {
                             }
                         }
                     },
-                    onCompleted = {
-                        _status.value = ConnectionStatus.STOPPED
+                    onCompleted = { allOk ->
+                        _status.value = if (allOk) ConnectionStatus.STOPPED else ConnectionStatus.ERROR
                     }
                 )
             }
