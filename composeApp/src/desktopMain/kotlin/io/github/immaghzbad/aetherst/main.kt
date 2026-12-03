@@ -54,10 +54,33 @@ private var requestShowWindow: (() -> Unit)? = null
 private val appExitInitiated = java.util.concurrent.atomic.AtomicBoolean(false)
 private val appShutdownCompleted = java.util.concurrent.atomic.AtomicBoolean(false)
 
-private fun beginAsyncApplicationShutdown() {
+private fun beginAsyncApplicationShutdown(onFailure: (() -> Unit)? = null) {
     if (!appExitInitiated.compareAndSet(false, true)) return
     val context = PlatformContext()
-    ConnectionController.getImpl(context).stopAsync(timeoutMs = 9_000L) {
+    ConnectionController.getImpl(context).stopAsync(timeoutMs = 30_000L) { cleanupOk ->
+        if (!cleanupOk) {
+            // Do not exit or delete recovery state unless the helper verified routes/DNS restoration.
+            appExitInitiated.set(false)
+            runCatching {
+                io.github.immaghzbad.aetherst.shared.desktop.DesktopLogger.e(
+                    "Main",
+                    "Application exit deferred because Wintun/network cleanup could not be verified; Kill Switch remains active"
+                )
+            }
+            SwingUtilities.invokeLater {
+                if (onFailure != null) onFailure()
+                else runCatching {
+                    javax.swing.JOptionPane.showMessageDialog(
+                        null,
+                        "AetherST could not verify that Windows routes and DNS were restored. The Kill Switch has been kept active and the app remains open. Retry Exit after the cleanup issue is resolved.",
+                        "AetherST Network Cleanup Incomplete",
+                        javax.swing.JOptionPane.ERROR_MESSAGE
+                    )
+                }
+            }
+            return@stopAsync
+        }
+
         try {
             runCatching { io.github.immaghzbad.aetherst.shared.desktop.DesktopLogger.flush() }
             runCatching { AetherTray.uninstall() }
@@ -253,13 +276,24 @@ fun main(args: Array<String> = emptyArray()) {
     Runtime.getRuntime().addShutdownHook(
         Thread {
             if (!appShutdownCompleted.get()) {
-                runCatching { ConnectionController.getImpl(PlatformContext()).stopBlocking(8000L) }
+                val networkRestored = runCatching {
+                    ConnectionController.getImpl(PlatformContext()).stopBlocking(30_000L)
+                }.getOrDefault(false)
                 runCatching { io.github.immaghzbad.aetherst.shared.desktop.DesktopLogger.flush() }
-                SingleInstanceLock.release()
-                runCatching { lockSocket?.close() }
                 AetherTray.uninstall()
-                sweepChildProcesses()
-                cleanTempFiles()
+                if (networkRestored) {
+                    SingleInstanceLock.release()
+                    runCatching { lockSocket?.close() }
+                    sweepChildProcesses()
+                    cleanTempFiles()
+                } else {
+                    runCatching {
+                        io.github.immaghzbad.aetherst.shared.desktop.DesktopLogger.e(
+                            "Main",
+                            "Shutdown hook could not verify network restoration; preserving Wintun state and Kill Switch for next-start recovery"
+                        )
+                    }
+                }
             }
         }
     )
@@ -770,7 +804,10 @@ fun main(args: Array<String> = emptyArray()) {
                                                 Button(
                                                     onClick = {
                                                         isShuttingDown = true
-                                                        beginAsyncApplicationShutdown()
+                                                        beginAsyncApplicationShutdown {
+                                                            isShuttingDown = false
+                                                            showCloseDialog = true
+                                                        }
                                                     },
                                                     modifier = Modifier.weight(1f).height(46.dp),
                                                     shape = RoundedCornerShape(12.dp),
