@@ -18,7 +18,8 @@ class LocalDnsResolver(
     private val vpnService: VpnService,
     socksHost: String,
     socksPort: Int,
-    private val useDoh: Boolean = false
+    private val useDoh: Boolean = false,
+    private val socksReadTimeoutMs: Int = 4_000
 ) {
     @Volatile private var upstreamTarget: Pair<String, Int> = socksHost to socksPort
     private val dnsCache = DnsQueryCache()
@@ -208,7 +209,7 @@ class LocalDnsResolver(
         return try {
             socket.tcpNoDelay = true
             socket.connect(InetSocketAddress(currentHost, currentPort), 2500)
-            socket.soTimeout = 4000
+            socket.soTimeout = socksReadTimeoutMs.coerceIn(1_000, 15_000)
             val ins = socket.getInputStream()
             val out = socket.getOutputStream()
             out.write(byteArrayOf(5, 1, 0))
