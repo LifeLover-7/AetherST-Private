@@ -156,7 +156,7 @@ class AetherViewModel(platformContext: PlatformContext) : ViewModel() {
                     return
                 }
 
-                if (cfg.connectionMode == ConnectionMode.TUNNEL) {
+                if (cfg.connectionMode.isFullSystemTun()) {
                     if (vpnController.prepareVpn(onPermissionRequired)) {
                         ConnectionController.markStatus(ConnectionStatus.STARTING)
                         vpnController.startVpn()
@@ -167,7 +167,7 @@ class AetherViewModel(platformContext: PlatformContext) : ViewModel() {
                 }
             } else {
                 ConnectionController.markStatus(ConnectionStatus.STOPPING)
-                if (cfg.connectionMode == ConnectionMode.TUNNEL) {
+                if (cfg.connectionMode.isFullSystemTun()) {
                     vpnController.stopVpn(caller = "ui_toggle", reason = "user_disconnect")
                 } else {
                     vpnController.stopProxy(caller = "ui_toggle", reason = "user_disconnect")
@@ -205,7 +205,7 @@ private fun hasActiveNetworkInterface(): Boolean {
         viewModelScope.launch {
             try {
                 val mode = config.value.connectionMode
-                if (mode == ConnectionMode.TUNNEL) {
+                if (mode.isFullSystemTun()) {
                     vpnController.stopVpn(caller = "ui_force_stop", reason = "user_force_stop")
                 } else {
                     vpnController.stopProxy(caller = "ui_force_stop", reason = "user_force_stop")
@@ -268,6 +268,8 @@ private fun hasActiveNetworkInterface(): Boolean {
                 oldConfig.ipv6Leak != effectiveNewConfig.ipv6Leak ||
                 oldConfig.socksPort != effectiveNewConfig.socksPort ||
                 oldConfig.socksHost != effectiveNewConfig.socksHost ||
+                oldConfig.hotspotSocksHost != effectiveNewConfig.hotspotSocksHost ||
+                oldConfig.hotspotSocksPort != effectiveNewConfig.hotspotSocksPort ||
                 oldConfig.psiphonEnabled != effectiveNewConfig.psiphonEnabled ||
                 oldConfig.psiphonChainMode != effectiveNewConfig.psiphonChainMode ||
                 oldConfig.psiphonViaAether != effectiveNewConfig.psiphonViaAether ||
@@ -306,7 +308,7 @@ private fun hasActiveNetworkInterface(): Boolean {
 
         viewModelScope.launch {
             val oldCfg = config.value
-            if (oldCfg.connectionMode == ConnectionMode.TUNNEL) {
+            if (oldCfg.connectionMode.isFullSystemTun()) {
                 vpnController.stopVpn(caller = "ui_config_restart", reason = "config_changed")
             } else {
                 vpnController.stopProxy(caller = "ui_config_restart", reason = "config_changed")
@@ -320,7 +322,7 @@ private fun hasActiveNetworkInterface(): Boolean {
             delay(500.milliseconds)
 
             val newCfg = config.value
-            if (newCfg.connectionMode == ConnectionMode.TUNNEL) {
+            if (newCfg.connectionMode.isFullSystemTun()) {
                 if (vpnController.prepareVpn {}) {
                     vpnController.startVpn()
                 }

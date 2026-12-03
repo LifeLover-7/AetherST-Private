@@ -508,13 +508,18 @@ private fun ConnectionPage(
                     onClick = onOpenPresets
                 )
                 AppDivider()
-                val opts = if (isAndroid) listOf(strings.TUN_MODE, strings.PROXY_ONLY) else listOf(strings.TUN_MODE_GLOBAL, strings.SYSTEM_PROXY, strings.PROXY_ONLY)
+                val opts = if (isAndroid) {
+                    listOf(strings.TUN_MODE, strings.PROXY_ONLY)
+                } else {
+                    listOf(strings.TUN_MODE_GLOBAL, strings.HOTSPOT_TUNNEL_MODE, strings.SYSTEM_PROXY, strings.PROXY_ONLY)
+                }
                 IosPickerRow(
                     icon = Icons.Default.VpnLock,
                     iconBg = AppPalette.statusConnected,
                     title = strings.CONNECTION_MODE,
                     value = when (config.connectionMode) {
                         ConnectionMode.TUNNEL -> if (isAndroid) strings.TUN_MODE else strings.TUN_MODE_GLOBAL
+                        ConnectionMode.HOTSPOT_TUNNEL -> strings.HOTSPOT_TUNNEL_MODE
                         ConnectionMode.SYSTEM_PROXY -> strings.SYSTEM_PROXY
                         else -> strings.PROXY_ONLY
                     },
@@ -523,13 +528,18 @@ private fun ConnectionPage(
                         val m = if (isAndroid) {
                             if (it == 0) ConnectionMode.TUNNEL else ConnectionMode.PROXY_ONLY
                         } else {
-                            when (it) { 0 -> ConnectionMode.TUNNEL; 1 -> ConnectionMode.SYSTEM_PROXY; else -> ConnectionMode.PROXY_ONLY }
+                            when (it) {
+                                0 -> ConnectionMode.TUNNEL
+                                1 -> ConnectionMode.HOTSPOT_TUNNEL
+                                2 -> ConnectionMode.SYSTEM_PROXY
+                                else -> ConnectionMode.PROXY_ONLY
+                            }
                         }
                         onUpdateConfig(config.copy(connectionMode = m))
                     }
                 )
                 Text(strings.CAT_CONNECTION_TUNNELING, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = IosSecondaryLabel, letterSpacing = 0.5.sp, modifier = Modifier.padding(start = 16.dp, top = 10.dp, bottom = 4.dp))
-                if (config.connectionMode == ConnectionMode.TUNNEL) {
+                if (config.connectionMode.isFullSystemTun()) {
                     AppDivider()
                     IosSwitchRow(icon = Icons.Default.AllInclusive, iconBg = IosActiveBlue, title = strings.TUNNEL_WHOLE_DEVICE, subtitle = strings.TUNNEL_WHOLE_DEVICE_SUB, checked = config.tunnelAllApps, onCheckedChange = { onUpdateConfig(config.copy(tunnelAllApps = it)) }, testTag = "switch_tunnel_all")
                     AppDivider()
@@ -1276,7 +1286,7 @@ private fun AdvancedCorePage(
         Text(strings.CAT_DIAGNOSTICS_CORE, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, color = IosSecondaryLabel, fontSize = 11.sp, letterSpacing = 0.5.sp, modifier = Modifier.padding(start = 8.dp, top = 4.dp))
         DiagnosticsPage(config, onUpdateConfig)
 
-        if (config.connectionMode == ConnectionMode.TUNNEL || isAndroid) {
+        if (config.connectionMode.isFullSystemTun() || isAndroid) {
             Text(strings.TUNNEL_ENGINE, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, color = IosSecondaryLabel, fontSize = 11.sp, letterSpacing = 0.5.sp, modifier = Modifier.padding(start = 8.dp, top = 4.dp))
             IosGroupCard {
                 val engineOptions = TunnelEngine.entries.filter { it != TunnelEngine.SOCKS_TUN_BRIDGE }

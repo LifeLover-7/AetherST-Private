@@ -171,7 +171,11 @@ fun DashboardScreen(
                             lineHeight = (30 * scaleFactor).sp
                         )
                         Text(
-                            text = if (config.connectionMode == ConnectionMode.TUNNEL) strings.SUBTITLE_TUNNEL else strings.SUBTITLE_PROXY,
+                            text = when (config.connectionMode) {
+                                ConnectionMode.HOTSPOT_TUNNEL -> strings.SUBTITLE_HOTSPOT_TUNNEL
+                                ConnectionMode.TUNNEL -> strings.SUBTITLE_TUNNEL
+                                else -> strings.SUBTITLE_PROXY
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = IosSecondaryLabel,
                             fontSize = (12 * scaleFactor).sp,
@@ -276,7 +280,7 @@ fun DashboardScreen(
                         ) {
                             showCustomSocks5Dialog = true
                             false
-                        } else if (isWindowsOs && (config.connectionMode == ConnectionMode.TUNNEL || config.killSwitch) && systemUtils?.isAdministrator() == false) {
+                        } else if (isWindowsOs && (config.connectionMode.isFullSystemTun() || config.killSwitch) && systemUtils?.isAdministrator() == false) {
                             showAdminRequiredDialog = true
                             false
                         } else {
@@ -516,7 +520,7 @@ fun IosStatusHeroCard(
                         Spacer(modifier = Modifier.width((5 * scaleFactor).dp))
                         Text(
                             text = when (connectionStatus) {
-                                ConnectionStatus.RUNNING, ConnectionStatus.TUN_ACTIVE -> if (config.connectionMode == ConnectionMode.TUNNEL) strings.STATUS_PROTECTED_CONNECTED else strings.STATUS_PROXY_ACTIVE
+                                ConnectionStatus.RUNNING, ConnectionStatus.TUN_ACTIVE -> if (config.connectionMode.isFullSystemTun()) strings.STATUS_PROTECTED_CONNECTED else strings.STATUS_PROXY_ACTIVE
                                 ConnectionStatus.STARTING -> strings.STATUS_FINDING_SERVERS
                                 ConnectionStatus.VALIDATING, ConnectionStatus.DATAPLANE_VALIDATED -> strings.STATUS_ESTABLISHING_LINK
                                 ConnectionStatus.SOCKS_READY -> strings.STATUS_CONNECTING
@@ -1180,6 +1184,7 @@ fun IosConnectionModeSegmentedControl(
     val strings = LocalAppStrings.current
     val modes = listOf(
         ConnectionMode.TUNNEL to strings.TUN_MODE,
+        ConnectionMode.HOTSPOT_TUNNEL to strings.HOTSPOT_TUNNEL_SHORT,
         ConnectionMode.SYSTEM_PROXY to strings.SYSTEM_PROXY,
         ConnectionMode.PROXY_ONLY to strings.PROXY_ONLY
     )

@@ -126,6 +126,7 @@ fun RoutingHubCard(
                         if (isDesktop && isWindows) {
                             val modeLabel = when (config.connectionMode) {
                                 ConnectionMode.TUNNEL -> "TUN"
+                                ConnectionMode.HOTSPOT_TUNNEL -> "Hotspot TUN"
                                 ConnectionMode.SYSTEM_PROXY -> "Proxy"
                                 ConnectionMode.PROXY_ONLY -> "Manual"
                             }
@@ -331,7 +332,7 @@ fun RoutingModalDialog(
 
                     // Section 3: Connection Mode (Desktop Windows only)
                     if (isDesktop && isWindows) {
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text(
                                 text = strings.ROUTING_CONNECTION_MODE,
                                 fontWeight = FontWeight.SemiBold,
@@ -343,6 +344,13 @@ fun RoutingModalDialog(
                                 onModeSelected = { onUpdateConfig(config.copy(connectionMode = it)) },
                                 scaleFactor = scaleFactor
                             )
+                            if (config.connectionMode == ConnectionMode.HOTSPOT_TUNNEL) {
+                                HotspotTunnelDiagnosticsPanel(
+                                    config = config,
+                                    onUpdateConfig = onUpdateConfig,
+                                    scaleFactor = scaleFactor
+                                )
+                            }
                         }
                     }
 
@@ -367,5 +375,102 @@ fun RoutingModalDialog(
                 }
             }
         }
+    }
+}
+
+@Composable
+fun HotspotTunnelDiagnosticsPanel(
+    config: AetherConfig,
+    onUpdateConfig: (AetherConfig) -> Unit,
+    scaleFactor: Float = 1f
+) {
+    val strings = LocalAppStrings.current
+    val diag by io.github.immaghzbad.aetherst.shared.model.HotspotTunnelStatusRegistry.diagnostics.collectAsState()
+    var hostInput by remember(config.hotspotSocksHost) { mutableStateOf(config.hotspotSocksHost) }
+    var portInput by remember(config.hotspotSocksPort) { mutableStateOf(config.hotspotSocksPort.toString()) }
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = Color(0xFF0D0F17),
+        border = BorderStroke(1.dp, Color(0xFF262C3D))
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding((12 * scaleFactor).dp),
+            verticalArrangement = Arrangement.spacedBy((8 * scaleFactor).dp)
+        ) {
+            Text(
+                text = strings.HOTSPOT_TUNNEL_MODE,
+                fontWeight = FontWeight.Bold,
+                color = Color(0xFF38BDF8),
+                fontSize = (12 * scaleFactor).sp
+            )
+            Text(
+                text = diag.stageMessage,
+                color = if (diag.lastError != null) Color(0xFFF87171) else Color(0xFF94A3B8),
+                fontSize = (11 * scaleFactor).sp
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy((8 * scaleFactor).dp)
+            ) {
+                OutlinedTextField(
+                    value = hostInput,
+                    onValueChange = {
+                        hostInput = it
+                        onUpdateConfig(config.copy(hotspotSocksHost = it.trim()))
+                    },
+                    label = { Text(strings.HOTSPOT_GATEWAY_HOST_LABEL, fontSize = (10 * scaleFactor).sp) },
+                    placeholder = { Text(strings.HOTSPOT_GATEWAY_HOST_HINT, fontSize = (10 * scaleFactor).sp) },
+                    singleLine = true,
+                    modifier = Modifier.weight(1.7f)
+                )
+                OutlinedTextField(
+                    value = portInput,
+                    onValueChange = { raw ->
+                        val filtered = raw.filter { it.isDigit() }.take(5)
+                        portInput = filtered
+                        val parsed = filtered.toIntOrNull()
+                        if (parsed != null && parsed in 1..65535) {
+                            onUpdateConfig(config.copy(hotspotSocksPort = parsed))
+                        }
+                    },
+                    label = { Text(strings.HOTSPOT_SOCKS_PORT_LABEL, fontSize = (10 * scaleFactor).sp) },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            Column(verticalArrangement = Arrangement.spacedBy((3 * scaleFactor).dp)) {
+                HotspotDiagRow("1. Wi-Fi / Hotspot Adapter", diag.wifiAdapter, scaleFactor)
+                HotspotDiagRow("2. Discovered Gateway IP", diag.gatewayIp, scaleFactor)
+                HotspotDiagRow("3. Target SOCKS5 Endpoint", diag.targetSocksEndpoint, scaleFactor)
+                HotspotDiagRow("4. SOCKS5 Probe Status", diag.socksProbeStatus, scaleFactor)
+                HotspotDiagRow("5. Wintun Adapter Status", diag.tunAdapterStatus, scaleFactor)
+                HotspotDiagRow("6. DNS Leak Protection", diag.dnsProtectionStatus, scaleFactor)
+                HotspotDiagRow("7. IPv6 Leak Protection", diag.ipv6ProtectionStatus, scaleFactor)
+                HotspotDiagRow("8. Kill Switch Status", diag.killSwitchStatus, scaleFactor)
+            }
+        }
+    }
+}
+
+@Composable
+private fun HotspotDiagRow(label: String, value: String, scaleFactor: Float) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = label,
+            color = Color(0xFF94A3B8),
+            fontSize = (10 * scaleFactor).sp
+        )
+        Text(
+            text = value,
+            color = Color(0xFFE2E8F0),
+            fontWeight = FontWeight.SemiBold,
+            fontSize = (10 * scaleFactor).sp
+        )
     }
 }
