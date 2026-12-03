@@ -77,8 +77,6 @@ class LocalDnsResolver(
         return null
     }
 
-    private data class DohResolver(val ip: String, val host: String)
-
     private fun dohResolverFor(serverIp: String): DohResolver {
         return when (serverIp.trim().lowercase()) {
             "8.8.8.8", "8.8.4.4", "2001:4860:4860::8888", "2001:4860:4860::8844" ->
