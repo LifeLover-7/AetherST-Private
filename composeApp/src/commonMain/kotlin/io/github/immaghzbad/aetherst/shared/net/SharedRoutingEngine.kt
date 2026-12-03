@@ -259,7 +259,25 @@ object BuiltInIranCatalog {
         return false
     }
 
+    fun isCensorshipSinkholeIp(address: InetAddress): Boolean {
+        val raw = address.address
+        if (raw.size == 4) {
+            // 10.10.34.0/24 (Iranian DNS censorship sinkhole: 10.10.34.34, 10.10.34.35, 10.10.34.36)
+            return (raw[0].toInt() and 0xFF) == 10 &&
+                (raw[1].toInt() and 0xFF) == 10 &&
+                (raw[2].toInt() and 0xFF) == 34
+        }
+        if (raw.size == 16) {
+            // 2001:4188:2:600:10:10:34::/112 (e.g. 2001:4188:2:600:10:10:34:35)
+            val hi = bytesToLong(raw, 0)
+            val lo = bytesToLong(raw, 8)
+            return hi == 0x2001418800020600L && ((lo ushr 16) == 0x001000100034L)
+        }
+        return false
+    }
+
     fun matchesIp(address: InetAddress, streamOpener: ((String) -> InputStream?)? = null): Boolean {
+        if (isCensorshipSinkholeIp(address)) return false
         ensureLoaded(streamOpener)
         val snap = snapshot ?: return false
         val raw = address.address
@@ -448,6 +466,12 @@ class SharedRoutingEngine(
             destinationIp
         } else {
             listOfNotNull(resolvedDomain, tlsSni, httpHost).firstOrNull { parseNumericAddress(it) != null } ?: destinationIp
+        }
+        parseNumericAddress(effectiveIp)?.let { addr ->
+            if (BuiltInIranCatalog.isCensorshipSinkholeIp(addr)) {
+                val matchType = if (addr.address.size == 16) RoutingMatchType.IPV6 else RoutingMatchType.IPV4
+                return SharedRoutingDecision(RoutingMode.BLOCK, null, matchType, resolvedDomain ?: tlsSni ?: httpHost)
+            }
         }
         matchIpRules(effectiveIp)?.let { return it }
         matchPortRules(destinationPort)?.let { return it }

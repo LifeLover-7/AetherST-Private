@@ -48,7 +48,7 @@ object BinaryManager {
 
         for (soName in candidateNames) {
             val bundledBinary = File(nativeLibDir, soName)
-            if (bundledBinary.exists() && bundledBinary.isFile && bundledBinary.length() > 0) {
+            if (bundledBinary.exists() && bundledBinary.isFile && bundledBinary.length() > 512 * 1024L) {
                 if (bundledBinary.canExecute()) {
                     return bundledBinary
                 }
@@ -74,7 +74,7 @@ object BinaryManager {
             if (apkFile.exists() && apkFile.isFile) {
                 java.util.zip.ZipFile(apkFile).use { zip ->
                     for (soName in candidateNames) {
-                        val entry = zip.getEntry("lib/${archInfo.abi}/$soName") ?: continue
+                        val entry = zip.getEntry("lib/${archInfo.abi}/$soName")?.takeIf { it.size > 512 * 1024L } ?: continue
                         val tempFile = File(binDir, "aether_core.tmp")
                         zip.getInputStream(entry).use { input ->
                             tempFile.outputStream().use { output -> input.copyTo(output) }
@@ -114,18 +114,72 @@ object BinaryManager {
     }
 
     /**
-     * Extracts bundled Aether 2.4.0 pluggable transports (`assets/aether/pt/<abi>`) into app storage
-     * with executable permissions so `aether` Tor/PT modes can invoke `lyrebird` / `psiphon-tunnel-core`.
+     * Stages the ABI-split Pluggable Transport binary (`liblyrebird.so` in `nativeLibraryDir`)
+     * into `filesDir/bin/pt/lyrebird` via symlink (or executable copy fallback) so `aether` Tor/PT
+     * modes can invoke `lyrebird` without bundling multi-ABI duplicates inside unsplit APK `assets/`.
      */
     @Synchronized
     fun prepareAetherPtDir(context: Context): File? {
         return runCatching {
             val archInfo = detectArchitecture()
+            val outDir = File(context.filesDir, "bin/pt")
+            if (!outDir.exists() && !outDir.mkdirs()) return@runCatching null
+            val lyrebirdOut = File(outDir, "lyrebird")
+            val nativeLibDir = context.applicationInfo.nativeLibraryDir
+            val bundledSo = File(nativeLibDir, "liblyrebird.so")
+
+            if (bundledSo.exists() && bundledSo.isFile && bundledSo.length() > 512 * 1024L) {
+                runCatching { makeExecutable(bundledSo) }
+                if (lyrebirdOut.exists()) {
+                    val sameTarget = runCatching {
+                        lyrebirdOut.canonicalFile == bundledSo.canonicalFile || lyrebirdOut.length() == bundledSo.length()
+                    }.getOrDefault(false)
+                    if (sameTarget && lyrebirdOut.canExecute()) return@runCatching outDir
+                    runCatching { lyrebirdOut.delete() }
+                }
+                val symlinked = runCatching {
+                    android.system.Os.symlink(bundledSo.absolutePath, lyrebirdOut.absolutePath)
+                    true
+                }.getOrDefault(false)
+                if (!symlinked || !lyrebirdOut.canExecute()) {
+                    runCatching { lyrebirdOut.delete() }
+                    val temp = File(outDir, "lyrebird.tmp")
+                    bundledSo.inputStream().use { input ->
+                        temp.outputStream().use { output -> input.copyTo(output) }
+                    }
+                    if (!temp.renameTo(lyrebirdOut)) {
+                        temp.copyTo(lyrebirdOut, overwrite = true)
+                        temp.delete()
+                    }
+                    makeExecutable(lyrebirdOut)
+                }
+                return@runCatching outDir
+            }
+
+            // Fallback: extract lib/<abi>/liblyrebird.so from APK zip if not extracted to nativeLibraryDir
+            val apkFile = File(context.applicationInfo.sourceDir)
+            if (apkFile.exists() && apkFile.isFile) {
+                java.util.zip.ZipFile(apkFile).use { zip ->
+                    val entry = zip.getEntry("lib/${archInfo.abi}/liblyrebird.so")
+                    if (entry != null) {
+                        val temp = File(outDir, "lyrebird.tmp")
+                        zip.getInputStream(entry).use { input ->
+                            temp.outputStream().use { output -> input.copyTo(output) }
+                        }
+                        if (!temp.renameTo(lyrebirdOut)) {
+                            temp.copyTo(lyrebirdOut, overwrite = true)
+                            temp.delete()
+                        }
+                        makeExecutable(lyrebirdOut)
+                        return@runCatching outDir
+                    }
+                }
+            }
+
+            // Legacy asset fallback if present
             val assetDir = "aether/pt/${archInfo.abi}"
             val names = context.assets.list(assetDir)?.filter { it.isNotBlank() }.orEmpty()
             if (names.isEmpty()) return@runCatching null
-            val outDir = File(context.filesDir, "bin/pt")
-            if (!outDir.exists() && !outDir.mkdirs()) return@runCatching null
             for (name in names) {
                 val outFile = File(outDir, name)
                 val temp = File(outDir, "$name.tmp")

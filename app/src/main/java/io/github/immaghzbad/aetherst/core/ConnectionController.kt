@@ -1270,8 +1270,7 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
             config.chainProvider == ChainProvider.TOR &&
             config.torMode != TorMode.TOR_ONLY
         val hasSecondaryExit = config.exitNodeMode != ExitNodeMode.DIRECT || torChainActive
-        val needsHotspotRouting = config.shareHotspot && (config.bypassIran || config.routingRules.isNotEmpty())
-        return hasSecondaryExit || needsHotspotRouting
+        return hasSecondaryExit || config.shareHotspot
     }
 
     private fun normalizeUserPorts(config: AetherConfig): Pair<Int, Int> {
@@ -1402,6 +1401,42 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
                 frontendSocksServer = srv
             }
 
+            // When shareHotspot is enabled and userSocks != 2028, also bind a companion SOCKS5
+            // listener on 0.0.0.0:2028 so Windows "Proxy to Full-System Tunnel" clients connecting
+            // to the default <gateway>:2028 endpoint work seamlessly out of the box.
+            if (config.shareHotspot && userSocks != 2028 && upstreamPort != 2028) {
+                val existingAlias = hotspotAliasSocksServer
+                if (existingAlias != null && existingAlias.matchesBind("0.0.0.0", 2028) && !routingChanged) {
+                    existingAlias.updateTarget(upstreamHost, upstreamPort, vpnService)
+                } else {
+                    runCatching { existingAlias?.stop() }
+                    val aliasEngine = if (config.bypassIran || config.routingRules.isNotEmpty()) {
+                        RoutingEngine(
+                            rules = config.routingRules,
+                            bypassIran = config.bypassIran,
+                            streamOpener = { asset -> runCatching { appContext.assets.open(asset) }.getOrNull() }
+                        )
+                    } else null
+                    val aliasSrv = LocalSocksProxyServer(
+                        vpnService = vpnService,
+                        listenHost = "0.0.0.0",
+                        listenPort = 2028,
+                        targetHost = upstreamHost,
+                        targetPort = upstreamPort,
+                        routingEngine = aliasEngine
+                    )
+                    if (aliasSrv.start()) {
+                        hotspotAliasSocksServer = aliasSrv
+                        LogRepository.i("[ProxyFrontend] Hotspot companion SOCKS5 listener active on 0.0.0.0:2028 -> $upstreamHost:$upstreamPort")
+                    } else {
+                        hotspotAliasSocksServer = null
+                    }
+                }
+            } else {
+                runCatching { hotspotAliasSocksServer?.stop() }
+                hotspotAliasSocksServer = null
+            }
+
             val wantHttp = config.httpProxyEnabled || config.shareHotspot
             if (wantHttp && userHttp != userSocks) {
                 val existingHttp = frontendHttpBridge
@@ -1443,6 +1478,8 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
             frontendHttpBridge = null
             runCatching { frontendSocksServer?.stop() }
             frontendSocksServer = null
+            runCatching { hotspotAliasSocksServer?.stop() }
+            hotspotAliasSocksServer = null
             frontendConfigSnapshot = null
         }
         Layer2ExitResolver.clearProviderPort(null)

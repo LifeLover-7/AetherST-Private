@@ -216,7 +216,38 @@ enum class IpInfoProvider(val rawValue: String, val displayName: String) {
 enum class ConnectionMode {
     TUNNEL,
     PROXY_ONLY,
-    SYSTEM_PROXY
+    SYSTEM_PROXY,
+    HOTSPOT_TUNNEL;
+
+    fun isFullSystemTun(): Boolean = this == TUNNEL || this == HOTSPOT_TUNNEL
+}
+
+@Serializable
+data class HotspotTunnelDiagnostics(
+    val active: Boolean = false,
+    val stageMessage: String = "Ready to connect via Android Hotspot SOCKS5 (:2028)",
+    val wifiAdapter: String = "Auto-Detect",
+    val gatewayIp: String = "Auto-Detect",
+    val targetSocksEndpoint: String = "Auto:2028",
+    val socksProbeStatus: String = "Standby",
+    val tunAdapterStatus: String = "Inactive",
+    val dnsProtectionStatus: String = "Standby (198.18.0.2 -> Tunnel TCP DNS)",
+    val ipv6ProtectionStatus: String = "Standby (2000::/3 Blocked)",
+    val killSwitchStatus: String = "Standby",
+    val lastError: String? = null
+)
+
+object HotspotTunnelStatusRegistry {
+    private val _diagnostics = MutableStateFlow(HotspotTunnelDiagnostics())
+    val diagnostics: StateFlow<HotspotTunnelDiagnostics> = _diagnostics.asStateFlow()
+
+    fun update(transform: (HotspotTunnelDiagnostics) -> HotspotTunnelDiagnostics) {
+        _diagnostics.value = transform(_diagnostics.value)
+    }
+
+    fun reset() {
+        _diagnostics.value = HotspotTunnelDiagnostics()
+    }
 }
 
 @Serializable
@@ -385,7 +416,9 @@ data class AetherConfig(
     val firefoxVpnAccount: String = "",
     val firefoxVpnToken: String = "",
     val firefoxVpnCountry: String = "",
-    val firefoxVpnPort: Int = 10810
+    val firefoxVpnPort: Int = 10810,
+    val hotspotSocksHost: String = "",
+    val hotspotSocksPort: Int = 2028
 ) {
     fun effectiveHttpVersion(): MasqueHttpVersion {
         return if (httpVersion != MasqueHttpVersion.AUTO) httpVersion else if (h2Mode) MasqueHttpVersion.H2 else MasqueHttpVersion.H3

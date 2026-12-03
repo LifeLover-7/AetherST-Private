@@ -31,6 +31,11 @@ class Layer2ExitCoordinator(
         val monitorsHealth: Boolean get() = false
         val verifiedExitIp: String? get() = null
         fun isHealthy(): Boolean
+        /**
+         * Attempts to refresh the upstream session in-place while retaining [boundPort].
+         * When true, the local SOCKS5 ServerSocket stays open on the exact same port.
+         */
+        fun tryInPlaceRefresh(): Boolean = false
         fun stop()
     }
 
@@ -130,26 +135,39 @@ class Layer2ExitCoordinator(
             }
         }
 
-        // Only keep the previous healthy tunnel running in parallel when doing a same-config
-        // refresh (e.g. reconnect/recovery). Config/mode switches replace cleanly.
-        val preservePrevious = sameConfig && existingHealthy &&
-            awaitSocks5Ready("127.0.0.1", existing!!.boundPort, retries = 1, delayMs = 40L)
+        // When forceRefresh is requested on the same config, first attempt an in-place
+        // upstream session refresh so the authoritative listener port (e.g. 10810) never changes.
+        if (forceRefresh && sameConfig && existing != null) {
+            val refreshedInPlace = runCatching { existing.tryInPlaceRefresh() }.getOrDefault(false)
+            if (refreshedInPlace && existing.isHealthy()) {
+                val port = existing.boundPort
+                if (awaitSocks5Ready("127.0.0.1", port, retries = 4, delayMs = 60L, isCancelled = { isCancelled() || generation.get() != entryGen })) {
+                    ensureActiveGen()
+                    onTargetVerified("127.0.0.1", port)
+                    return@withLock ExitResolution(
+                        handle = existing,
+                        host = "127.0.0.1",
+                        port = port,
+                        reused = true
+                    )
+                }
+            }
+        }
 
-        if (!preservePrevious && existing != null) {
+        // Stop the previous exit tunnel before allocating the replacement port so the replacement
+        // rebinds the authoritative preferredPort (e.g. 10810) instead of ping-ponging to an ephemeral port.
+        val preservePrevious = false
+        if (existing != null) {
             currentHandle = null
             runCatching { existing.stop() }
             runCatching { onCleared() }
         }
 
-        val candidateExclude = if (preservePrevious && existing != null) {
-            excludePorts + existing.boundPort
-        } else {
-            excludePorts
-        }
+        val candidateExclude = excludePorts
         val candidatePort = resolveNonConflictingPort(
             preferredPort = preferredPort,
             excludePorts = candidateExclude,
-            waitReleaseMs = if (preservePrevious || existing == null) 0L else 500L,
+            waitReleaseMs = if (existing == null) 0L else 800L,
             isCancelled = { isCancelled() || generation.get() != entryGen }
         )
         ensureActiveGen()

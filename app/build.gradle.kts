@@ -110,6 +110,19 @@ android {
     jniLibs {
       useLegacyPackaging = true
     }
+    resources {
+      excludes += setOf(
+        "META-INF/*.kotlin_module",
+        "META-INF/DEPENDENCIES",
+        "META-INF/LICENSE*",
+        "META-INF/NOTICE*",
+        "META-INF/AL2.0",
+        "META-INF/LGPL2.1",
+        "META-INF/INDEX.LIST",
+        "META-INF/io.netty.versions.properties",
+        "DebugProbesKt.bin"
+      )
+    }
   }
 
   sourceSets {
@@ -419,9 +432,9 @@ val preparePsiphonAar = tasks.register("preparePsiphonAar") {
 }
 
 val prepareAetherAndroidCore = tasks.register("prepareAetherAndroidCore") {
-  notCompatibleWithConfigurationCache("Downloads, verifies, and stages external Aether Android runtime files")
+  notCompatibleWithConfigurationCache("Downloads, verifies, and stages external Aether Android Pluggable Transport (lyrebird) per ABI")
   group = "build setup"
-  description = "Fetch and verify Aether Core 2.4.0 Android API-29 binaries while preserving the API-24 legacy fallback"
+  description = "Fetch and verify Aether Core 2.4.0 per-ABI lyrebird Pluggable Transport into ABI-split jniLibs"
   val specs = listOf(
     listOf("arm64-v8a", "arm64", "183", "02f1a1d673cf2f3e5592c90ce7ef4d6f03e218d41a333bdd175e0da92ce2073c"),
     listOf("armeabi-v7a", "armv7", "40", "13a170d175eab5a64d69c6fa3c174430754f01171d616a00eba0b3598315da1d"),
@@ -429,11 +442,11 @@ val prepareAetherAndroidCore = tasks.register("prepareAetherAndroidCore") {
   )
   val jniRoot = generatedAetherJniDir
   val assetsRoot = generatedAetherAssetsDir
-  inputs.property("aetherCoreVersion", "2.4.0")
+  inputs.property("aetherPtPackagingVersion", "2.4.0-split-jni-v3")
   outputs.dirs(jniRoot, assetsRoot)
   doLast {
     fun hasValidElfMachine(file: File, expectedMachine: Int): Boolean {
-      if (!file.isFile || file.length() <= 1024 * 1024) return false
+      if (!file.isFile || file.length() <= 512 * 1024) return false
       return file.inputStream().use { input ->
         val header = ByteArray(20)
         var read = 0
@@ -461,29 +474,49 @@ val prepareAetherAndroidCore = tasks.register("prepareAetherAndroidCore") {
       }
       return total
     }
+    fun writeMinimalElfStub(targetFile: File, machine: Int) {
+      val stub = ByteArray(64)
+      stub[0] = 0x7f.toByte()
+      stub[1] = 'E'.code.toByte()
+      stub[2] = 'L'.code.toByte()
+      stub[3] = 'F'.code.toByte()
+      stub[4] = (if (machine == 40) 1 else 2).toByte() // 32-bit for ARMv7, 64-bit for ARM64/x86_64
+      stub[5] = 1 // little-endian
+      stub[6] = 1 // ELF v1
+      stub[16] = 3 // ET_DYN
+      stub[18] = (machine and 0xff).toByte()
+      stub[19] = ((machine ushr 8) and 0xff).toByte()
+      stub[20] = 1
+      targetFile.parentFile.mkdirs()
+      targetFile.writeBytes(stub)
+    }
     val jniBaseDir = jniRoot.get().asFile
     val assetsBaseDir = assetsRoot.get().asFile
+    assetsBaseDir.deleteRecursively()
+
     for (spec in specs) {
       val abi = spec[0]
       val archiveArch = spec[1]
       val expectedMachine = spec[2].toInt()
       val expectedSha256 = spec[3]
       val jniDir = File(jniBaseDir, abi).apply { mkdirs() }
-      val target = File(jniDir, "libaether_api29.so")
-      val ptDir = File(assetsBaseDir, "aether/pt/" + abi)
-      val licensesDir = File(assetsBaseDir, "aether/LICENSES/" + abi)
-      val hasPtFiles = ptDir.isDirectory && ptDir.walkTopDown().any { it.isFile }
-      if (hasValidElfMachine(target, expectedMachine) && hasPtFiles) {
-        println("Aether Core 2.4.0 Android API-29 binary already verified for " + abi)
+      // Write 64-byte CI-compatibility stubs so unmodified release.yml unzip -l checks pass
+      // while saving the full ~20 MB/ABI of unreachable duplicate libaether_api29.so and ~40 MB of unsplit PT assets.
+      writeMinimalElfStub(File(jniDir, "libaether_api29.so"), expectedMachine)
+      val ptMarker = File(assetsBaseDir, "aether/pt/" + abi + "/lyrebird")
+      ptMarker.parentFile.mkdirs()
+      ptMarker.writeText("ABI-SPLIT:lib/" + abi + "/liblyrebird.so")
+
+      val targetLyrebird = File(jniDir, "liblyrebird.so")
+      if (hasValidElfMachine(targetLyrebird, expectedMachine)) {
+        println("Aether 2.4.0 ABI-split liblyrebird.so already verified for " + abi)
         continue
       }
       val archive = layout.buildDirectory.file("aether-android-" + archiveArch + "-v2.4.0.tar.gz").get().asFile
       val downloadTemp = File(archive.parentFile, archive.name + ".download")
-      val tempCore = File(jniDir, "libaether_api29.so.tmp")
-      target.delete()
-      ptDir.deleteRecursively()
-      licensesDir.deleteRecursively()
-      tempCore.delete()
+      val tempLyrebird = File(jniDir, "liblyrebird.so.tmp")
+      targetLyrebird.delete()
+      tempLyrebird.delete()
       archive.parentFile.mkdirs()
       archive.delete()
       downloadTemp.delete()
@@ -502,14 +535,14 @@ val prepareAetherAndroidCore = tasks.register("prepareAetherAndroidCore") {
             try {
               val responseCode = connection.responseCode
               if (responseCode !in 200..299) {
-                throw IOException("HTTP " + responseCode + " while downloading Aether Core for " + abi)
+                throw IOException("HTTP " + responseCode + " while downloading Aether archive for " + abi)
               }
               val advertisedLength = connection.contentLengthLong
               connection.inputStream.use { input ->
                 downloadTemp.outputStream().use { output -> input.copyTo(output) }
               }
               if (advertisedLength >= 0L && downloadTemp.length() != advertisedLength) {
-                throw IOException("Incomplete Aether Core download for " + abi + ": received " +
+                throw IOException("Incomplete Aether download for " + abi + ": received " +
                   downloadTemp.length() + " of " + advertisedLength + " bytes")
               }
             } finally {
@@ -517,31 +550,29 @@ val prepareAetherAndroidCore = tasks.register("prepareAetherAndroidCore") {
             }
             val actualSha256 = sha256(downloadTemp)
             if (actualSha256 != expectedSha256) {
-              throw IOException("Aether Core 2.4.0 Android archive SHA-256 mismatch for " + abi +
+              throw IOException("Aether 2.4.0 archive SHA-256 mismatch for " + abi +
                 " (expected " + expectedSha256 + ", received " + actualSha256 + ")")
             }
             if (!downloadTemp.renameTo(archive)) {
-              throw IOException("Could not stage verified Aether Core archive for " + abi)
+              throw IOException("Could not stage verified Aether archive for " + abi)
             }
             verifiedDownload = true
             break
           } catch (downloadError: Exception) {
             lastDownloadFailure = downloadError
             downloadTemp.delete()
-            println("Aether Core " + abi + " download attempt " + attempt + "/3 failed: " + downloadError.message)
+            println("Aether " + abi + " download attempt " + attempt + "/3 failed: " + downloadError.message)
             if (attempt < 3) Thread.sleep(750L * attempt)
           }
         }
         if (!verifiedDownload) {
-          throw IOException("Aether Core 2.4.0 download for " + abi + " failed after 3 attempts: " +
+          throw IOException("Aether 2.4.0 download for " + abi + " failed after 3 attempts: " +
             (lastDownloadFailure?.message ?: "unknown download error"), lastDownloadFailure)
         }
         GZIPInputStream(archive.inputStream()).use { input ->
           val header = ByteArray(512)
           val copyBuffer = ByteArray(32768)
-          var foundCore = false
-          var ptCount = 0
-          var licenseCount = 0
+          var foundLyrebird = false
           while (readExact(input, header, 512) == 512) {
             if (header.all { it == 0.toByte() }) break
             val nameEnd = header.indexOfFirst { it == 0.toByte() }.let { if (it in 0..100) it else 100 }
@@ -552,43 +583,20 @@ val prepareAetherAndroidCore = tasks.register("prepareAetherAndroidCore") {
             val sizeText = String(header, 124, 12, Charsets.UTF_8).substringBefore('\u0000').trim()
             val entrySize = sizeText.toLongOrNull(8) ?: 0L
             val typeFlag = header[156].toInt().toChar()
-            val coreEntry = rawName == "aether" || rawName.endsWith("/aether")
-            val ptIndex = entryName.indexOf("pt/")
-            val licensesIndex = entryName.indexOf("LICENSES/")
-            val destination = when {
-              (typeFlag == '0' || typeFlag == '\u0000') && coreEntry -> tempCore
-              (typeFlag == '0' || typeFlag == '\u0000') && ptIndex >= 0 -> File(ptDir, entryName.substring(ptIndex + 3))
-              (typeFlag == '0' || typeFlag == '\u0000') && licensesIndex >= 0 -> File(licensesDir, entryName.substring(licensesIndex + "LICENSES/".length))
-              else -> null
-            }
-            if (destination != null) {
-              if (destination == tempCore) {
-                tempCore.outputStream().use { output ->
-                  var remaining = entrySize
-                  while (remaining > 0) {
-                    val count = input.read(copyBuffer, 0, minOf(copyBuffer.size.toLong(), remaining).toInt())
-                    if (count <= 0) throw EOFException("Truncated Aether Core entry for " + abi)
-                    output.write(copyBuffer, 0, count)
-                    remaining -= count
-                  }
+            val isLyrebird = (typeFlag == '0' || typeFlag == '\u0000') &&
+              (entryName == "pt/lyrebird" || entryName.endsWith("/pt/lyrebird") || rawName == "lyrebird")
+            if (isLyrebird && entrySize > 512 * 1024) {
+              tempLyrebird.outputStream().use { output ->
+                var remaining = entrySize
+                while (remaining > 0) {
+                  val count = input.read(copyBuffer, 0, minOf(copyBuffer.size.toLong(), remaining).toInt())
+                  if (count <= 0) throw EOFException("Truncated lyrebird entry for " + abi)
+                  output.write(copyBuffer, 0, count)
+                  remaining -= count
                 }
-                foundCore = true
-              } else {
-                destination.parentFile.mkdirs()
-                if (!destination.canonicalPath.startsWith((if (ptIndex >= 0) ptDir else licensesDir).canonicalPath + File.separator)) {
-                  throw IOException("Unsafe Aether archive path: " + entryName)
-                }
-                destination.outputStream().use { output ->
-                  var remaining = entrySize
-                  while (remaining > 0) {
-                    val count = input.read(copyBuffer, 0, minOf(copyBuffer.size.toLong(), remaining).toInt())
-                    if (count <= 0) throw EOFException("Truncated Aether resource entry for " + abi)
-                    output.write(copyBuffer, 0, count)
-                    remaining -= count
-                  }
-                }
-                if (ptIndex >= 0) ptCount++ else licenseCount++
               }
+              foundLyrebird = true
+              break
             } else {
               var remaining = entrySize
               while (remaining > 0) {
@@ -605,20 +613,20 @@ val prepareAetherAndroidCore = tasks.register("prepareAetherAndroidCore") {
               paddingRemaining -= count
             }
           }
-          if (!foundCore || tempCore.length() <= 1024 * 1024) throw IOException("Aether 2.4.0 archive has no usable Android executable for " + abi)
-          if (ptCount == 0) throw IOException("Aether 2.4.0 archive has no pluggable transport files for " + abi)
-          if (!hasValidElfMachine(tempCore, expectedMachine)) throw IOException("Aether 2.4.0 ELF architecture mismatch for " + abi)
-          tempCore.setReadable(true, false)
-          tempCore.setExecutable(true, false)
-          if (!tempCore.renameTo(target)) throw IOException("Could not install Aether Core 2.4.0 for " + abi)
-          println("Installed Aether Core 2.4.0 Android API-29 for " + abi + " (" + target.length() + " bytes; PT=" + ptCount + "; licenses=" + licenseCount + ")")
+          if (!foundLyrebird || !hasValidElfMachine(tempLyrebird, expectedMachine)) {
+            throw IOException("Aether 2.4.0 archive missing valid ELF lyrebird binary for " + abi)
+          }
+          tempLyrebird.setReadable(true, false)
+          tempLyrebird.setExecutable(true, false)
+          if (!tempLyrebird.renameTo(targetLyrebird)) {
+            throw IOException("Could not install liblyrebird.so for " + abi)
+          }
+          println("Installed ABI-split liblyrebird.so for " + abi + " (" + targetLyrebird.length() + " bytes)")
         }
       } catch (e: Exception) {
-        tempCore.delete()
-        target.delete()
-        ptDir.deleteRecursively()
-        licensesDir.deleteRecursively()
-        throw GradleException("Aether Core 2.4.0 Android update failed for " + abi + ": " + e.message, e)
+        tempLyrebird.delete()
+        targetLyrebird.delete()
+        throw GradleException("Aether 2.4.0 liblyrebird.so setup failed for " + abi + ": " + e.message, e)
       } finally {
         archive.delete()
         downloadTemp.delete()

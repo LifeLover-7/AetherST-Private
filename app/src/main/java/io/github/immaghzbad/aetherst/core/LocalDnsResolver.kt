@@ -29,7 +29,9 @@ class LocalDnsResolver(
         val next = host to port
         val prev = upstreamTarget
         upstreamTarget = next
-        if (prev != next) {
+        // Preserve cached positive DNS answers across local loopback port rebinds so
+        // layer-2 session recovery does not reset dnsHit to 0 or cause DNS retry storms.
+        if (prev.first != next.first) {
             dnsCache.clear()
         }
     }

@@ -104,6 +104,7 @@ object Layer2ExitResolver {
                             override val monitorsHealth: Boolean = true
                             override val verifiedExitIp: String? get() = tunnel.verifiedExitIp
                             override fun isHealthy(): Boolean = tunnel.isHealthy()
+                            override fun tryInPlaceRefresh(): Boolean = tunnel.refreshUpstreamSessionInPlace()
                             override fun stop() = tunnel.stop()
                         }
                         registerInFlight(handle)

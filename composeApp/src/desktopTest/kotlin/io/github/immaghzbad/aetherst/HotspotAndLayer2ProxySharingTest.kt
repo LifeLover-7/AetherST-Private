@@ -200,4 +200,63 @@ class HotspotAndLayer2ProxySharingTest {
             return String(bytes, StandardCharsets.US_ASCII)
         }
     }
+
+    @Test
+    fun windowsHotspotTunnelModeRoutesToAndroidGateway2028WithBindInterfaceAndKillSwitchException() {
+        val dummyFile = File.createTempFile("aether-srs-hotspot", ".srs").apply { deleteOnExit() }
+        val bundle = DesktopRoutingManager.SrsBundlePaths(
+            geositeIr = dummyFile,
+            geoipIr = dummyFile,
+            iranCustom = dummyFile
+        )
+
+        val hotspotTunJson = DesktopRoutingManager.buildRouterConfig(
+            routerSocksPort = 2020,
+            routerHttpPort = 2021,
+            upstreamSocksPort = 2028,
+            srsBundle = bundle,
+            bypassIran = true,
+            userRules = emptyList(),
+            bindInterface = "Wi-Fi",
+            preferIpv4OnlyDirect = true,
+            forceIpv4TunnelDns = true,
+            upstreamSocksHost = "192.168.43.1"
+        )
+        val root = Json.parseToJsonElement(hotspotTunJson).jsonObject
+        val outbounds = root["outbounds"]!!.jsonArray.map { it.jsonObject }
+        val tunnelOut = outbounds.first { it["tag"]?.jsonPrimitive?.content == "tunnel-out" }
+        assertEquals("socks", tunnelOut["type"]?.jsonPrimitive?.content)
+        assertEquals("192.168.43.1", tunnelOut["server"]?.jsonPrimitive?.content)
+        assertEquals("2028", tunnelOut["server_port"]?.jsonPrimitive?.content)
+        assertEquals("Wi-Fi", tunnelOut["bind_interface"]?.jsonPrimitive?.content)
+
+        val physInfo = DesktopRoutingManager.PhysicalInterfaceInfo(
+            interfaceAlias = "Wi-Fi",
+            gateway = "192.168.43.1",
+            primaryDns = "192.168.43.1",
+            localSubnets = listOf("192.168.43.0/24"),
+            localGateways = listOf("192.168.43.1")
+        )
+        val candidates = DesktopRoutingManager.discoverHotspotGatewayCandidates("", physInfo)
+        assertTrue(candidates.isNotEmpty())
+        assertEquals("192.168.43.1", candidates.first().gatewayIp)
+        assertTrue(candidates.first().autoDiscovered)
+
+        val ksDir = File.createTempFile("ks-hotspot", "dir").apply { delete(); mkdirs(); deleteOnExit() }
+        val ksScript = io.github.immaghzbad.aetherst.shared.core.DesktopKillSwitch.buildEnableScript(
+            dataDir = ksDir,
+            mode = io.github.immaghzbad.aetherst.shared.model.ConnectionMode.HOTSPOT_TUNNEL,
+            tunName = "AetherST",
+            coreExes = setOf("C:\\AetherST\\sing-box.exe", "C:\\AetherST\\hev-socks5-tunnel.exe"),
+            bypassExes = emptySet(),
+            strict = false,
+            hotspotGatewayIp = "192.168.43.1",
+            hotspotSocksPort = 2028
+        )
+        assertTrue(ksScript.contains("Allow_TUN"))
+        assertTrue(ksScript.contains("Allow_HotspotGateway_SOCKS"))
+        assertTrue(ksScript.contains("192.168.43.1"))
+        assertTrue(ksScript.contains("2028"))
+        assertTrue(ksScript.contains("Block_HotspotGateway_DNS_UDP"))
+    }
 }

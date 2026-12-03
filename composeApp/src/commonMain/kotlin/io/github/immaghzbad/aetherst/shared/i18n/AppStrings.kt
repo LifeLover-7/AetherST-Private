@@ -63,6 +63,12 @@ interface AppStrings {
     val SYSTEM_PROXY: String
     val PROXY_ONLY: String
     val TUN_MODE_GLOBAL: String
+    val HOTSPOT_TUNNEL_MODE: String
+    val HOTSPOT_TUNNEL_SHORT: String
+    val SUBTITLE_HOTSPOT_TUNNEL: String
+    val HOTSPOT_GATEWAY_HOST_LABEL: String
+    val HOTSPOT_GATEWAY_HOST_HINT: String
+    val HOTSPOT_SOCKS_PORT_LABEL: String
     val PROTOCOL: String
     val SETTINGS_LOCKED: String
     val SETTINGS_TITLE: String

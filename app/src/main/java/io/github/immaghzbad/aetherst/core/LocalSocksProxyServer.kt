@@ -13,6 +13,7 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.util.Collections
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.ThreadFactory
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
@@ -35,13 +36,13 @@ class LocalSocksProxyServer(
     private val activeSockets = Collections.synchronizedSet(HashSet<Socket>())
     private val activeUdpSockets = Collections.synchronizedSet(HashSet<DatagramSocket>())
     private val executor = ThreadPoolExecutor(
-        16, 512,
+        16, 1024,
         60L, TimeUnit.SECONDS,
-        LinkedBlockingQueue(1024),
+        SynchronousQueue(),
         ThreadFactory { r ->
             Thread(r, "Aether-SockProxy-${r.hashCode().toString(16)}").apply { isDaemon = true }
         },
-        ThreadPoolExecutor.CallerRunsPolicy()
+        ThreadPoolExecutor.AbortPolicy()
     )
     private var mainThread: Thread? = null
 
@@ -67,7 +68,11 @@ class LocalSocksProxyServer(
                 try {
                     while (isRunning.get()) {
                         val client = serverSocket?.accept() ?: break
-                        executor.execute { handleRelay(client) }
+                        try {
+                            executor.execute { handleRelay(client) }
+                        } catch (_: Exception) {
+                            runCatching { client.close() }
+                        }
                     }
                 } catch (_: Exception) {
                 } finally {
@@ -89,6 +94,10 @@ class LocalSocksProxyServer(
         var targetSocket: Socket? = null
         activeSockets.add(clientSocket)
         try {
+            if (!isAllowedHotspotClientAddress(clientSocket.inetAddress)) {
+                LogRepository.w("[SockProxy] Rejected non-private hotspot client connection from ${clientSocket.inetAddress?.hostAddress}")
+                return
+            }
             clientSocket.tcpNoDelay = true
             val clientIn = clientSocket.getInputStream()
             val clientOut = clientSocket.getOutputStream()
@@ -237,7 +246,9 @@ class LocalSocksProxyServer(
             val upstreamPort = currentTargetPort
             targetSocket = Socket()
             activeSockets.add(targetSocket)
-            runCatching { currentVpnService?.protect(targetSocket) }
+            if (!isLoopbackAddress(upstreamHost)) {
+                runCatching { currentVpnService?.protect(targetSocket) }
+            }
             targetSocket.tcpNoDelay = true
             try {
                 targetSocket.connect(InetSocketAddress(upstreamHost, upstreamPort), 5000)
@@ -392,7 +403,9 @@ class LocalSocksProxyServer(
         val upstreamUdp = DatagramSocket()
         activeUdpSockets.add(clientUdp)
         activeUdpSockets.add(upstreamUdp)
-        runCatching { currentVpnService?.protect(upstreamUdp) }
+        if (!isLoopbackAddress(upRelayHost)) {
+            runCatching { currentVpnService?.protect(upstreamUdp) }
+        }
         try {
             val localIpBytes = localBindAddr.address
             val localUdpPort = clientUdp.localPort
@@ -521,5 +534,38 @@ class LocalSocksProxyServer(
         mainThread?.interrupt()
         mainThread = null
         runCatching { executor.shutdownNow() }
+    }
+
+    companion object {
+        fun isLoopbackAddress(host: String): Boolean {
+            val clean = host.trim().trim('[', ']')
+            return clean == "127.0.0.1" || clean.equals("localhost", ignoreCase = true) || clean == "::1"
+        }
+
+        /**
+         * Ensures Android hotspot proxy sharing accepts connections from local loopback and
+         * RFC1918 / link-local / CGNAT hotspot client subnets (`192.168.0.0/16`, `172.16.0.0/12`,
+         * `10.0.0.0/8`, `169.254.0.0/16`, `100.64.0.0/10`, `fc00::/7`, `fe80::/10`) while
+         * rejecting public WAN addresses.
+         */
+        fun isAllowedHotspotClientAddress(addr: InetAddress?): Boolean {
+            if (addr == null) return false
+            if (addr.isLoopbackAddress || addr.isSiteLocalAddress || addr.isLinkLocalAddress) return true
+            val raw = addr.address
+            if (raw.size == 4) {
+                val b0 = raw[0].toInt() and 0xFF
+                val b1 = raw[1].toInt() and 0xFF
+                // 100.64.0.0/10 CGNAT / tether range
+                if (b0 == 100 && (b1 in 64..127)) return true
+                return false
+            }
+            if (raw.size == 16) {
+                val b0 = raw[0].toInt() and 0xFF
+                // Unique Local IPv6 (fc00::/7)
+                if ((b0 and 0xFE) == 0xFC) return true
+                return false
+            }
+            return false
+        }
     }
 }

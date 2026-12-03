@@ -271,6 +271,8 @@ class AetherConfigRepository private constructor(private val settings: Settings)
             firefoxVpnToken = settings.getString("${prefix}firefox_vpn_token", ""),
             firefoxVpnCountry = settings.getString("${prefix}firefox_vpn_country", ""),
             firefoxVpnPort = settings.getInt("${prefix}firefox_vpn_port", 10810),
+            hotspotSocksHost = settings.getString("${prefix}hotspot_socks_host", "").trim(),
+            hotspotSocksPort = settings.getInt("${prefix}hotspot_socks_port", 2028).let { if (it in 1..65535) it else 2028 },
             tunnelEngine = runCatching {
                 TunnelEngine.valueOf(settings.getString("${prefix}tunnel_engine", TunnelEngine.HEV_TUN2SOCKS.name))
             }.getOrDefault(TunnelEngine.HEV_TUN2SOCKS),
@@ -620,6 +622,8 @@ class AetherConfigRepository private constructor(private val settings: Settings)
         settings.putString("${prefix}firefox_vpn_token", cfg.firefoxVpnToken)
         settings.putString("${prefix}firefox_vpn_country", cfg.firefoxVpnCountry)
         settings.putInt("${prefix}firefox_vpn_port", cfg.firefoxVpnPort)
+        settings.putString("${prefix}hotspot_socks_host", cfg.hotspotSocksHost.trim())
+        settings.putInt("${prefix}hotspot_socks_port", cfg.hotspotSocksPort.let { if (it in 1..65535) it else 2028 })
         settings.putString("${prefix}tunnel_engine", cfg.tunnelEngine.name)
         settings.putBoolean("${prefix}kill_switch", cfg.killSwitch)
         settings.putBoolean("${prefix}ipv6_leak", cfg.ipv6Leak)
@@ -926,6 +930,7 @@ class AetherConfigRepository private constructor(private val settings: Settings)
             if (cfg.mtu !in 576..9000) return "$label has out-of-range MTU (${cfg.mtu})"
             if (cfg.customSocks5Port !in 1..65535) return "$label has invalid custom SOCKS5 port"
             if (cfg.firefoxVpnPort !in 1..65535) return "$label has invalid Firefox VPN port"
+            if (cfg.hotspotSocksPort !in 1..65535) return "$label has invalid Hotspot SOCKS5 port"
             return null
         }
         validateConfigEntry("activeConfig", backup.activeConfig)?.let { return it }

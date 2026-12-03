@@ -993,7 +993,7 @@ class AetherVpnService : VpnService() {
                 val (targetHost, targetPort) = tunLifecycleMutex.withLock {
                     if (!wasEverRunning || isUserInitiatedStop || activeAttemptId.get() != attemptId) return
                     val psiphonUrl = ActiveProxyProvider.psiphonProxyUrl
-                    val shouldRefreshExit = exitTunnelNeedsRefresh
+                    val shouldRefreshExit = exitTunnelNeedsRefresh && !exitRecoveryInProgress.get()
                     exitTunnelNeedsRefresh = false
 
                     val resolved = runCatching {
@@ -1298,6 +1298,9 @@ class AetherVpnService : VpnService() {
                     )
                     if (isUserInitiatedStop || activeAttemptId.get() != attemptId) return@withLock null
                     switchTunUpstreamLocked(attemptId, cfg, h, p, forceRefresh = true)
+                    // Clear exitTunnelNeedsRefresh before promoteToRunning() so handleTunLifecycle(RUNNING)
+                    // does not trigger a second back-to-back forceRefresh on the newly recovered exit.
+                    exitTunnelNeedsRefresh = false
                     h to p
                 } ?: return@launch
 

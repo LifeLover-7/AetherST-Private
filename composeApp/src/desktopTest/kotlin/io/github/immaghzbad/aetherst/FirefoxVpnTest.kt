@@ -802,4 +802,104 @@ class FirefoxVpnTest {
         assertEquals(1, fetchCount.get())
         assertTrue(outputs.all { it == "fresh-rotated" })
     }
+
+    @Test
+    fun concurrentH2ConnectStreamsMaintainStrictMonotonicStreamIdsUnderLoad() {
+        val edgeSs = startTlsServer("h2")
+        val receivedStreamIds = java.util.Collections.synchronizedList(mutableListOf<Int>())
+        val outOfOrderError = java.util.concurrent.atomic.AtomicReference<String?>(null)
+
+        thread(start = true, isDaemon = true, name = "MockFastlyStrictStreamIdServer") {
+            try {
+                (edgeSs.accept() as SSLSocket).use { sock ->
+                    sock.soTimeout = 10_000
+                    sock.startHandshake()
+                    val inp = DataInputStream(sock.inputStream)
+                    val out = sock.outputStream
+                    inp.readFully(ByteArray(24))
+                    writeH2Frame(out, 0x04, 0x00, 0, ByteArray(0))
+                    var maxSeenStreamId = 0
+                    while (!sock.isClosed) {
+                        val (type, flags, sidPayload) = readH2Frame(inp)
+                        val (sid, _) = sidPayload
+                        when (type) {
+                            0x04 -> if ((flags and 0x01) == 0) writeH2Frame(out, 0x04, 0x01, 0, ByteArray(0))
+                            0x01 -> {
+                                if (sid <= maxSeenStreamId) {
+                                    outOfOrderError.compareAndSet(null, "Received out-of-order HEADERS streamId=$sid after maxSeen=$maxSeenStreamId")
+                                    val debug = "closed stream id in HEADERS frame".toByteArray(Charsets.UTF_8)
+                                    val goAwayPayload = byteArrayOf(
+                                        ((maxSeenStreamId ushr 24) and 0x7F).toByte(),
+                                        ((maxSeenStreamId ushr 16) and 0xFF).toByte(),
+                                        ((maxSeenStreamId ushr 8) and 0xFF).toByte(),
+                                        (maxSeenStreamId and 0xFF).toByte(),
+                                        0, 0, 0, 5
+                                    ) + debug
+                                    writeH2Frame(out, 0x07, 0x00, 0, goAwayPayload)
+                                    break
+                                }
+                                maxSeenStreamId = sid
+                                receivedStreamIds.add(sid)
+                                writeH2Frame(out, 0x01, 0x04, sid, byteArrayOf(0x88.toByte()))
+                            }
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        val session = FirefoxVpnExitTunnel.H2ConnectSession(
+            edgeHost = "127.0.0.1",
+            edgePort = edgeSs.localPort,
+            socksHost = "127.0.0.1",
+            socksPort = 0,
+            proxyPassProvider = { "valid-jwt" },
+            runningCheck = { true },
+            directTcpWithoutSocks = true,
+            edgeTrustManagersOverride = clientTrustManagers
+        )
+        closables.add(AutoCloseable { session.close() })
+        assertTrue(session.connect())
+
+        val workers = 24
+        val startGate = CountDownLatch(1)
+        val doneGate = CountDownLatch(workers)
+        val openedCount = java.util.concurrent.atomic.AtomicInteger(0)
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(workers)
+        repeat(workers) {
+            pool.submit {
+                try {
+                    startGate.await(5, TimeUnit.SECONDS)
+                    val stream = session.openConnectStream("1.1.1.1", 443, timeoutMs = 4_000L)
+                    if (stream != null) {
+                        openedCount.incrementAndGet()
+                        stream.close()
+                    }
+                } finally {
+                    doneGate.countDown()
+                }
+            }
+        }
+        startGate.countDown()
+        assertTrue(doneGate.await(10, TimeUnit.SECONDS))
+        pool.shutdown()
+
+        assertNull("Server must never observe out-of-order stream IDs: ${outOfOrderError.get()}", outOfOrderError.get())
+        assertEquals("All 24 concurrent H2 streams must open without GOAWAY", workers, openedCount.get())
+        assertEquals(workers, receivedStreamIds.size)
+        assertEquals("Stream IDs on wire must be strictly sorted", receivedStreamIds.sorted(), receivedStreamIds.toList())
+    }
+
+    @Test
+    fun iranianCensorshipSinkholeIpsAreBlockedNeverRoutedDirect() {
+        val engine = io.github.immaghzbad.aetherst.shared.net.SharedRoutingEngine(
+            rules = emptyList(),
+            bypassIran = true
+        )
+        val v4Sinkhole = engine.resolve("10.10.34.35", 443, null, null, null)
+        val v6Sinkhole = engine.resolve("2001:4188:2:600:10:10:34:35", 443, null, null, null)
+        assertEquals(io.github.immaghzbad.aetherst.shared.model.RoutingMode.BLOCK, v4Sinkhole.mode)
+        assertEquals(io.github.immaghzbad.aetherst.shared.model.RoutingMode.BLOCK, v6Sinkhole.mode)
+    }
 }
