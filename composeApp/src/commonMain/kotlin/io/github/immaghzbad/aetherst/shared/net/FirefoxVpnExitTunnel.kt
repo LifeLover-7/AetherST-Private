@@ -488,7 +488,6 @@ class FirefoxVpnExitTunnel(
         // Reject unsupported ports locally instead of spending time on Bearer, ProxyPass,
         // and HTTP/1.1 retries that the edge will reject anyway.
         if (targetPort != 80 && targetPort != 443) {
-            lastErrorMessage = "Firefox VPN edge does not permit TCP destination port $targetPort"
             if (blockedTcpPortsLogged.add(targetPort)) {
                 LogRepository.w("[FirefoxVpn] Blocking unsupported TCP destination port $targetPort locally (Fastly permits 80/443).", "FirefoxVpn")
             }
