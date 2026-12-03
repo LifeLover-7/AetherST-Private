@@ -1923,18 +1923,16 @@ class FirefoxVpnExitTunnel(
     private fun resolveDnsOverInTunnelDoH(dnsQuery: ByteArray): ByteArray? {
         val dohEndpoints = listOf(
             "https://1.1.1.1/dns-query",
-            "https://1.0.0.1/dns-query",
             "https://dns.google/dns-query",
-            "https://dns.quad9.net/dns-query",
-            "https://9.9.9.9/dns-query"
+            "https://dns.quad9.net/dns-query"
         )
         val socksProxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", localListenPort))
         for (urlStr in dohEndpoints) {
             try {
                 val conn = (URL(urlStr).openConnection(socksProxy) as HttpURLConnection).apply {
                     requestMethod = "POST"
-                    connectTimeout = 5_000
-                    readTimeout = 5_000
+                    connectTimeout = 3_500
+                    readTimeout = 3_500
                     doOutput = true
                     setRequestProperty("Content-Type", "application/dns-message")
                     setRequestProperty("Accept", "application/dns-message")
