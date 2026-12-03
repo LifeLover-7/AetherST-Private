@@ -729,10 +729,33 @@ class FirefoxVpnExitTunnel(
         }
     }
 
+    private fun isRetryableH2TransportFailure(session: H2ConnectSession): Boolean {
+        val failure = session.lastFailureSummary()?.lowercase().orEmpty()
+        if (failure.isBlank()) return false
+        // HTTP policy/authentication responses are not repaired by reconnecting.
+        if (Regex("""http\s+(?!-1\b)\d{3}""").containsMatchIn(failure)) return false
+        return listOf(
+            "http -1", "goaway", "eof", "socket closed", "connection reset",
+            "timed out", "timeout", "h2 output closed", "connect write", "session is not alive"
+        ).any(failure::contains)
+    }
+
+    @Synchronized
+    private fun refreshFailedH2Session(failedSession: H2ConnectSession): H2ConnectSession? {
+        if (!isRunning.get()) return null
+        val current = activeH2Session
+        if (current !== failedSession) {
+            return current?.takeIf { it.isAlive() } ?: ensureActiveSession()
+        }
+        activeH2Session = null
+        clearDohKeepAlivePool()
+        runCatching { failedSession.close() }
+        return ensureActiveSession()
+    }
+
     private fun openDataConnectStream(session: H2ConnectSession, targetHost: String, targetPort: Int): H2Stream? {
         // Mozilla/Fastly's current exit policy only permits TCP CONNECT on 80/443.
-        // Reject unsupported ports locally instead of spending time on Bearer, ProxyPass,
-        // and HTTP/1.1 retries that the edge will reject anyway.
+        // Reject unsupported ports locally instead of spending time on retries the edge will reject.
         if (targetPort != 80 && targetPort != 443) {
             if (blockedTcpPortsLogged.add(targetPort)) {
                 LogRepository.w("[FirefoxVpn] Blocking unsupported TCP destination port $targetPort locally (Fastly permits 80/443).", "FirefoxVpn")
@@ -740,18 +763,35 @@ class FirefoxVpnExitTunnel(
             return null
         }
 
-        // Warm-pooled HTTP/1.1 TLS bypasses Fastly H2's 64 KB upload flow-control ceiling when supported
         if (h1EdgeConnectVerified) {
             prewarmHttp1PoolAsync()
             val h1 = session.openHttp1ConnectStream(targetHost, targetPort)
             if (h1 != null) return h1
         }
+
         val firstAttempt = session.openConnectStream(targetHost, targetPort)
         if (firstAttempt != null) return firstAttempt
-        if (!session.isAlive() && isRunning.get()) {
-            val replacement = ensureActiveSession()
-            if (replacement != null && replacement !== session) {
-                return replacement.openConnectStream(targetHost, targetPort)
+
+        // A remote GOAWAY/EOF can leave SSLSocket.isConnected=true. In that case the
+        // previous code kept reusing a dead H2 transport and every SOCKS CONNECT failed.
+        // Try a fresh HTTP/1.1 CONNECT, then rotate the H2 session once and retry.
+        if (!isRunning.get() || !isRetryableH2TransportFailure(session)) return null
+        val h1Fallback = session.openHttp1ConnectStream(targetHost, targetPort, timeoutMs = 6_000L)
+        if (h1Fallback != null) {
+            h1EdgeConnectVerified = true
+            LogRepository.i("[FirefoxVpn] Recovered CONNECT through a fresh HTTP/1.1 edge socket after H2 transport failure", "FirefoxVpn")
+            return h1Fallback
+        }
+
+        val replacement = refreshFailedH2Session(session) ?: return null
+        if (replacement === session) return null
+        val retried = replacement.openConnectStream(targetHost, targetPort)
+        if (retried != null) return retried
+        if (isRetryableH2TransportFailure(replacement)) {
+            val h1Retry = replacement.openHttp1ConnectStream(targetHost, targetPort, timeoutMs = 6_000L)
+            if (h1Retry != null) {
+                h1EdgeConnectVerified = true
+                return h1Retry
             }
         }
         return null
