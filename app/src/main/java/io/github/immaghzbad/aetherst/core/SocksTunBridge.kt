@@ -90,7 +90,8 @@ class SocksTunBridge(
     private val mtu: Int = 1280,
     private val blockedPackagesProvider: () -> Set<String>,
     private val routingEngine: RoutingEngine,
-    private val onUpstreamUnhealthy: ((String) -> Unit)? = null
+    private val onUpstreamUnhealthy: ((String) -> Unit)? = null,
+    private val dnsOverHttpsOnly: Boolean = false
 ) : TunBridgeControl {
     @Volatile private var upstreamTarget: Pair<String, Int> = socksHost to socksPort
     data class Stats(val txBytes: Long = 0, val rxBytes: Long = 0, val txDropped: Long = 0, val rxDropped: Long = 0, val tcpActive: Int = 0, val udpActive: Int = 0, val rejected: Long = 0)
@@ -276,7 +277,7 @@ class SocksTunBridge(
     private val udpSessions = ConcurrentHashMap<FlowKey, UdpSession>()
     private val connectivityManager by lazy { vpnService.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager }
     private val connectionOwnerResolver by lazy { ConnectionOwnerResolver(connectivityManager) }
-    private val dnsResolver = LocalDnsResolver(vpnService, socksHost, socksPort)
+    private val dnsResolver = LocalDnsResolver(vpnService, socksHost, socksPort, dnsOverHttpsOnly)
     private val packageManager by lazy { vpnService.packageManager }
     private data class UidByteCounter(
         val rxBytes: AtomicLong = AtomicLong(0L),
