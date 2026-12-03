@@ -528,6 +528,7 @@ private fun ConnectionPage(
                         onUpdateConfig(config.copy(connectionMode = m))
                     }
                 )
+                Text(strings.CAT_CONNECTION_TUNNELING, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = IosSecondaryLabel, letterSpacing = 0.5.sp, modifier = Modifier.padding(start = 16.dp, top = 10.dp, bottom = 4.dp))
                 if (config.connectionMode == ConnectionMode.TUNNEL) {
                     AppDivider()
                     IosSwitchRow(icon = Icons.Default.AllInclusive, iconBg = IosActiveBlue, title = strings.TUNNEL_WHOLE_DEVICE, subtitle = strings.TUNNEL_WHOLE_DEVICE_SUB, checked = config.tunnelAllApps, onCheckedChange = { onUpdateConfig(config.copy(tunnelAllApps = it)) }, testTag = "switch_tunnel_all")
@@ -556,6 +557,7 @@ private fun ConnectionPage(
 
         IosGroupCard {
             Column {
+                Text(strings.CAT_NETWORK_PARAMETERS, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = IosSecondaryLabel, letterSpacing = 0.5.sp, modifier = Modifier.padding(start = 16.dp, top = 10.dp, bottom = 4.dp))
                 IosSwitchRow(icon = Icons.Default.Dns, iconBg = IosActiveBlue, title = strings.CUSTOM_DNS, subtitle = strings.CUSTOM_DNS_SUB, checked = config.dnsEnabled, onCheckedChange = { onUpdateConfig(config.copy(dnsEnabled = it, dnsList = if (it) config.dnsList.ifBlank { "1.1.1.1,1.0.0.1" } else config.dnsList)) }, testTag = "switch_custom_dns")
                 if (config.dnsEnabled) {
                     AppDivider()
@@ -584,6 +586,7 @@ private fun ConnectionPage(
 
         IosGroupCard {
             Column {
+                Text(strings.CAT_PSIPHON_CHAIN, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = IosSecondaryLabel, letterSpacing = 0.5.sp, modifier = Modifier.padding(start = 16.dp, top = 10.dp, bottom = 4.dp))
                 val providerOptions = listOf("Psiphon", "Tor")
                 val providerIdx = if (config.chainProvider == ChainProvider.TOR) 1 else 0
                 IosPickerRow(icon = Icons.Default.Shield, iconBg = AppPalette.accentVariant, title = strings.CHAIN_PROVIDER, value = providerOptions[providerIdx], options = providerOptions, onOptionSelected = { idx ->
