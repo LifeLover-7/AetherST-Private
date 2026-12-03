@@ -598,7 +598,8 @@ class AetherVpnService : VpnService() {
                         routingEngine = routingEngine!!,
                         onUpstreamUnhealthy = { reason ->
                             triggerExitHealthRecovery(reason)
-                        }
+                        },
+                        dnsOverHttpsOnly = config.exitNodeMode == ExitNodeMode.FIREFOX_VPN
                     ).apply { start() }
                     io.github.immaghzbad.aetherst.shared.platform.Bridge.getTunPerUidTraffic = {
                         socksBridge?.snapshotPerUidTraffic().orEmpty()
