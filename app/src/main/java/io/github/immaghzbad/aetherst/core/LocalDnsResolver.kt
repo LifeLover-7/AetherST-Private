@@ -123,17 +123,18 @@ class LocalDnsResolver(
             proxyOut.flush()
             if (!readSocksReply(proxyIn)) return null
 
-            tlsSocket = (SSLSocketFactory.getDefault() as SSLSocketFactory)
+            val activeTlsSocket = (SSLSocketFactory.getDefault() as SSLSocketFactory)
                 .createSocket(proxySocket, resolver.host, 443, true) as SSLSocket
-            tlsSocket.soTimeout = 5000
-            val sslParams = tlsSocket.sslParameters ?: SSLParameters()
+            tlsSocket = activeTlsSocket
+            activeTlsSocket.soTimeout = 5000
+            val sslParams = activeTlsSocket.sslParameters
             sslParams.endpointIdentificationAlgorithm = "HTTPS"
             runCatching { sslParams.serverNames = listOf(SNIHostName(resolver.host)) }
-            tlsSocket.sslParameters = sslParams
-            tlsSocket.startHandshake()
+            activeTlsSocket.sslParameters = sslParams
+            activeTlsSocket.startHandshake()
 
-            val tlsIn = tlsSocket.inputStream
-            val tlsOut = tlsSocket.outputStream
+            val tlsIn = activeTlsSocket.inputStream
+            val tlsOut = activeTlsSocket.outputStream
             val requestHeaders = (
                 "POST /dns-query HTTP/1.1\r\n" +
                 "Host: ${resolver.host}\r\n" +
