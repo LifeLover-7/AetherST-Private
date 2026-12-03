@@ -279,7 +279,13 @@ class SocksTunBridge(
     private val udpSessions = ConcurrentHashMap<FlowKey, UdpSession>()
     private val connectivityManager by lazy { vpnService.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager }
     private val connectionOwnerResolver by lazy { ConnectionOwnerResolver(connectivityManager) }
-    private val dnsResolver = LocalDnsResolver(vpnService, socksHost, socksPort, dnsOverHttpsOnly)
+    private val dnsResolver = LocalDnsResolver(
+        vpnService,
+        socksHost,
+        socksPort,
+        useDoh = dnsOverHttpsOnly,
+        socksReadTimeoutMs = if (firefoxExitMode) FIREFOX_SOCKS_HANDSHAKE_SO_TIMEOUT_MS else 4_000
+    )
     private val packageManager by lazy { vpnService.packageManager }
     private data class UidByteCounter(
         val rxBytes: AtomicLong = AtomicLong(0L),
