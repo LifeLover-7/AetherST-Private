@@ -42,7 +42,7 @@ class DesktopShutdownCoordinator {
     }
 
     suspend fun shutdownOrdered(
-        boundedTimeoutMs: Long = 9_000L,
+        boundedTimeoutMs: Long = 30_000L,
         cancelActiveConnection: suspend () -> Unit,
         stopEnginesAndRouting: suspend () -> Unit,
         stopTunAndRestoreNetwork: suspend (remainingBudgetMs: Long) -> Boolean,
@@ -70,38 +70,43 @@ class DesktopShutdownCoordinator {
         val startedMs = System.currentTimeMillis()
         try {
             withContext(Dispatchers.IO) {
-                val cancelOk = withTimeoutOrNull(1_800L) {
+                val cancelOk = withTimeoutOrNull(3_000L) {
                     runCatching { cancelActiveConnection() }.isSuccess
                 } ?: false
                 if (!cancelOk) {
                     allOk = false
-                    LogRepository.w("[Shutdown] Active connection cancellation exceeded 1800ms budget", "Shutdown")
+                    LogRepository.w("[Shutdown] Active connection cancellation exceeded 3000ms budget", "Shutdown")
                 }
 
-                val enginesOk = withTimeoutOrNull(2_000L) {
+                val enginesOk = withTimeoutOrNull(4_000L) {
                     runCatching { stopEnginesAndRouting() }.isSuccess
                 } ?: false
                 if (!enginesOk) {
                     allOk = false
-                    LogRepository.w("[Shutdown] Engine/router stop exceeded 2000ms budget", "Shutdown")
+                    LogRepository.w("[Shutdown] Engine/router stop exceeded 4000ms budget", "Shutdown")
                 }
 
                 val elapsed = System.currentTimeMillis() - startedMs
-                val remainingTunMs = (boundedTimeoutMs - elapsed - 1_200L).coerceIn(1_500L, 7_000L)
-                val tunOk = withTimeoutOrNull(remainingTunMs + 800L) {
+                val remainingTunMs = (boundedTimeoutMs - elapsed - 5_000L).coerceIn(5_000L, 22_000L)
+                val tunOk = withTimeoutOrNull(remainingTunMs + 1_000L) {
                     runCatching { stopTunAndRestoreNetwork(remainingTunMs) }.getOrDefault(false)
                 } ?: false
                 if (!tunOk) {
                     allOk = false
-                    LogRepository.w("[Shutdown] Wintun cleanup did not finish within ${remainingTunMs}ms", "Shutdown")
-                }
-
-                val ksOk = withTimeoutOrNull(2_500L) {
-                    runCatching { disableKillSwitchLast() }.isSuccess
-                } ?: false
-                if (!ksOk) {
-                    allOk = false
-                    LogRepository.w("[Shutdown] Kill Switch disable exceeded 2500ms budget", "Shutdown")
+                    LogRepository.e(
+                        "[Shutdown] Wintun cleanup did not finish within ${remainingTunMs}ms; Kill Switch remains active until network restoration is verified",
+                        "Shutdown"
+                    )
+                } else {
+                    // Do not restore the physical network's previous firewall policy while
+                    // virtual default routes or redirected DNS may still be installed.
+                    val ksOk = withTimeoutOrNull(3_000L) {
+                        runCatching { disableKillSwitchLast() }.isSuccess
+                    } ?: false
+                    if (!ksOk) {
+                        allOk = false
+                        LogRepository.w("[Shutdown] Kill Switch disable/restore exceeded 3000ms budget", "Shutdown")
+                    }
                 }
             }
         } catch (t: Throwable) {
