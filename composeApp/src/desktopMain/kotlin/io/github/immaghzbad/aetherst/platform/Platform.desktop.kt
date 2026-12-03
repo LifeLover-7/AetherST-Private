@@ -52,10 +52,10 @@ class DesktopVpnController(private val context: PlatformContext) : VpnController
     private val connectionController get() = ConnectionController.getImpl(context)
     override fun startVpn() = connectionController.start()
     override fun stopVpn(caller: String, reason: String) = connectionController.stop()
-    override fun restartVpn(caller: String, reason: String) { connectionController.stopBlocking(5000L); connectionController.start() }
+    override fun restartVpn(caller: String, reason: String) { connectionController.restartAsync(caller, reason) }
     override fun startProxy() = connectionController.start()
     override fun stopProxy(caller: String, reason: String) = connectionController.stop()
-    override fun restartProxy(caller: String, reason: String) { connectionController.stopBlocking(5000L); connectionController.start() }
+    override fun restartProxy(caller: String, reason: String) { connectionController.restartAsync(caller, reason) }
     override fun submitLoginCode(code: String) = ConnectionController.submitLoginCode(code)
     override fun prepareVpn(onPermissionRequired: () -> Unit): Boolean = true
     override fun isVpnPrepared(): Boolean = true
@@ -292,14 +292,14 @@ class DesktopSystemUtils : SystemUtils {
         return try {
             val props = java.util.Properties()
             val stream = this::class.java.classLoader.getResourceAsStream("app.properties")
-            if (stream != null) { stream.use { props.load(it) }; props.getProperty("app.version", "2.5.4") } else "2.5.4"
-        } catch (_: Exception) { "2.5.4" }
+            if (stream != null) { stream.use { props.load(it) }; props.getProperty("app.version", "2.5.5") } else "2.5.5"
+        } catch (_: Exception) { "2.5.5" }
     }
     override fun getAppVersionCode(): Int {
         return try {
             val props = java.util.Properties()
             val stream = this::class.java.classLoader.getResourceAsStream("app.properties")
-            if (stream != null) { stream.use { props.load(it) }; props.getProperty("app.version_code", props.getProperty("app.versionCode", "40")).toIntOrNull() ?: 40 } else 40
+            if (stream != null) { stream.use { props.load(it) }; props.getProperty("app.version_code", props.getProperty("app.versionCode", "41")).toIntOrNull() ?: 41 } else 41
         } catch (_: Exception) { 40 }
     }
     override fun exitApp() {

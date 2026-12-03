@@ -21,16 +21,63 @@ object TunHelper {
     private const val HEV_ERR = "hev-err.log"
     private const val HEV_YAML = "hev-socks5-tunnel.yml"
 
+    enum class TunStage {
+        IDLE,
+        PREPARING,
+        LAUNCHING_HELPER,
+        HEV_STARTED,
+        AWAITING_ADAPTER,
+        CONFIGURING_ADAPTER,
+        APPLYING_ROUTES,
+        VERIFYING_ROUTES,
+        READY,
+        FAILED,
+        STOPPING
+    }
+
+    data class TunStateSnapshot(
+        val ready: Boolean,
+        val stage: TunStage,
+        val hevPid: Long,
+        val rawStage: String,
+        val error: String? = null
+    )
+
+    internal fun parseTunStateSnapshot(jsonText: String): TunStateSnapshot? {
+        if (jsonText.isBlank()) return null
+        val rawStage = Regex(""""stage"\s*:\s*"([^"]+)"""").find(jsonText)?.groupValues?.get(1).orEmpty()
+        val hevPid = Regex(""""hevPid"\s*:\s*(\d+)""").find(jsonText)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+        val error = Regex(""""error"\s*:\s*"([^"]+)"""").find(jsonText)?.groupValues?.get(1)?.takeIf { it.isNotBlank() }
+        val ready = Regex(""""ready"\s*:\s*true\b""").containsMatchIn(jsonText)
+        val stage = when (rawStage.lowercase()) {
+            "preparing" -> TunStage.PREPARING
+            "launching_helper" -> TunStage.LAUNCHING_HELPER
+            "hev_started" -> TunStage.HEV_STARTED
+            "awaiting_adapter" -> TunStage.AWAITING_ADAPTER
+            "configuring_adapter" -> TunStage.CONFIGURING_ADAPTER
+            "applying_routes" -> TunStage.APPLYING_ROUTES
+            "verifying_routes" -> TunStage.VERIFYING_ROUTES
+            "ready" -> TunStage.READY
+            "adapter_missing", "routes_failed", "failed" -> TunStage.FAILED
+            else -> if (ready) TunStage.READY else TunStage.IDLE
+        }
+        return TunStateSnapshot(ready = ready, stage = stage, hevPid = hevPid, rawStage = rawStage, error = error)
+    }
+
     private val isRunning = AtomicBoolean(false)
     private val tunReadyFlag = AtomicBoolean(false)
+    private val launchGeneration = java.util.concurrent.atomic.AtomicLong(0L)
     private val lifecycleLock = Any()
     private var tailThread: Thread? = null
     @Volatile private var currentHelperProc: Process? = null
     @Volatile private var activeHevPid: Long = 0L
     @Volatile private var currentStage: String = "idle"
+    @Volatile private var currentTunStage: TunStage = TunStage.IDLE
     @Volatile private var targetSocksPort = 2020
     @Volatile var lastErrorMessage: String? = null
         private set
+
+    fun currentStageState(): TunStage = currentTunStage
 
     fun start(
         socksTargetPort: Int,
@@ -48,9 +95,11 @@ object TunHelper {
     ): Boolean {
         synchronized(lifecycleLock) {
             if (isRunning.get()) return true
+            val myGen = launchGeneration.incrementAndGet()
             lastErrorMessage = null
             activeHevPid = 0L
             currentStage = "preparing"
+            currentTunStage = TunStage.PREPARING
             targetSocksPort = socksTargetPort
             val safeMtu = if (configuredMtu in 1120..1460) configuredMtu else DEFAULT_TUN_MTU
 
@@ -103,6 +152,7 @@ object TunHelper {
                     )
                 }
                 currentStage = "launching_helper"
+                currentTunStage = TunStage.LAUNCHING_HELPER
                 val helperProc = ProcessBuilder(*command).redirectErrorStream(true).start()
                 currentHelperProc = helperProc
                 tunReadyFlag.set(false)
@@ -120,36 +170,38 @@ object TunHelper {
                 var deadline = startMs + maxOf(awaitReadyMs, 25_000L)
                 var lastObservedStage = currentStage
                 var tunReady = false
-                while (isRunning.get()) {
+                while (isRunning.get() && launchGeneration.get() == myGen) {
                     val now = System.currentTimeMillis()
                     if (now >= deadline) break
                     if (stateFile.isFile) {
                         val txt = runCatching { stateFile.readText(Charsets.UTF_8) }.getOrDefault("")
-                        Regex(""""stage"\s*:\s*"([^"]+)"""").find(txt)?.groupValues?.get(1)?.let { st ->
-                            if (st != lastObservedStage) {
-                                lastObservedStage = st
+                        val snap = parseTunStateSnapshot(txt)
+                        if (snap != null) {
+                            if (snap.rawStage.isNotBlank() && snap.rawStage != lastObservedStage) {
+                                lastObservedStage = snap.rawStage
                                 // Reset per-stage progress budget up to hardCapMs so configuring_adapter
                                 // after route add doesn't get aborted by earlier firewall/route work.
                                 deadline = minOf(startMs + hardCapMs, now + 30_000L)
                             }
-                            currentStage = st
-                        }
-                        Regex(""""hevPid"\s*:\s*(\d+)""").find(txt)?.groupValues?.get(1)?.toLongOrNull()?.let { pid ->
-                            if (pid > 0) activeHevPid = pid
-                        }
-                        if (txt.contains("\"ready\":true") || txt.contains("\"ready\": true")) {
-                            tunReady = true
-                            currentStage = "ready"
-                            break
-                        }
-                        if (txt.contains("\"stage\":\"routes_failed\"") || txt.contains("\"stage\": \"routes_failed\"")) {
-                            lastErrorMessage = "Wintun routes failed verification at stage=$currentStage"
-                            break
+                            if (snap.rawStage.isNotBlank()) currentStage = snap.rawStage
+                            currentTunStage = snap.stage
+                            if (snap.hevPid > 0L) activeHevPid = snap.hevPid
+                            if (snap.ready && snap.stage == TunStage.READY) {
+                                tunReady = true
+                                currentStage = "ready"
+                                currentTunStage = TunStage.READY
+                                break
+                            }
+                            if (snap.stage == TunStage.FAILED) {
+                                lastErrorMessage = snap.error ?: "Wintun setup failed at stage=$currentStage"
+                                break
+                            }
                         }
                     }
                     if (!helperProc.isAlive && helperProc.exitValue() != 0 && !tunReady) {
                         val logTail = runCatching { helperLogFile.readText(Charsets.UTF_8).takeLast(400) }.getOrDefault("")
                         lastErrorMessage = "Wintun helper exited early (code=${helperProc.exitValue()}, stage=$currentStage)${if (logTail.isNotBlank()) ": $logTail" else ""}"
+                        currentTunStage = TunStage.FAILED
                         break
                     }
                     Thread.sleep(40)
@@ -177,15 +229,17 @@ object TunHelper {
         }
     }
 
-    fun stop(waitMs: Long = 6_000L) {
+    fun stop(waitMs: Long = 6_000L): Boolean {
         synchronized(lifecycleLock) {
-            stopInternalLocked(waitMs)
+            return stopInternalLocked(waitMs)
         }
     }
 
-    private fun stopInternalLocked(waitMs: Long) {
+    private fun stopInternalLocked(waitMs: Long): Boolean {
+        launchGeneration.incrementAndGet()
         tunReadyFlag.set(false)
-        currentStage = "idle"
+        currentStage = "stopping"
+        currentTunStage = TunStage.STOPPING
         runCatching { currentHelperProc?.destroyForcibly() }
         currentHelperProc = null
         activeHevPid = 0L
@@ -194,13 +248,18 @@ object TunHelper {
         val dataDir = File(getSystemUtils(context).getFilesDir())
         val stateFile = File(dataDir, STATE_FILE)
         val cleanupNeeded = wasRunning || stateFile.exists()
-        if (!cleanupNeeded) return
+        if (!cleanupNeeded) {
+            currentStage = "idle"
+            currentTunStage = TunStage.IDLE
+            return true
+        }
 
         try {
             File(dataDir, STOP_FLAG).writeText("stop")
-            LogRepository.i("[Tun] Stop flag written; executing synchronous Wintun cleanup")
+            LogRepository.i("[Tun] Stop flag written; executing ordered Wintun cleanup")
         } catch (_: Exception) {}
 
+        var cleanupCompletedOk = true
         try {
             writeCleanupScript(dataDir)
             val cleanupScript = File(dataDir, "tun-cleanup.ps1")
@@ -220,17 +279,32 @@ object TunHelper {
                     )
                 }
                 val proc = ProcessBuilder(*command).redirectErrorStream(true).start()
-                if (!proc.waitFor(waitMs, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                val boundedWait = waitMs.coerceAtLeast(1_500L)
+                if (!proc.waitFor(boundedWait, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                    cleanupCompletedOk = false
+                    LogRepository.w("[Tun] Wintun cleanup helper timed out after ${boundedWait}ms")
                     proc.destroyForcibly()
+                } else if (proc.exitValue() != 0) {
+                    cleanupCompletedOk = false
                 }
             }
             if (System.getProperty("os.name").orEmpty().lowercase().contains("win")) {
-                ProcessBuilder("taskkill", "/F", "/T", "/IM", "hev-socks5-tunnel.exe")
-                    .redirectErrorStream(true).start().waitFor(3, java.util.concurrent.TimeUnit.SECONDS)
+                val hevStillAlive = ProcessHandle.allProcesses().anyMatch {
+                    it.info().command().map { c -> c.contains("hev-socks5-tunnel", ignoreCase = true) }.orElse(false)
+                }
+                if (hevStillAlive) {
+                    ProcessBuilder("taskkill", "/F", "/T", "/IM", "hev-socks5-tunnel.exe")
+                        .redirectErrorStream(true).start().waitFor(3, java.util.concurrent.TimeUnit.SECONDS)
+                }
             }
-        } catch (_: Exception) {}
+        } catch (_: Exception) {
+            cleanupCompletedOk = false
+        }
         runCatching { tailThread?.interrupt() }
         tailThread = null
+        currentStage = "idle"
+        currentTunStage = TunStage.IDLE
+        return cleanupCompletedOk && !stateFile.exists()
     }
 
     fun isActive(): Boolean {
@@ -787,7 +861,6 @@ object TunHelper {
         |      Stop-Process -Id ${'$'}state.hevPid -Force -ErrorAction SilentlyContinue
         |    }
         |  } catch {}
-        |  Remove-Item ${'$'}stateFile -ErrorAction SilentlyContinue
         |}
         |try {
         |  Get-NetAdapter | Where-Object { ${'$'}_.Status -eq 'Up' } | ForEach-Object {
@@ -813,6 +886,8 @@ object TunHelper {
         |route delete 0.0.0.0 mask 128.0.0.0 $TUN_IPV4 2>&1 | Out-Null
         |route delete 128.0.0.0 mask 128.0.0.0 $TUN_IPV4 2>&1 | Out-Null
         |Get-Process -Name 'hev-socks5-tunnel' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        |try { Clear-DnsClientCache -ErrorAction SilentlyContinue | Out-Null } catch {}
+        |Remove-Item ${'$'}stateFile -ErrorAction SilentlyContinue
         |Remove-Item (Join-Path ${'$'}data '$STOP_FLAG') -ErrorAction SilentlyContinue
         |L "helper cleanup done"
         |exit 0

@@ -167,6 +167,8 @@ class HotspotAndLayer2ProxySharingTest {
                         val payload = "HTTP/1.1 200 OK\r\nContent-Length: ${banner.length}\r\nConnection: close\r\n\r\n$banner"
                         outs.write(payload.toByteArray(StandardCharsets.US_ASCII))
                         outs.flush()
+                        runCatching { client.shutdownOutput() }
+                        Thread.sleep(30)
                     } catch (_: Exception) {
                     } finally {
                         runCatching { client.close() }

@@ -22,6 +22,13 @@ object NetworkHealer {
 
         val hasStaleKs = dataDir != null && DesktopKillSwitch.hasPersistedState(dataDir)
         val hasStaleTun = dataDir != null && File(dataDir, "tun-state.json").isFile
+        val hasOrphanedDaemons = hasOrphanedAetherDaemons()
+        val hasStaleVirtualNic = hasActiveVirtualInterface()
+
+        if (!hasStaleKs && !hasStaleTun && !hasOrphanedDaemons && !hasStaleVirtualNic) {
+            // Fast path: previous session shut down cleanly, so avoid spawning PowerShell/route/ipconfig on cold boot.
+            return true
+        }
 
         if (!Elevation.isElevated()) {
             if (hasStaleKs || hasStaleTun) {
@@ -149,6 +156,39 @@ object NetworkHealer {
             "-EncodedCommand", encoded
         ).redirectErrorStream(true).start()
         if (!proc.waitFor(8, TimeUnit.SECONDS)) proc.destroyForcibly()
+    }
+
+    private fun hasActiveVirtualInterface(): Boolean {
+        return runCatching {
+            val ifaces = java.net.NetworkInterface.getNetworkInterfaces() ?: return false
+            while (ifaces.hasMoreElements()) {
+                val ni = ifaces.nextElement()
+                val name = ni.name.orEmpty()
+                val disp = ni.displayName.orEmpty()
+                if (name.equals(TunHelper.TUN_NAME, ignoreCase = true) ||
+                    disp.contains("Wintun", ignoreCase = true)
+                ) {
+                    val addrs = ni.inetAddresses
+                    while (addrs.hasMoreElements()) {
+                        val host = addrs.nextElement().hostAddress.orEmpty()
+                        if (virtualGatewayPrefixes.any { host.startsWith(it) }) return true
+                    }
+                }
+            }
+            false
+        }.getOrDefault(false)
+    }
+
+    private fun hasOrphanedAetherDaemons(): Boolean {
+        val targetNames = setOf("aether.exe", "sing-box.exe", "hev-socks5-tunnel.exe", "psiphon-tunnel-core.exe", "cloak.exe")
+        return ProcessHandle.allProcesses().anyMatch { handle ->
+            runCatching {
+                val cmd = handle.info().command().orElse("").lowercase()
+                val args = handle.info().arguments().orElse(emptyArray()).joinToString(" ").lowercase()
+                val exe = cmd.substringAfterLast('\\').substringAfterLast('/')
+                exe in targetNames && (cmd.contains("aetherst") || args.contains("aetherst") || args.contains("desktop-router.json") || args.contains("tun-helper"))
+            }.getOrDefault(false)
+        }
     }
 
     private fun sweepOrphanedAetherDaemons() {

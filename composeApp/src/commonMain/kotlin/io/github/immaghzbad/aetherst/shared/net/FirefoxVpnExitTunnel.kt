@@ -2935,7 +2935,7 @@ class FirefoxVpnExitTunnel(
                                             serverTimeSec = sTime
                                             retryWithServerTime = true
                                         }
-                                        lastErr = "token HTTP ${resp.code}: $bodyStr"
+                                        lastErr = "HTTP ${resp.code}${errno?.let { " (errno=$it)" }.orEmpty()}"
                                         null
                                     }
                                 }
@@ -3082,8 +3082,52 @@ class FirefoxVpnExitTunnel(
             }
         }
 
-        internal fun guardianRetryDelayMs(status: Int, attempt: Int): Long? =
-            if (attempt in 1 until 3 && status in 500..599) 500L else null
+        internal fun parseRetryAfterMs(headerValue: String?, nowMs: Long = System.currentTimeMillis()): Long? {
+            val raw = headerValue?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            raw.toLongOrNull()?.let { seconds ->
+                return (seconds.coerceAtLeast(0L) * 1000L)
+            }
+            val formats = arrayOf(
+                "EEE, dd MMM yyyy HH:mm:ss zzz",
+                "EEEE, dd-MMM-yy HH:mm:ss zzz",
+                "EEE MMM d HH:mm:ss yyyy"
+            )
+            for (pattern in formats) {
+                val parsed = runCatching {
+                    val sdf = java.text.SimpleDateFormat(pattern, java.util.Locale.US).apply {
+                        timeZone = java.util.TimeZone.getTimeZone("GMT")
+                    }
+                    sdf.parse(raw)?.time
+                }.getOrNull()
+                if (parsed != null) {
+                    return (parsed - nowMs).coerceAtLeast(0L)
+                }
+            }
+            return null
+        }
+
+        internal fun guardianRetryDelayMs(
+            status: Int,
+            attempt: Int,
+            retryAfterHeader: String? = null,
+            nowMs: Long = System.currentTimeMillis()
+        ): Long? {
+            if (attempt !in 1 until 3) return null
+            val retryAfterMs = parseRetryAfterMs(retryAfterHeader, nowMs)
+            return when {
+                status == 429 -> {
+                    if (retryAfterMs != null && retryAfterMs <= 5_000L) {
+                        retryAfterMs.coerceIn(100L, 5_000L)
+                    } else {
+                        null
+                    }
+                }
+                status in 500..599 -> {
+                    (retryAfterMs ?: 500L).coerceIn(100L, 5_000L)
+                }
+                else -> null
+            }
+        }
 
         internal fun shouldRetryGuardianTransportFailure(error: Throwable?, attempt: Int): Boolean {
             if (attempt !in 1 until 3 || error == null) return false
@@ -3094,7 +3138,7 @@ class FirefoxVpnExitTunnel(
 
         private fun waitForGuardianRetry(delayMs: Long) {
             try {
-                Thread.sleep(delayMs.coerceIn(1L, 500L))
+                Thread.sleep(delayMs.coerceIn(1L, 5_000L))
             } catch (interrupted: InterruptedException) {
                 Thread.currentThread().interrupt()
                 throw IllegalStateException("Guardian ProxyPass retry interrupted", interrupted)
@@ -3103,8 +3147,8 @@ class FirefoxVpnExitTunnel(
 
         /**
          * Mints the 10-minute Guardian ProxyPass JWT from `GET https://vpn.mozilla.org/api/v1/fpn/token`
-         * using `User-Agent: MozillaVPN/2.35.0 (sys:linux; iap:true)` and auto-activating via
-         * `POST https://vpn.mozilla.org/api/v1/fpn/activate` on HTTP 401/403.
+         * using Mozilla's documented client User-Agent `MozillaVPN/2.35.0 (sys:linux; iap:true)` and
+         * auto-activating via `POST https://vpn.mozilla.org/api/v1/fpn/activate` on HTTP 401/403.
          */
         private fun requestGuardianProxyPass(
             client: OkHttpClient,
@@ -3116,18 +3160,19 @@ class FirefoxVpnExitTunnel(
             val activateUrl = "$GUARDIAN_API_BASE/api/v1/fpn/activate"
 
             var lastStatus = -1
+            var lastRetryAfterHeader: String? = null
             var activationStatus: Int? = null
             var activationAttempted = false
             var lastTransportFailure: Throwable? = null
 
             for (attempt in 1..3) {
-                val requestUa = if (attempt == 2 && lastStatus == 500) FIREFOX_DESKTOP_UA else MOZILLA_VPN_UA
                 lastStatus = -1
+                lastRetryAfterHeader = null
                 lastTransportFailure = null
                 val req = Request.Builder()
                     .url(tokenUrl)
                     .header("Authorization", "Bearer $fxaAccessToken")
-                    .header("User-Agent", requestUa)
+                    .header("User-Agent", MOZILLA_VPN_UA)
                     .header("Accept", "application/json")
                     .get()
                     .build()
@@ -3136,6 +3181,7 @@ class FirefoxVpnExitTunnel(
                     client.newCall(req).execute().use { resp ->
                         jwtClockPolicy.calibrateFromHttpDate(resp.header("Date"))
                         lastStatus = resp.code
+                        lastRetryAfterHeader = resp.header("Retry-After")
                         parseGuardianQuotaHeaders(
                             limitHeader = resp.header("X-Quota-Limit"),
                             remainingHeader = resp.header("X-Quota-Remaining"),
@@ -3170,7 +3216,7 @@ class FirefoxVpnExitTunnel(
                     return jwt
                 }
 
-                if ((lastStatus == 401 || lastStatus == 403 || lastStatus == 500) && attempt == 1 && !activationAttempted) {
+                if ((lastStatus == 401 || lastStatus == 403) && attempt == 1 && !activationAttempted) {
                     activationAttempted = true
                     LogRepository.i("[FirefoxVpn] Guardian returned HTTP $lastStatus; attempting entitlement activation...", "FirefoxVpn")
                     val actReq = Request.Builder()
@@ -3184,19 +3230,19 @@ class FirefoxVpnExitTunnel(
                         client.newCall(actReq).execute().use { it.code }
                     }.onFailure { lastTransportFailure = it }.getOrNull()
                     activationStatus = activation
-                    if (lastStatus == 500) {
-                        waitForGuardianRetry(guardianRetryDelayMs(lastStatus, attempt) ?: 500L)
-                    }
                     continue
                 }
 
-                val retryDelayMs = guardianRetryDelayMs(lastStatus, attempt)
+                val retryDelayMs = guardianRetryDelayMs(lastStatus, attempt, lastRetryAfterHeader)
                     ?: if (lastStatus == -1 && shouldRetryGuardianTransportFailure(lastTransportFailure, attempt)) 500L else null
                 if (retryDelayMs != null) {
-                    val reason = if (lastStatus in 500..599) "HTTP $lastStatus" else "temporary network error"
+                    val reason = when {
+                        lastStatus == 429 -> "HTTP 429 rate-limit"
+                        lastStatus in 500..599 -> "HTTP $lastStatus"
+                        else -> "temporary network error"
+                    }
                     LogRepository.w(
-                        "[FirefoxVpn] Guardian ProxyPass " + reason + "; retrying (" +
-                            (attempt + 1) + "/3) after " + retryDelayMs + "ms",
+                        "[FirefoxVpn] Guardian ProxyPass $reason; retrying (${attempt + 1}/3) after ${retryDelayMs}ms",
                         "FirefoxVpn"
                     )
                     waitForGuardianRetry(retryDelayMs)
@@ -3206,9 +3252,12 @@ class FirefoxVpnExitTunnel(
             }
 
             if (lastStatus in 100..599) {
-                val statusFailure = describeGuardianHttpFailure(lastStatus)
+                val baseFailure = describeGuardianHttpFailure(lastStatus)
+                val retrySuffix = if (lastStatus == 429) {
+                    parseRetryAfterMs(lastRetryAfterHeader)?.let { ms -> " (retry after ${(ms / 1000L).coerceAtLeast(1L)}s)" }.orEmpty()
+                } else ""
                 val activationDetail = activationStatus?.let { "; entitlement activation returned HTTP $it" }.orEmpty()
-                throw IllegalStateException(statusFailure + activationDetail, lastTransportFailure)
+                throw IllegalStateException(baseFailure + retrySuffix + activationDetail, lastTransportFailure)
             }
             val safeFailure = lastTransportFailure?.let {
                 summarizeProxyPassFailure("Guardian ProxyPass", it)
@@ -3423,6 +3472,10 @@ class FirefoxVpnExitTunnel(
         // FASTLY ANTI-BOT CHALLENGE (HTTP 406) SOLVER (PoW / PAT / clientmetrics)
         // =========================================================================
         private val fastlyCookies = ConcurrentHashMap<String, String>()
+
+        fun clearCachedSessionState() {
+            fastlyCookies.clear()
+        }
 
         private fun captureFastlyCookies(setCookieHeaders: List<String>) {
             for (hdr in setCookieHeaders) {

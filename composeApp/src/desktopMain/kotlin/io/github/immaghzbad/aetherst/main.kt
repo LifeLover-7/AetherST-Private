@@ -51,6 +51,27 @@ import kotlin.system.exitProcess
 
 private var lockSocket: ServerSocket? = null
 private var requestShowWindow: (() -> Unit)? = null
+private val appExitInitiated = java.util.concurrent.atomic.AtomicBoolean(false)
+private val appShutdownCompleted = java.util.concurrent.atomic.AtomicBoolean(false)
+
+private fun beginAsyncApplicationShutdown() {
+    if (!appExitInitiated.compareAndSet(false, true)) return
+    val context = PlatformContext()
+    ConnectionController.getImpl(context).stopAsync(timeoutMs = 9_000L) {
+        try {
+            runCatching { io.github.immaghzbad.aetherst.shared.desktop.DesktopLogger.flush() }
+            runCatching { AetherTray.uninstall() }
+            sweepChildProcesses()
+            cleanTempFiles()
+            runCatching { SingleInstanceLock.release() }
+            runCatching { lockSocket?.close() }
+            lockSocket = null
+        } finally {
+            appShutdownCompleted.set(true)
+            exitProcess(0)
+        }
+    }
+}
 
 private fun sweepChildProcesses() {
     runCatching {
@@ -231,13 +252,15 @@ fun main(args: Array<String> = emptyArray()) {
 
     Runtime.getRuntime().addShutdownHook(
         Thread {
-            runCatching { ConnectionController.getImpl(PlatformContext()).stopBlocking(8000L) }
-            runCatching { io.github.immaghzbad.aetherst.shared.desktop.DesktopLogger.flush() }
-            SingleInstanceLock.release()
-            runCatching { lockSocket?.close() }
-            AetherTray.uninstall()
-            sweepChildProcesses()
-            cleanTempFiles()
+            if (!appShutdownCompleted.get()) {
+                runCatching { ConnectionController.getImpl(PlatformContext()).stopBlocking(8000L) }
+                runCatching { io.github.immaghzbad.aetherst.shared.desktop.DesktopLogger.flush() }
+                SingleInstanceLock.release()
+                runCatching { lockSocket?.close() }
+                AetherTray.uninstall()
+                sweepChildProcesses()
+                cleanTempFiles()
+            }
         }
     )
 
@@ -330,6 +353,7 @@ fun main(args: Array<String> = emptyArray()) {
 
         var isVisible by remember { mutableStateOf(true) }
         var showCloseDialog by remember { mutableStateOf(false) }
+        var isShuttingDown by remember { mutableStateOf(false) }
         var bringToFrontTrigger by remember { mutableStateOf(0) }
 
         val isWindows = remember { System.getProperty("os.name")?.lowercase()?.contains("win") == true }
@@ -497,17 +521,9 @@ fun main(args: Array<String> = emptyArray()) {
                     }
                 },
                 onExit = {
-                    try { io.github.immaghzbad.aetherst.shared.desktop.DesktopLogger.i("Main", "Tray onExit clicked - shutting down") } catch (_: Throwable) {}
-                    val context = PlatformContext()
-                    runCatching { ConnectionController.getImpl(context).stopBlocking(8000L) }
-                    runCatching { io.github.immaghzbad.aetherst.shared.desktop.DesktopLogger.flush() }
-                    AetherTray.uninstall()
-                    cleanTempFiles()
-                    sweepChildProcesses()
-                    SingleInstanceLock.release()
-                    runCatching { lockSocket?.close() }
-                    lockSocket = null
-                    exitProcess(0)
+                    try { io.github.immaghzbad.aetherst.shared.desktop.DesktopLogger.i("Main", "Tray onExit clicked - shutting down asynchronously") } catch (_: Throwable) {}
+                    isShuttingDown = true
+                    beginAsyncApplicationShutdown()
                 }
             )
         }
@@ -703,65 +719,74 @@ fun main(args: Array<String> = emptyArray()) {
                                         horizontalAlignment = Alignment.CenterHorizontally
                                     ) {
                                         Text(
-                                            text = "Close AetherST?",
+                                            text = if (isShuttingDown) {
+                                                "Closing AetherST..."
+                                            } else {
+                                                "Close AetherST?"
+                                            },
                                             color = Color.White,
                                             fontSize = 18.sp,
                                             fontWeight = androidx.compose.ui.text.font.FontWeight.Bold
                                         )
                                         Spacer(modifier = Modifier.height(8.dp))
                                         Text(
-                                            text = if (traySupported) "Hide to system tray or exit completely?" else "Do you want to exit AetherST Tunnel?",
+                                            text = if (isShuttingDown) {
+                                                "Stopping tunnel engines and restoring network routes safely..."
+                                            } else if (traySupported) {
+                                                "Hide to system tray or exit completely?"
+                                            } else {
+                                                "Do you want to exit AetherST Tunnel?"
+                                            },
                                             color = Color.White.copy(alpha = 0.7f),
                                             fontSize = 13.sp,
                                             lineHeight = 18.sp,
                                             textAlign = androidx.compose.ui.text.style.TextAlign.Center
                                         )
                                         Spacer(modifier = Modifier.height(20.dp))
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.spacedBy(12.dp)
-                                        ) {
-                                            if (traySupported) {
+                                        if (isShuttingDown) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(28.dp),
+                                                color = Color(0xFF38BDF8),
+                                                strokeWidth = 3.dp
+                                            )
+                                        } else {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                            ) {
+                                                if (traySupported) {
+                                                    Button(
+                                                        onClick = {
+                                                            showCloseDialog = false
+                                                            isVisible = false
+                                                        },
+                                                        modifier = Modifier.weight(1f).height(46.dp),
+                                                        shape = RoundedCornerShape(12.dp),
+                                                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF007AFF), contentColor = Color.White)
+                                                    ) {
+                                                        Text("Hide to Tray", fontWeight = androidx.compose.ui.text.font.FontWeight.Bold, fontSize = 13.sp)
+                                                    }
+                                                }
                                                 Button(
                                                     onClick = {
-                                                        showCloseDialog = false
-                                                        isVisible = false
+                                                        isShuttingDown = true
+                                                        beginAsyncApplicationShutdown()
                                                     },
                                                     modifier = Modifier.weight(1f).height(46.dp),
                                                     shape = RoundedCornerShape(12.dp),
-                                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF007AFF), contentColor = Color.White)
+                                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFFF3B30), contentColor = Color.White)
                                                 ) {
-                                                    Text("Hide to Tray", fontWeight = androidx.compose.ui.text.font.FontWeight.Bold, fontSize = 13.sp)
+                                                    Text("Exit", fontWeight = androidx.compose.ui.text.font.FontWeight.Bold, fontSize = 13.sp)
                                                 }
                                             }
-                                            Button(
-                                                onClick = {
-                                                    showCloseDialog = false
-                                                    val context = PlatformContext()
-                                                    runCatching { ConnectionController.getImpl(context).stopBlocking(8000L) }
-                                                    runCatching { io.github.immaghzbad.aetherst.shared.desktop.DesktopLogger.flush() }
-                                                    AetherTray.uninstall()
-                                                    cleanTempFiles()
-                                                    sweepChildProcesses()
-                                                    SingleInstanceLock.release()
-                                                    runCatching { lockSocket?.close() }
-                                                    lockSocket = null
-                                                    exitProcess(0)
-                                                },
-                                                modifier = Modifier.weight(if (traySupported) 1f else 1f).height(46.dp),
-                                                shape = RoundedCornerShape(12.dp),
-                                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFFF3B30), contentColor = Color.White)
+                                            Spacer(modifier = Modifier.height(12.dp))
+                                            TextButton(
+                                                onClick = { showCloseDialog = false },
+                                                modifier = Modifier.fillMaxWidth().height(44.dp),
+                                                shape = RoundedCornerShape(12.dp)
                                             ) {
-                                                Text("Exit", fontWeight = androidx.compose.ui.text.font.FontWeight.Bold, fontSize = 13.sp)
+                                                Text("Cancel", color = Color.White.copy(alpha = 0.6f), fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold, fontSize = 13.sp)
                                             }
-                                        }
-                                        Spacer(modifier = Modifier.height(12.dp))
-                                        TextButton(
-                                            onClick = { showCloseDialog = false },
-                                            modifier = Modifier.fillMaxWidth().height(44.dp),
-                                            shape = RoundedCornerShape(12.dp)
-                                        ) {
-                                            Text("Cancel", color = Color.White.copy(alpha = 0.6f), fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold, fontSize = 13.sp)
                                         }
                                     }
                                 }

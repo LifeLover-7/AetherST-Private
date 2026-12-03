@@ -1,8 +1,10 @@
 package io.github.immaghzbad.aetherst.core
 
+import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
 import android.net.TrafficStats
+import android.os.PowerManager
 import android.os.Process
 import android.os.SystemClock
 import io.github.immaghzbad.aetherst.platform.PlatformContext
@@ -10,10 +12,10 @@ import io.github.immaghzbad.aetherst.platform.getSettings
 import io.github.immaghzbad.aetherst.shared.data.AetherConfigRepository
 import android.net.VpnService
 import io.github.immaghzbad.aetherst.shared.data.ActiveProxyProvider
-import io.github.immaghzbad.aetherst.shared.net.CustomSocks5Relay
-import io.github.immaghzbad.aetherst.shared.net.FirefoxVpnExitTunnel
+import io.github.immaghzbad.aetherst.shared.net.Layer2ExitCoordinator
+import io.github.immaghzbad.aetherst.shared.net.Layer2ExitResolver
 import io.github.immaghzbad.aetherst.shared.net.LocalHttpToSocks5Bridge
-import io.github.immaghzbad.aetherst.shared.net.WireGuardExitTunnel
+import io.github.immaghzbad.aetherst.shared.net.MobileResourceBudget
 import java.net.ServerSocket
 import io.github.immaghzbad.aetherst.shared.data.IpInfoRepository
 import io.github.immaghzbad.aetherst.shared.data.LogRepository
@@ -74,12 +76,24 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
     @Volatile private var frontendSocksServer: LocalSocksProxyServer? = null
     @Volatile private var frontendHttpBridge: LocalHttpToSocks5Bridge? = null
     @Volatile private var frontendConfigSnapshot: AetherConfig? = null
-    @Volatile private var wgExitTunnel: WireGuardExitTunnel? = null
-    @Volatile private var firefoxVpnTunnel: FirefoxVpnExitTunnel? = null
-    @Volatile private var customSocksRelay: CustomSocks5Relay? = null
+    private val proxyExitCoordinator = Layer2ExitCoordinator()
+    @Volatile private var vpnServiceFirefoxStopper: (() -> Unit)? = null
     @Volatile private var userConfigForSession: AetherConfig? = null
     @Volatile private var layer1ConfigForSession: AetherConfig? = null
     @Volatile private var layer1IsolatedForSession: Boolean = false
+
+    fun registerVpnServiceFirefoxStopper(stopper: (() -> Unit)?) {
+        vpnServiceFirefoxStopper = stopper
+    }
+
+    fun stopFirefoxExitOnly() {
+        runCatching { vpnServiceFirefoxStopper?.invoke() }
+        if (proxyExitCoordinator.activeHandle()?.configKey?.startsWith("ff|") == true) {
+            proxyExitCoordinator.invalidateAndStopNow()
+        }
+        ActiveProxyProvider.firefoxVpnPort = null
+        LogRepository.i("[FirefoxVpn] Cleared active Firefox exit tunnel after sign-out (Layer-1 kept intact)", "FirefoxVpn")
+    }
 
     private val neighborCountries = setOf("TR", "AZ", "AM", "GE", "AE", "OM", "IQ", "BH", "KW", "QA")
 
@@ -134,6 +148,7 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
     }
 
     init {
+        Bridge.stopFirefoxVpnExitOnly = { stopFirefoxExitOnly() }
         scope.launch(Dispatchers.Main.immediate) {
             runner.connectionStatus.drop(1).collect { coreStatus ->
                 handleCoreStatus(coreStatus)
@@ -168,7 +183,7 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
                 return
             }
             val config = AetherConfigRepository.getInstance(getSettings(PlatformContext(appContext))).config.value.effectiveZeroTrustConfig()
-            var effectiveConfig = config
+            var effectiveConfig = computeMobileResourceConfig(config)
 
             if (effectiveConfig.exitNodeMode != ExitNodeMode.PSIPHON_POOL) {
                 effectiveConfig = effectiveConfig.copy(psiphonEnabled = false, psiphonOnly = false)
@@ -897,7 +912,7 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
             }
             if (runner.connectionStatus.value != ConnectionStatus.RUNNING) {
                 LogRepository.e("[Controller] Startup failed: ${e.localizedMessage}")
-                clearLastconn()
+                runner.evictCooldownLastconn()
                 cleanup(attemptId)
                 notifyStatusChanged(appContext, ConnectionStatus.ERROR)
             } else {
@@ -1278,15 +1293,55 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
         return (2022..2100).firstOrNull { it !in excludePorts } ?: 2022
     }
 
-    fun resolveNonConflictingExitPort(preferredPort: Int, config: AetherConfig): Int {
+    private fun computeMobileResourceConfig(config: AetherConfig): AetherConfig {
+        val cpuCores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
+        val totalRamMb = runCatching {
+            val am = appContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            val mi = ActivityManager.MemoryInfo()
+            if (am != null) {
+                am.getMemoryInfo(mi)
+                mi.totalMem / (1024L * 1024L)
+            } else 0L
+        }.getOrDefault(0L)
+        val isLowRam = runCatching {
+            (appContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager)?.isLowRamDevice == true
+        }.getOrDefault(false)
+        val isPowerSaveOrDoze = runCatching {
+            val pm = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            val doze = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) pm?.isDeviceIdleMode == true else false
+            pm?.isPowerSaveMode == true || doze
+        }.getOrDefault(false)
+
+        val budget = MobileResourceBudget.computeForAndroid(
+            requested = config.perfProfile,
+            cpuCores = cpuCores,
+            totalRamMb = totalRamMb,
+            isLowRamDevice = isLowRam,
+            isPowerSaveOrDoze = isPowerSaveOrDoze,
+            configuredMaxClients = config.maxClients
+        )
+        if (!budget.isAutoAdjusted) return config
+        LogRepository.i(
+            "[Battery] Android AUTO resource budget -> ${budget.perfProfile.name} (cpus=$cpuCores, ram=${totalRamMb}MB, maxClients=${budget.defaultMaxClients}, reason=${budget.reason})"
+        )
+        return config.copy(
+            perfProfile = budget.perfProfile,
+            maxClients = budget.defaultMaxClients
+        )
+    }
+
+    fun reservedExitExcludePorts(config: AetherConfig): Set<Int> {
         val (userSocks, userHttp) = normalizeUserPorts(userConfigForSession ?: config)
-        val excluded = buildSet {
+        return buildSet {
             add(userSocks)
             add(userHttp)
             ActiveProxyProvider.layer1SocksPort?.let { add(it) }
             ActiveProxyProvider.layer1HttpPort?.let { add(it) }
         }
-        return resolveNonConflictingExitPort(preferredPort, excluded)
+    }
+
+    fun resolveNonConflictingExitPort(preferredPort: Int, config: AetherConfig): Int {
+        return resolveNonConflictingExitPort(preferredPort, reservedExitExcludePorts(config))
     }
 
     private fun resolveNonConflictingExitPort(preferredPort: Int, excludePorts: Set<Int>): Int {
@@ -1382,22 +1437,15 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
     }
 
     private fun stopFrontendAndLayer2() {
+        proxyExitCoordinator.invalidateAndStopNow()
         synchronized(proxyLock) {
             runCatching { frontendHttpBridge?.close() }
             frontendHttpBridge = null
             runCatching { frontendSocksServer?.stop() }
             frontendSocksServer = null
             frontendConfigSnapshot = null
-            runCatching { wgExitTunnel?.stop() }
-            wgExitTunnel = null
-            runCatching { firefoxVpnTunnel?.stop() }
-            firefoxVpnTunnel = null
-            runCatching { customSocksRelay?.stop() }
-            customSocksRelay = null
         }
-        ActiveProxyProvider.customWgPort = null
-        ActiveProxyProvider.firefoxVpnPort = null
-        ActiveProxyProvider.customSocks5Port = null
+        Layer2ExitResolver.clearProviderPort(null)
         ActiveProxyProvider.layer1SocksPort = null
         ActiveProxyProvider.layer1HttpPort = null
         userConfigForSession = null
@@ -1406,6 +1454,7 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
     }
 
     private suspend fun startLayer2ForProxyMode(
+        attemptId: Long,
         userConfig: AetherConfig,
         layer1SocksPort: Int,
         layer1HttpPort: Int
@@ -1421,101 +1470,23 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
                 val psiphonPort = parseUrlPort(ActiveProxyProvider.psiphonProxyUrl)
                 "127.0.0.1" to (psiphonPort ?: layer1SocksPort)
             }
-            ExitNodeMode.CUSTOM_WG -> {
-                val targetWgCfg = if (userConfig.customWgAutoSelect && userConfig.customWgProfiles.isNotEmpty()) {
-                    WireGuardExitTunnel.selectFastestProfile(userConfig.customWgProfiles, userConfig.customWgConfig)
+            ExitNodeMode.CUSTOM_WG, ExitNodeMode.FIREFOX_VPN, ExitNodeMode.CUSTOM_SOCKS5 -> {
+                val singBoxBin = if (userConfig.exitNodeMode == ExitNodeMode.CUSTOM_SOCKS5) {
+                    null
                 } else {
-                    userConfig.customWgConfig
+                    BinaryManager.prepareSingBoxBinary(appContext)?.absolutePath
                 }
-                if (!targetWgCfg.isValid()) {
-                    throw IllegalStateException("Custom WireGuard config is incomplete or missing")
-                }
-                val wgPort = resolveNonConflictingExitPort(10805, excluded)
-                val singBoxBin = BinaryManager.prepareSingBoxBinary(appContext)
-                val forceV4Dns = userConfig.ipv6Leak ||
-                    userConfig.effectiveIpMode() == AetherIpMode.IPV4 ||
-                    targetWgCfg.addressV6.isBlank() ||
-                    targetWgCfg.allowedIpsV6.isBlank()
-                val tunnel = WireGuardExitTunnel(
-                    config = targetWgCfg,
-                    binaryPath = singBoxBin?.absolutePath,
+                Layer2ExitResolver.resolveOrStartExit(
+                    coordinator = proxyExitCoordinator,
+                    config = userConfig,
+                    primarySocksPort = layer1SocksPort,
+                    excludePorts = excluded,
+                    singBoxBinaryPath = singBoxBin,
                     workingDir = appContext.filesDir.absolutePath,
-                    primarySocksHost = "127.0.0.1",
-                    primarySocksPort = layer1SocksPort,
-                    localListenPort = wgPort,
-                    forceIpv4ExitDns = forceV4Dns,
-                    allowDirectWarpFallback = false
+                    forceRefresh = false,
+                    isCancelled = { activeAttemptId.get() != attemptId },
+                    logPrefix = "[Controller] Proxy-mode"
                 )
-                synchronized(proxyLock) {
-                    runCatching { wgExitTunnel?.stop() }
-                    wgExitTunnel = tunnel
-                }
-                val started = runCatching { tunnel.start() }.getOrDefault(false)
-                if (!started) {
-                    synchronized(proxyLock) {
-                        if (wgExitTunnel === tunnel) wgExitTunnel = null
-                    }
-                    throw IllegalStateException(tunnel.lastErrorMessage ?: "Layer-2 WireGuard handshake failed")
-                }
-                ActiveProxyProvider.customWgPort = wgPort
-                LogRepository.i("[Controller] Proxy-mode WireGuard exit ready on 127.0.0.1:$wgPort (Exit IP: ${tunnel.verifiedExitIp})")
-                "127.0.0.1" to wgPort
-            }
-            ExitNodeMode.FIREFOX_VPN -> {
-                val ffPort = resolveNonConflictingExitPort(userConfig.firefoxVpnPort, excluded)
-                val singBoxBin = BinaryManager.prepareSingBoxBinary(appContext)
-                val tunnel = FirefoxVpnExitTunnel(
-                    token = userConfig.firefoxVpnToken,
-                    country = userConfig.firefoxVpnCountry,
-                    binaryPath = singBoxBin?.absolutePath,
-                    workingDir = appContext.filesDir.absolutePath,
-                    primarySocksHost = "127.0.0.1",
-                    primarySocksPort = layer1SocksPort,
-                    localListenPort = ffPort
-                )
-                synchronized(proxyLock) {
-                    runCatching { firefoxVpnTunnel?.stop() }
-                    firefoxVpnTunnel = tunnel
-                }
-                val started = runCatching { tunnel.start() }.getOrDefault(false)
-                if (!started) {
-                    synchronized(proxyLock) {
-                        if (firefoxVpnTunnel === tunnel) firefoxVpnTunnel = null
-                    }
-                    throw IllegalStateException(tunnel.lastErrorMessage ?: "Firefox VPN handshake failed")
-                }
-                ActiveProxyProvider.firefoxVpnPort = ffPort
-                LogRepository.i("[Controller] Proxy-mode Firefox VPN exit ready on 127.0.0.1:$ffPort (Exit IP: ${tunnel.verifiedExitIp})")
-                "127.0.0.1" to ffPort
-            }
-            ExitNodeMode.CUSTOM_SOCKS5 -> {
-                if (userConfig.customSocks5Host.isBlank()) {
-                    throw IllegalStateException("Custom SOCKS5 host is blank")
-                }
-                val s5Port = resolveNonConflictingExitPort(10806, excluded)
-                val relay = CustomSocks5Relay(
-                    listenPort = s5Port,
-                    primarySocksHost = "127.0.0.1",
-                    primarySocksPort = layer1SocksPort,
-                    remoteHost = userConfig.customSocks5Host.trim(),
-                    remotePort = userConfig.customSocks5Port,
-                    username = userConfig.customSocks5Username,
-                    password = userConfig.customSocks5Password
-                )
-                synchronized(proxyLock) {
-                    runCatching { customSocksRelay?.stop() }
-                    customSocksRelay = relay
-                }
-                val started = runCatching { relay.start() }.getOrDefault(false)
-                if (!started) {
-                    synchronized(proxyLock) {
-                        if (customSocksRelay === relay) customSocksRelay = null
-                    }
-                    throw IllegalStateException("Custom SOCKS5 relay failed to bind 127.0.0.1:$s5Port")
-                }
-                ActiveProxyProvider.customSocks5Port = s5Port
-                LogRepository.i("[Controller] Proxy-mode Custom SOCKS5 exit ready on 127.0.0.1:$s5Port")
-                "127.0.0.1" to s5Port
             }
         }
     }
@@ -1563,7 +1534,7 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
         val needFrontend = needsUnifiedProxyFrontend(userCfg)
         if (needFrontend) {
             val (exitHost, exitPort) = withContext(Dispatchers.IO) {
-                startLayer2ForProxyMode(userCfg, layer1Socks, layer1Http)
+                startLayer2ForProxyMode(attemptId, userCfg, layer1Socks, layer1Http)
             }
             if (activeAttemptId.get() != attemptId) return
             withContext(Dispatchers.IO) {

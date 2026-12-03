@@ -85,13 +85,14 @@ interface TunBridgeControl {
 class SocksTunBridge(
     private val vpnService: VpnService,
     private val tunDescriptor: ParcelFileDescriptor,
-    @Volatile private var socksHost: String = "127.0.0.1",
-    @Volatile private var socksPort: Int = 2020,
+    socksHost: String = "127.0.0.1",
+    socksPort: Int = 2020,
     private val mtu: Int = 1280,
     private val blockedPackagesProvider: () -> Set<String>,
     private val routingEngine: RoutingEngine,
     private val onUpstreamUnhealthy: ((String) -> Unit)? = null
 ) : TunBridgeControl {
+    @Volatile private var upstreamTarget: Pair<String, Int> = socksHost to socksPort
     data class Stats(val txBytes: Long = 0, val rxBytes: Long = 0, val txDropped: Long = 0, val rxDropped: Long = 0, val tcpActive: Int = 0, val udpActive: Int = 0, val rejected: Long = 0)
 
     private enum class TcpState { SYN_RCVD, POLICY, CONNECTING, ESTABLISHED, CLOSING }
@@ -315,7 +316,8 @@ class SocksTunBridge(
     override fun start() {
         if (isRunning.getAndSet(true)) return
 
-        LogRepository.i("Initializing tunnel bridge (MTU=$mtu socks=$socksHost:$socksPort gate=${SocksGate.readiness.value})...")
+        val (uHost, uPort) = upstreamTarget
+        LogRepository.i("Initializing tunnel bridge (MTU=$mtu socks=$uHost:$uPort gate=${SocksGate.readiness.value})...")
 
         writeThread = Thread({
             val fos = FileOutputStream(tunDescriptor.fileDescriptor)
@@ -424,8 +426,8 @@ class SocksTunBridge(
     override fun getStats(): Stats = Stats(txBytes.get(), rxBytes.get(), tunDropCount.get(), sessDropCount.get(), tcpSessions.size, udpSessions.size, rejectedCount.get())
 
     override fun updateUpstream(host: String, port: Int) {
-        socksHost = host
-        socksPort = port
+        val next = host to port
+        upstreamTarget = next
         consecutiveUpstreamFailures.set(0)
         runCatching { dnsResolver.updateUpstream(host, port) }
         associatePool.onUpstreamChanged()
@@ -458,7 +460,10 @@ class SocksTunBridge(
             if (!tunOutputQueue.offer(data)) tunDropCount.incrementAndGet()
         }
     }
-    private fun isLoopbackUpstream(): Boolean = socksHost == "127.0.0.1" || socksHost.equals("localhost", ignoreCase = true) || socksHost == "::1"
+    private fun isLoopbackUpstream(): Boolean {
+        val host = upstreamTarget.first
+        return host == "127.0.0.1" || host.equals("localhost", ignoreCase = true) || host == "::1"
+    }
     private fun protectIfRemote(socket: Socket): Boolean = if (isLoopbackUpstream()) true else vpnService.protect(socket)
     private fun protectUdpIfRemote(socket: DatagramSocket): Boolean = if (isLoopbackUpstream()) true else vpnService.protect(socket)
     private fun gateReady(): Boolean = isRunning.get() || SocksGate.readiness.value == SocksReadiness.PROBED_OK
@@ -523,7 +528,8 @@ class SocksTunBridge(
         fun relayFor(): InetSocketAddress? {
             if (tracker.isInCooldown()) return null
             synchronized(lock) {
-                val key = "$socksHost:$socksPort"
+                val (uHost, uPort) = upstreamTarget
+                val key = "$uHost:$uPort"
                 val c = ctrl
                 val existing = tracker.currentRelay(key)
                 if (c != null && existing != null && !c.isClosed && c.isConnected && !c.isInputShutdown) {
@@ -541,7 +547,7 @@ class SocksTunBridge(
                 s.tcpNoDelay = true
                 s.keepAlive = true
                 try {
-                    s.connect(InetSocketAddress(socksHost, socksPort), connectTimeoutMs())
+                    s.connect(InetSocketAddress(uHost, uPort), connectTimeoutMs())
                     s.soTimeout = SOCKS_HANDSHAKE_SO_TIMEOUT_MS
                     val ins = s.getInputStream()
                     val out = s.getOutputStream()
@@ -561,7 +567,7 @@ class SocksTunBridge(
                         return null
                     }
                     s.soTimeout = 0
-                    val host = if (rep.address.isAnyLocalAddress) runCatching { InetAddress.getByName(socksHost) }.getOrNull() ?: rep.address else rep.address
+                    val host = if (rep.address.isAnyLocalAddress) runCatching { InetAddress.getByName(uHost) }.getOrNull() ?: rep.address else rep.address
                     val addr = InetSocketAddress(host, rep.port)
                     ctrl = s
                     val epoch = tracker.markEstablished(key, addr)
@@ -1394,13 +1400,14 @@ class SocksTunBridge(
                         sendRstOnce()
                         return
                     }
+                    val (uHost, uPort) = upstreamTarget
                     try {
-                        s.connect(InetSocketAddress(socksHost, socksPort), connectTimeoutMs())
+                        s.connect(InetSocketAddress(uHost, uPort), connectTimeoutMs())
                         s.soTimeout = SOCKS_HANDSHAKE_SO_TIMEOUT_MS
                     } catch (e: Exception) {
                         val gate = SocksGate.readiness.value
                         LogRepository.w("[TunBridge] upstream connect failed target=$targetIpStr:$serverPort gate=$gate err=${e.message}")
-                        recordUpstreamAttempt(false, "TCP upstream connect failed ($socksHost:$socksPort): ${e.message}")
+                        recordUpstreamAttempt(false, "TCP upstream connect failed ($uHost:$uPort): ${e.message}")
                         sendRstOnce()
                         return
                     }
@@ -1408,7 +1415,7 @@ class SocksTunBridge(
                     out = BufferedOutputStream(s.getOutputStream(), 131072)
                     if (!socksHandshake(ins, out)) {
                         LogRepository.w("[TunBridge] SOCKS5 handshake failed for target=$targetIpStr:$serverPort mtu=$mtu gate=${SocksGate.readiness.value}")
-                        recordUpstreamAttempt(false, "TCP SOCKS5 handshake failed ($socksHost:$socksPort)")
+                        recordUpstreamAttempt(false, "TCP SOCKS5 handshake failed ($uHost:$uPort)")
                         sendRstOnce()
                         return
                     }
@@ -1685,6 +1692,7 @@ class SocksTunBridge(
                         relayPort = sharedRelay.port
                         header = socksUdpHeader(targetDomain, serverIp, serverPort)
                     } else {
+                        val (uHost, uPort) = upstreamTarget
                         val ctrl = Socket()
                         ctrlSock = ctrl
                         if (!protectIfRemote(ctrl)) {
@@ -1692,11 +1700,11 @@ class SocksTunBridge(
                         }
                         ctrl.tcpNoDelay = true
                         try {
-                            ctrl.connect(InetSocketAddress(socksHost, socksPort), connectTimeoutMs())
+                            ctrl.connect(InetSocketAddress(uHost, uPort), connectTimeoutMs())
                             ctrl.soTimeout = SOCKS_HANDSHAKE_SO_TIMEOUT_MS
                         } catch (e: Exception) {
                             LogRepository.w("[TunBridge] UDP upstream connect failed target=$targetIpStr:$serverPort gate=${SocksGate.readiness.value} err=${e.message}")
-                            recordUpstreamAttempt(false, "UDP upstream connect failed ($socksHost:$socksPort): ${e.message}")
+                            recordUpstreamAttempt(false, "UDP upstream connect failed ($uHost:$uPort): ${e.message}")
                             close()
                             return
                         }
@@ -1704,7 +1712,7 @@ class SocksTunBridge(
                         val out = ctrl.getOutputStream()
                         if (!socksHandshake(ins, out)) {
                             LogRepository.w("[TunBridge] UDP: SOCKS5 handshake failed for target=$targetIpStr:$serverPort mtu=$mtu gate=${SocksGate.readiness.value}")
-                            recordUpstreamAttempt(false, "UDP SOCKS5 handshake failed ($socksHost:$socksPort)")
+                            recordUpstreamAttempt(false, "UDP SOCKS5 handshake failed ($uHost:$uPort)")
                             close()
                             return
                         }
@@ -1719,7 +1727,7 @@ class SocksTunBridge(
                         }
                         recordUpstreamAttempt(true, "")
                         ctrl.soTimeout = 0
-                        relayHost = if (relay.address.isAnyLocalAddress) InetAddress.getByName(socksHost) else relay.address
+                        relayHost = if (relay.address.isAnyLocalAddress) InetAddress.getByName(uHost) else relay.address
                         relayPort = relay.port
                         header = socksUdpHeader(targetDomain, serverIp, serverPort)
                     }

@@ -11,6 +11,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Login
+import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.OpenInBrowser
 import androidx.compose.material.icons.filled.Public
@@ -30,6 +31,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import io.github.immaghzbad.aetherst.shared.i18n.LocalAppStrings
 import io.github.immaghzbad.aetherst.shared.i18n.StringsFa
+import io.github.immaghzbad.aetherst.shared.net.FirefoxVpnAccountManager
 import io.github.immaghzbad.aetherst.shared.net.FirefoxVpnExitTunnel
 import io.github.immaghzbad.aetherst.shared.net.FxaVerificationRequiredException
 import io.github.immaghzbad.aetherst.shared.ui.theme.AppPalette
@@ -45,7 +47,8 @@ fun FirefoxVpnDialog(
     controlPlaneSocksHost: String = "127.0.0.1",
     controlPlaneSocksPort: Int = 2020,
     onSave: (account: String, token: String, country: String, port: Int) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    onSignOut: (() -> Unit)? = null
 ) {
     val strings = LocalAppStrings.current
     val isFa = strings is StringsFa
@@ -58,6 +61,7 @@ fun FirefoxVpnDialog(
     var port by remember { mutableStateOf(if (initialPort > 0) initialPort.toString() else "10810") }
 
     var showFirefoxWebView by remember { mutableStateOf(false) }
+    var showSignOutConfirm by remember { mutableStateOf(false) }
     var pendingSessionToken by remember { mutableStateOf<String?>(null) }
     var emailVerifyCode by remember { mutableStateOf("") }
 
@@ -153,6 +157,116 @@ fun FirefoxVpnDialog(
                 }
 
                 Spacer(modifier = Modifier.height(16.dp))
+
+                if (showSignOutConfirm) {
+                    AlertDialog(
+                        onDismissRequest = { showSignOutConfirm = false },
+                        containerColor = Color(0xFF151A24),
+                        titleContentColor = Color.White,
+                        textContentColor = AppPalette.textSecondary,
+                        title = {
+                            Text(
+                                text = if (isFa) "خروج و تغییر حساب فایرفاکس" else "Sign Out / Change Account",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 15.sp
+                            )
+                        },
+                        text = {
+                            Text(
+                                text = if (isFa) {
+                                    "ایمیل، توکن نشست فایرفاکس، کش سهمیه و نشست فعال خروجی فایرفاکس پاک می‌شوند تا با حساب جدید وارد شوید. تنظیمات کشور و پورت حفظ خواهند شد."
+                                } else {
+                                    "Stored Firefox credentials, cached quota, WebView cookies, and any active Firefox exit tunnel will be cleared so you can sign in to another account. Country and port settings are preserved."
+                                },
+                                fontSize = 12.sp,
+                                lineHeight = 17.sp
+                            )
+                        },
+                        confirmButton = {
+                            Button(
+                                onClick = {
+                                    showSignOutConfirm = false
+                                    showFirefoxWebView = false
+                                    val preservedCountry = country.trim().lowercase().ifBlank { "de" }
+                                    val preservedPort = port.toIntOrNull()?.takeIf { it in 1024..65535 } ?: 10810
+                                    if (onSignOut != null) {
+                                        onSignOut()
+                                    } else {
+                                        FirefoxVpnAccountManager.performSignOutCleanup()
+                                        onSave("", "", preservedCountry, preservedPort)
+                                    }
+                                    account = ""
+                                    password = ""
+                                    token = ""
+                                    pendingSessionToken = null
+                                    emailVerifyCode = ""
+                                    usageSnapshot = null
+                                    usageError = null
+                                    isErrorStatus = false
+                                    statusMessage = if (isFa) {
+                                        "از حساب فایرفاکس خارج شدید. اکنون می‌توانید با حساب جدید وارد شوید."
+                                    } else {
+                                        "Signed out of Firefox account. You can sign in with another account now."
+                                    }
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEF4444))
+                            ) {
+                                Text(if (isFa) "تایید خروج" else "Confirm Sign Out", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { showSignOutConfirm = false }) {
+                                Text(strings.CANCEL, color = AppPalette.textSecondary, fontSize = 12.sp)
+                            }
+                        }
+                    )
+                }
+
+                if (account.isNotBlank() || token.isNotBlank() || pendingSessionToken != null) {
+                    Card(
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = CardDefaults.cardColors(containerColor = Color(0xFF151A24))
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                Text(
+                                    text = if (isFa) "حساب فعلی" else "Current account",
+                                    color = AppPalette.textSecondary,
+                                    fontSize = 10.5.sp
+                                )
+                                Text(
+                                    text = account.ifBlank {
+                                        if (isFa) "نشست فایرفاکس ذخیره شده است" else "Stored Firefox session active"
+                                    },
+                                    color = Color.White,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = { showSignOutConfirm = true },
+                                enabled = !isSigningIn,
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFF87171))
+                            ) {
+                                Icon(Icons.AutoMirrored.Filled.Logout, null, modifier = Modifier.size(14.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = if (isFa) "خروج / تغییر حساب" else "Sign out / Switch",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                }
 
                 // Section 1: In-App WebView Sign-In (Recommended) + Direct Sign-In
                 Text(

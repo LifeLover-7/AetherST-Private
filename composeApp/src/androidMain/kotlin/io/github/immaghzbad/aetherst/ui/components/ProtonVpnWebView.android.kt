@@ -543,6 +543,48 @@ actual fun ProtonVpnWebView(
     }
 }
 
+@Volatile
+internal var pendingFirefoxWebViewSessionReset: Boolean = false
+
+fun clearAndroidFirefoxWebViewSession() {
+    pendingFirefoxWebViewSessionReset = true
+    val runCleanup = {
+        runCatching {
+            val cookieManager = CookieManager.getInstance()
+            val targetOrigins = listOf(
+                "https://accounts.firefox.com",
+                "https://api.accounts.firefox.com",
+                "https://oauth.accounts.firefox.com",
+                "https://vpn.mozilla.org",
+                "https://firefox.com",
+                "https://mozilla.org"
+            )
+            for (origin in targetOrigins) {
+                val rawCookies = cookieManager.getCookie(origin) ?: continue
+                rawCookies.split(";").forEach { entry ->
+                    val name = entry.substringBefore("=").trim()
+                    if (name.isNotEmpty()) {
+                        cookieManager.setCookie(origin, "$name=; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/")
+                        cookieManager.setCookie(origin, "$name=; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Domain=.firefox.com; Path=/")
+                        cookieManager.setCookie(origin, "$name=; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Domain=.mozilla.org; Path=/")
+                    }
+                }
+            }
+            cookieManager.flush()
+        }
+        runCatching {
+            val storage = WebStorage.getInstance()
+            storage.deleteOrigin("https://accounts.firefox.com")
+            storage.deleteOrigin("https://vpn.mozilla.org")
+        }
+    }
+    if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+        runCleanup()
+    } else {
+        android.os.Handler(android.os.Looper.getMainLooper()).post { runCleanup() }
+    }
+}
+
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 actual fun FirefoxVpnWebView(
@@ -901,6 +943,13 @@ actual fun FirefoxVpnWebView(
                                 webViewClient = object : WebViewClient() {
                                     override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                                         isLoading = true
+                                        if (pendingFirefoxWebViewSessionReset) {
+                                            pendingFirefoxWebViewSessionReset = false
+                                            view?.evaluateJavascript(
+                                                "try{localStorage.removeItem('__fxa_storage.accounts');localStorage.removeItem('__fxa_storage.currentAccountUid');sessionStorage.clear();}catch(e){}",
+                                                null
+                                            )
+                                        }
                                         view?.evaluateJavascript(fxaHookScript, null)
                                     }
 

@@ -27,6 +27,12 @@ object IpInfoRepository {
     private val _ipInfo = MutableStateFlow(IpInfo())
     val ipInfo: StateFlow<IpInfo> = _ipInfo.asStateFlow()
 
+    private val _tunnelExitIpInfo = MutableStateFlow(IpInfo())
+    val tunnelExitIpInfo: StateFlow<IpInfo> = _tunnelExitIpInfo.asStateFlow()
+
+    private val _directIpInfo = MutableStateFlow(IpInfo())
+    val directIpInfo: StateFlow<IpInfo> = _directIpInfo.asStateFlow()
+
     private val json = Json { ignoreUnknownKeys = true }
     private val jobMutex = kotlinx.coroutines.sync.Mutex()
     @Volatile private var activeFetchJob: kotlinx.coroutines.Job? = null
@@ -134,8 +140,10 @@ object IpInfoRepository {
                                 val rawResult = fetchParallelDirect(provider)
                                 val result = enrichCountryIfMissing(rawResult)
                                 if (result != null) {
-                                    _ipInfo.value = result
-                                    LogRepository.i("Direct IP: ${result.ip} (${result.country})", "IpWhois")
+                                    val cleanDirect = result.copy(isLoading = false, error = null)
+                                    _directIpInfo.value = cleanDirect
+                                    _ipInfo.value = cleanDirect
+                                    LogRepository.i("Direct IP: ${cleanDirect.ip} (${cleanDirect.country})", "IpWhois")
                                     return@withContext
                                 }
                             } else {
@@ -149,8 +157,10 @@ object IpInfoRepository {
                                     val rawResult = fetchParallelViaProxy(socksHost, socksPort, provider)
                                     val result = enrichCountryIfMissing(rawResult, socksHost, socksPort)
                                     if (result != null && result.ip.isNotEmpty()) {
-                                        _ipInfo.value = result.copy(isLoading = false, error = null)
-                                        LogRepository.i("Tunnel IP: ${result.ip} (${result.country}) [${result.countryCode}]", "IpWhois")
+                                        val cleanExit = result.copy(isLoading = false, error = null)
+                                        _tunnelExitIpInfo.value = cleanExit
+                                        _ipInfo.value = cleanExit
+                                        LogRepository.i("Tunnel IP: ${cleanExit.ip} (${cleanExit.country}) [${cleanExit.countryCode}]", "IpWhois")
                                         return@withContext
                                     }
                                     if (attempt < maxAttempts) {
@@ -854,7 +864,7 @@ object IpInfoRepository {
             java.util.Locale("", upperCountry).displayCountry.takeIf { it.isNotBlank() }
         }.getOrNull() ?: upperCountry
         val displayCountry = if (colo.isNotBlank()) "$countryName ($colo)" else countryName
-        _ipInfo.value = current.copy(
+        val updated = current.copy(
             ip = ip.trim(),
             country = displayCountry,
             countryCode = upperCountry,
@@ -862,6 +872,8 @@ object IpInfoRepository {
             isLoading = false,
             error = null
         )
+        _tunnelExitIpInfo.value = updated
+        _ipInfo.value = updated
         LogRepository.i("Instant exit location updated: ${ip.trim()} ($upperCountry - $displayCountry)", "IpWhois")
     }
 
@@ -870,6 +882,7 @@ object IpInfoRepository {
         activeFetchJob?.cancel()
         activeFetchJob = null
         activeFetchKey = null
+        _tunnelExitIpInfo.value = IpInfo()
         _ipInfo.value = IpInfo()
     }
 

@@ -779,6 +779,12 @@ private fun ConnectionPage(
                     )
                 )
             },
+            onSignOut = {
+                io.github.immaghzbad.aetherst.shared.net.FirefoxVpnAccountManager.performSignOutCleanup()
+                onUpdateConfig(
+                    io.github.immaghzbad.aetherst.shared.net.FirefoxVpnAccountManager.clearedConfig(config)
+                )
+            },
             onDismiss = { showFirefoxVpnDialog = false }
         )
     }

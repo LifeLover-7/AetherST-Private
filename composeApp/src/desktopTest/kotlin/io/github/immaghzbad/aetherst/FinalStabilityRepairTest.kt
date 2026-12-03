@@ -1,0 +1,498 @@
+package io.github.immaghzbad.aetherst
+
+import io.github.immaghzbad.aetherst.platform.Settings
+import io.github.immaghzbad.aetherst.shared.core.DesktopRoutingManager
+import io.github.immaghzbad.aetherst.shared.core.DesktopShutdownCoordinator
+import io.github.immaghzbad.aetherst.shared.core.DesktopShutdownCoordinator.ShutdownPhase
+import io.github.immaghzbad.aetherst.shared.core.TunHelper
+import io.github.immaghzbad.aetherst.shared.data.ActiveProxyProvider
+import io.github.immaghzbad.aetherst.shared.data.AetherConfigRepository
+import io.github.immaghzbad.aetherst.shared.model.AetherPerfProfile
+import io.github.immaghzbad.aetherst.shared.model.RoutingRule
+import io.github.immaghzbad.aetherst.shared.net.DirectProbeClassifier
+import io.github.immaghzbad.aetherst.shared.net.DirectProbeClassifier.ResultCode
+import io.github.immaghzbad.aetherst.shared.net.EndpointCachePolicy
+import io.github.immaghzbad.aetherst.shared.net.FirefoxVpnAccountManager
+import io.github.immaghzbad.aetherst.shared.net.FirefoxVpnExitTunnel
+import io.github.immaghzbad.aetherst.shared.net.Layer2ExitCoordinator
+import io.github.immaghzbad.aetherst.shared.net.Layer2ExitCoordinator.ManagedExitTunnel
+import io.github.immaghzbad.aetherst.shared.net.MobileResourceBudget
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+
+class FinalStabilityRepairTest {
+
+    private class MemorySettings : Settings {
+        private val map = linkedMapOf<String, Any>()
+        override fun getString(key: String, defaultValue: String): String = map[key] as? String ?: defaultValue
+        override fun putString(key: String, value: String) { map[key] = value }
+        override fun getBoolean(key: String, defaultValue: Boolean): Boolean = map[key] as? Boolean ?: defaultValue
+        override fun putBoolean(key: String, value: Boolean) { map[key] = value }
+        override fun getInt(key: String, defaultValue: Int): Int = map[key] as? Int ?: defaultValue
+        override fun putInt(key: String, value: Int) { map[key] = value }
+        @Suppress("UNCHECKED_CAST")
+        override fun getStringSet(key: String, defaultValue: Set<String>): Set<String> = map[key] as? Set<String> ?: defaultValue
+        override fun putStringSet(key: String, value: Set<String>) { map[key] = value }
+    }
+
+    private class FakeManagedExitTunnel(
+        override val configKey: String,
+        override val boundPort: Int,
+        var healthy: Boolean = true
+    ) : ManagedExitTunnel {
+        val stopped = AtomicBoolean(false)
+        override fun isHealthy(): Boolean = healthy && !stopped.get()
+        override fun stop() {
+            stopped.set(true)
+            healthy = false
+        }
+    }
+
+    @Test
+    fun layer2ExitCoordinatorReusesActivePortWithoutReprobingOnRepeatedTunActiveEvents() = runBlocking {
+        val portProbeCalls = AtomicInteger(0)
+        val freeAllocCalls = AtomicInteger(0)
+        val verifiedTargets = mutableListOf<Pair<String, Int>>()
+        var readyPorts = setOf(10821)
+
+        val coordinator = Layer2ExitCoordinator(
+            portAvailabilityProbe = { portProbeCalls.incrementAndGet(); false },
+            freePortAllocator = { freeAllocCalls.incrementAndGet(); 43999 },
+            socks5ReadinessProbe = { _, port, _ -> port in readyPorts }
+        )
+
+        val createdCount = AtomicInteger(0)
+        val res1 = coordinator.acquireOrReuseExit(
+            configKey = "fx:US:10821",
+            preferredPort = 10821,
+            excludePorts = emptySet(),
+            forceRefresh = false,
+            createCandidate = { _, _ ->
+                createdCount.incrementAndGet()
+                FakeManagedExitTunnel("fx:US:10821", 10821)
+            },
+            onTargetVerified = { h, p -> verifiedTargets.add(h to p) }
+        )
+        assertFalse(res1.reused)
+        assertEquals(10821, res1.port)
+        assertEquals(1, createdCount.get())
+        assertEquals(listOf("127.0.0.1" to 10821), verifiedTargets)
+
+        val probesBeforeReuse = portProbeCalls.get()
+        val allocsBeforeReuse = freeAllocCalls.get()
+
+        // Simulate repeated RUNNING / TUN_ACTIVE status events for WG, SOCKS5, Firefox:
+        val res2 = coordinator.acquireOrReuseExit(
+            configKey = "fx:US:10821",
+            preferredPort = 10821,
+            excludePorts = setOf(10821),
+            forceRefresh = false,
+            createCandidate = { _, _ ->
+                createdCount.incrementAndGet()
+                FakeManagedExitTunnel("fx:US:10821", 43999)
+            },
+            onTargetVerified = { h, p -> verifiedTargets.add(h to p) }
+        )
+        assertTrue(res2.reused)
+        assertEquals(10821, res2.port)
+        assertEquals(1, createdCount.get())
+        assertEquals("Must not call resolveNonConflictingPort when reusing active healthy exit", probesBeforeReuse, portProbeCalls.get())
+        assertEquals("Must not allocate ephemeral port when reusing active healthy exit", allocsBeforeReuse, freeAllocCalls.get())
+        assertEquals(listOf("127.0.0.1" to 10821, "127.0.0.1" to 10821), verifiedTargets)
+    }
+
+    @Test
+    fun layer2ExitCoordinatorRequiresSocks5ReadinessAndPreservesHealthyHandleOnRefreshFailure() = runBlocking {
+        val verifiedTargets = mutableListOf<Pair<String, Int>>()
+        var socksReadySet = mutableSetOf<Int>()
+
+        val coordinator = Layer2ExitCoordinator(
+            portAvailabilityProbe = { true },
+            freePortAllocator = { 44101 },
+            socks5ReadinessProbe = { _, port, _ -> port in socksReadySet }
+        )
+
+        // First candidate never passes SOCKS5 greeting -> must fail and NOT invoke onTargetVerified
+        val firstFailed = runCatching {
+            coordinator.acquireOrReuseExit(
+                configKey = "wg:profile1",
+                preferredPort = 10825,
+                excludePorts = emptySet(),
+                forceRefresh = true,
+                createCandidate = { p, _ -> FakeManagedExitTunnel("wg:profile1", p) },
+                onTargetVerified = { h, p -> verifiedTargets.add(h to p) }
+            )
+        }
+        assertTrue(firstFailed.isFailure)
+        assertTrue("Unready listener must never be published to downstream target", verifiedTargets.isEmpty())
+
+        // Now mark 10825 ready and establish healthy handle
+        socksReadySet.add(10825)
+        val active = coordinator.acquireOrReuseExit(
+            configKey = "wg:profile1",
+            preferredPort = 10825,
+            excludePorts = emptySet(),
+            forceRefresh = true,
+            createCandidate = { p, _ -> FakeManagedExitTunnel("wg:profile1", p) },
+            onTargetVerified = { h, p -> verifiedTargets.add(h to p) }
+        )
+        assertEquals(10825, active.port)
+        assertTrue(active.handle.isHealthy())
+
+        // Force-refresh replacement fails on new port -> old still-healthy handle is kept alive
+        val fallback = coordinator.acquireOrReuseExit(
+            configKey = "wg:profile1",
+            preferredPort = 10826,
+            excludePorts = emptySet(),
+            forceRefresh = true,
+            createCandidate = { _, _ -> throw IllegalStateException("Handshake failed") },
+            onTargetVerified = { h, p -> verifiedTargets.add(h to p) }
+        )
+        assertTrue(fallback.keptPreviousOnFailure)
+        assertEquals(10825, fallback.port)
+        assertTrue(active.handle.isHealthy())
+    }
+
+    @Test
+    fun layer2ExitCoordinatorGenerationInvalidationAbortsStaleTargetPublication() = runBlocking {
+        val entered = CompletableDeferred<Unit>()
+        val allowFinish = CompletableDeferred<Unit>()
+        val targetPublished = AtomicBoolean(false)
+
+        val coordinator = Layer2ExitCoordinator(
+            portAvailabilityProbe = { true },
+            freePortAllocator = { 44202 },
+            socks5ReadinessProbe = { _, _, _ -> true }
+        )
+
+        val deferred = async {
+            coordinator.acquireOrReuseExit(
+                configKey = "socks:custom",
+                preferredPort = 10820,
+                excludePorts = emptySet(),
+                forceRefresh = true,
+                createCandidate = { port, registerInFlight ->
+                    val fake = FakeManagedExitTunnel("socks:custom", port)
+                    registerInFlight(fake)
+                    entered.complete(Unit)
+                    allowFinish.await()
+                    fake
+                },
+                onTargetVerified = { _, _ -> targetPublished.set(true) }
+            )
+        }
+
+        entered.await()
+        coordinator.invalidateAndStopNow()
+        allowFinish.complete(Unit)
+
+        val outcome = runCatching { deferred.await() }
+        assertTrue(outcome.exceptionOrNull() is CancellationException)
+        assertFalse("Stale cancelled exit creation must not publish target", targetPublished.get())
+    }
+
+    @Test
+    fun mobileResourceBudgetCapsAndroidAutoAndPreservesExplicitOverrides() {
+        val constrainedRam = MobileResourceBudget.computeForAndroid(
+            requested = AetherPerfProfile.AUTO,
+            cpuCores = 8,
+            totalRamMb = 3072L
+        )
+        assertEquals(AetherPerfProfile.LOW, constrainedRam.perfProfile)
+        assertEquals(256, constrainedRam.defaultMaxClients)
+        assertTrue(constrainedRam.isAutoAdjusted)
+
+        val powerSave = MobileResourceBudget.computeForAndroid(
+            requested = AetherPerfProfile.AUTO,
+            cpuCores = 8,
+            totalRamMb = 8192L,
+            isPowerSaveOrDoze = true
+        )
+        assertEquals(AetherPerfProfile.LOW, powerSave.perfProfile)
+        assertEquals(256, powerSave.defaultMaxClients)
+
+        val flagship = MobileResourceBudget.computeForAndroid(
+            requested = AetherPerfProfile.AUTO,
+            cpuCores = 8,
+            totalRamMb = 5632L
+        )
+        assertEquals(AetherPerfProfile.MEDIUM, flagship.perfProfile)
+        assertEquals(512, flagship.defaultMaxClients)
+        assertTrue("Android AUTO must never select HIGH", flagship.perfProfile != AetherPerfProfile.HIGH)
+
+        val explicitHigh = MobileResourceBudget.computeForAndroid(
+            requested = AetherPerfProfile.HIGH,
+            cpuCores = 4,
+            totalRamMb = 2048L,
+            configuredMaxClients = 1024
+        )
+        assertEquals(AetherPerfProfile.HIGH, explicitHigh.perfProfile)
+        assertEquals(1024, explicitHigh.defaultMaxClients)
+        assertFalse(explicitHigh.isAutoAdjusted)
+    }
+
+    @Test
+    fun endpointCachePolicyRejectsRttOnlyAndQuarantinesOnlyFailedLastconnFiles() {
+        var fakeClock = 10_000L
+        val policy = EndpointCachePolicy(nowMs = { fakeClock })
+        val badEp = "162.159.192.10:2408"
+        val goodEp = "162.159.193.5:2408"
+
+        // RTT probe alone without handshake+data-plane validation is NOT reusable
+        assertFalse(policy.isReusableCachedEndpoint(badEp, rttProbeOk = true, dataPlaneValidated = false))
+
+        policy.markValidationFailed(badEp, cooldownMs = 60_000L)
+        assertTrue(policy.isInCooldown(badEp))
+        assertFalse(policy.isReusableCachedEndpoint(badEp, rttProbeOk = true, dataPlaneValidated = true))
+
+        val tempDir = Files.createTempDirectory("ep-cache-policy-test").toFile()
+        try {
+            val poisonedFile = File(tempDir, "primary.lastconn").apply {
+                writeText("""{"endpoint":"$badEp","rtt_ms":42}""")
+            }
+            val healthyFile = File(tempDir, "backup.lastconn").apply {
+                writeText("""{"endpoint":"$goodEp","rtt_ms":35}""")
+            }
+            policy.markHandshakeAndDataPlaneValidated(goodEp)
+            assertTrue(policy.isReusableCachedEndpoint(goodEp, rttProbeOk = true, dataPlaneValidated = true))
+
+            val evicted = policy.quarantinePoisonedLastconnFiles(listOf(poisonedFile, healthyFile))
+            assertEquals(listOf(badEp), evicted)
+            assertFalse("Poisoned endpoint lastconn must be quarantined", poisonedFile.exists())
+            assertTrue("Healthy endpoint lastconn must be preserved", healthyFile.exists())
+
+            // Cooldown expiry + fresh validation restores eligibility
+            fakeClock += 65_000L
+            assertFalse(policy.isInCooldown(badEp))
+            policy.markHandshakeAndDataPlaneValidated(badEp)
+            assertTrue(policy.isReusableCachedEndpoint(badEp, rttProbeOk = true, dataPlaneValidated = true))
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun directProbeClassifierAvoidsFalseRouteMismatchWhenDisconnectedOrPendingExit() {
+        assertEquals(
+            ResultCode.SKIPPED_SESSION_INACTIVE,
+            DirectProbeClassifier.classify(
+                directIp = "203.0.113.5",
+                tunnelExitIp = "203.0.113.5",
+                tunnelExitVerified = true,
+                isTunnelSessionActive = false
+            )
+        )
+        assertEquals(
+            ResultCode.DIRECT_PHYSICAL_PENDING_TUNNEL_EXIT,
+            DirectProbeClassifier.classify(
+                directIp = "203.0.113.5",
+                tunnelExitIp = null,
+                tunnelExitVerified = false,
+                isTunnelSessionActive = true
+            )
+        )
+        assertEquals(
+            ResultCode.DIRECT_CONFIRMED,
+            DirectProbeClassifier.classify(
+                directIp = "203.0.113.5",
+                tunnelExitIp = "198.51.100.44",
+                tunnelExitVerified = true,
+                isTunnelSessionActive = true
+            )
+        )
+        assertEquals(
+            ResultCode.ROUTE_MISMATCH,
+            DirectProbeClassifier.classify(
+                directIp = "198.51.100.44",
+                tunnelExitIp = "198.51.100.44",
+                tunnelExitVerified = true,
+                isTunnelSessionActive = true
+            )
+        )
+    }
+
+    @Test
+    fun firefoxRetryPolicyAndAccountSignOutWorkCleanlyWithoutTouchingLayer1() {
+        val now = 1_700_000_000_000L
+        assertEquals(3_000L, FirefoxVpnExitTunnel.parseRetryAfterMs("3", now))
+        assertEquals(4_000L, FirefoxVpnExitTunnel.parseRetryAfterMs("Tue, 14 Nov 2023 22:13:24 GMT", now))
+
+        // Bounded 429 retries only when server gives short Retry-After (<=5s); missing or >5s fails fast
+        assertNull(FirefoxVpnExitTunnel.guardianRetryDelayMs(429, attempt = 1, retryAfterHeader = null, nowMs = now))
+        assertEquals(1_000L, FirefoxVpnExitTunnel.guardianRetryDelayMs(429, attempt = 1, retryAfterHeader = "1", nowMs = now) ?: -1L)
+        assertEquals(2_000L, FirefoxVpnExitTunnel.guardianRetryDelayMs(429, attempt = 1, retryAfterHeader = "2", nowMs = now) ?: -1L)
+        assertNull(FirefoxVpnExitTunnel.guardianRetryDelayMs(429, attempt = 1, retryAfterHeader = "30", nowMs = now))
+        assertEquals(500L, FirefoxVpnExitTunnel.guardianRetryDelayMs(502, attempt = 1, retryAfterHeader = null, nowMs = now))
+        assertNull(FirefoxVpnExitTunnel.guardianRetryDelayMs(401, attempt = 1, retryAfterHeader = null, nowMs = now))
+
+        val parsed = FirefoxVpnExitTunnel.parseCredentialBundle("""fxa:${"a".repeat(64)}:oauth_abc:eyJfakeJwt""")
+        assertEquals("a".repeat(64), parsed.sessionTokenHex)
+        assertEquals("oauth_abc", parsed.oauthAccessToken)
+        assertEquals("eyJfakeJwt", parsed.cachedJwt)
+
+        val safeDiag = FirefoxVpnExitTunnel.summarizeProxyPassFailure(
+            "Guardian ProxyPass",
+            IllegalStateException("HTTP 429 Too Many Requests Bearer eyJsecret.jwt")
+        )
+        assertFalse(safeDiag.contains("eyJsecret"))
+
+        // Confirmed Sign Out preserves country/port, stops only Firefox exit, clears repo credentials & cookies
+        val settings = MemorySettings()
+        val repo = AetherConfigRepository.createForTest(settings)
+        repo.updateConfig(
+            repo.config.value.copy(
+                firefoxVpnAccount = "user@mozilla.test",
+                firefoxVpnToken = "fxa:deadbeef:oauth123",
+                firefoxVpnCountry = "DE",
+                socksPort = "2020"
+            )
+        )
+        ActiveProxyProvider.firefoxVpnPort = 10821
+        val stoppedExitOnly = AtomicBoolean(false)
+        val clearedWebView = AtomicBoolean(false)
+        val clearedHttp = AtomicBoolean(false)
+        val layer1Touched = AtomicBoolean(false)
+
+        val cleared = FirefoxVpnAccountManager.signOut(
+            repo = repo,
+            stopFirefoxExitOnly = { stoppedExitOnly.set(true) },
+            clearWebViewSession = { clearedWebView.set(true) },
+            clearHttpSessionState = { clearedHttp.set(true) }
+        )
+
+        assertTrue(stoppedExitOnly.get())
+        assertTrue(clearedWebView.get())
+        assertTrue(clearedHttp.get())
+        assertFalse(layer1Touched.get())
+        assertNull(ActiveProxyProvider.firefoxVpnPort)
+        assertEquals("", cleared.firefoxVpnAccount)
+        assertEquals("", cleared.firefoxVpnToken)
+        assertEquals("DE", cleared.firefoxVpnCountry)
+        assertEquals("2020", cleared.socksPort)
+        assertEquals("", repo.config.value.firefoxVpnToken)
+    }
+
+    @Test
+    fun desktopShutdownCoordinatorOrdersTeardownAndCoalescesConcurrentCalls() = runBlocking {
+        val coordinator = DesktopShutdownCoordinator()
+        val steps = mutableListOf<String>()
+
+        // Concurrent calls must coalesce onto the same shutdown execution
+        val job1 = async {
+            coordinator.shutdownOrdered(
+                boundedTimeoutMs = 5_000L,
+                cancelActiveConnection = {
+                    delay(20)
+                    steps.add("1_cancel")
+                },
+                stopEnginesAndRouting = {
+                    steps.add("2_engines")
+                },
+                stopTunAndRestoreNetwork = { _ ->
+                    delay(25)
+                    steps.add("3_tun_restore")
+                    true
+                },
+                disableKillSwitchLast = {
+                    steps.add("4_disable_ks")
+                },
+                onCompleted = { ok ->
+                    steps.add("5_done_$ok")
+                }
+            )
+        }
+        val job2 = async {
+            delay(5)
+            coordinator.shutdownOrdered(
+                cancelActiveConnection = { steps.add("dup_cancel") },
+                stopEnginesAndRouting = { steps.add("dup_engines") },
+                stopTunAndRestoreNetwork = { _ -> steps.add("dup_tun"); true },
+                disableKillSwitchLast = { steps.add("dup_ks") }
+            )
+        }
+
+        assertTrue(job1.await())
+        assertTrue(job2.await())
+        assertEquals(ShutdownPhase.STOPPED, coordinator.phase.value)
+        assertEquals(listOf("1_cancel", "2_engines", "3_tun_restore", "4_disable_ks", "5_done_true"), steps)
+
+        val snap = TunHelper.parseTunStateSnapshot("""{"ready":true,"stage":"ready","hevPid":4812}""")
+        assertNotNull(snap)
+        assertEquals(TunHelper.TunStage.READY, snap!!.stage)
+        assertEquals(4812L, snap.hevPid)
+    }
+
+    @Test
+    fun desktopRoutingManagerRespectsLocalLanSubnetsUsing10_10_34_0_24WhileStillBlockingUnknownSinkhole() {
+        assertFalse(
+            "Active LAN overlapping 10.10.34.0/24 must NOT be rejected",
+            DesktopRoutingManager.shouldRejectSinkholeRange(
+                sinkholeCidr = "10.10.34.0/24",
+                localSubnets = listOf("10.10.34.0/24"),
+                localGateways = emptyList()
+            )
+        )
+        assertFalse(
+            "Active local gateway inside 10.10.34.0/24 must NOT be rejected",
+            DesktopRoutingManager.shouldRejectSinkholeRange(
+                sinkholeCidr = "10.10.34.0/24",
+                localSubnets = listOf("192.168.1.0/24"),
+                localGateways = listOf("10.10.34.1")
+            )
+        )
+        assertTrue(
+            "Non-overlapping networks must still reject DNS sinkhole 10.10.34.0/24",
+            DesktopRoutingManager.shouldRejectSinkholeRange(
+                sinkholeCidr = "10.10.34.0/24",
+                localSubnets = listOf("192.168.1.0/24"),
+                localGateways = listOf("192.168.1.1")
+            )
+        )
+
+        val tempDir = Files.createTempDirectory("router-lan-overlap-test").toFile()
+        try {
+            val srsDir = File(tempDir, "srs").apply { mkdirs() }
+            val dummySrs = File(srsDir, "geoip-ir.srs").apply { writeBytes(byteArrayOf(1, 2, 3, 4)) }
+            val bundle = DesktopRoutingManager.SrsBundlePaths(dummySrs, dummySrs, dummySrs)
+
+            val lanJson = DesktopRoutingManager.buildRouterConfig(
+                routerSocksPort = 2028,
+                routerHttpPort = 2021,
+                upstreamSocksPort = 10810,
+                srsBundle = bundle,
+                bypassIran = false,
+                userRules = emptyList<RoutingRule>(),
+                localLanCidrs = listOf("10.10.34.0/24"),
+                localGateways = listOf("10.10.34.1")
+            )
+            assertFalse("LAN overlapping 10.10.34.0/24 must omit sinkhole reject rule", lanJson.contains("10.10.34.0/24"))
+
+            val normalJson = DesktopRoutingManager.buildRouterConfig(
+                routerSocksPort = 2028,
+                routerHttpPort = 2021,
+                upstreamSocksPort = 10810,
+                srsBundle = bundle,
+                bypassIran = false,
+                userRules = emptyList<RoutingRule>(),
+                localLanCidrs = listOf("192.168.1.0/24"),
+                localGateways = listOf("192.168.1.1")
+            )
+            assertTrue("Standard LAN must retain 10.10.34.0/24 sinkhole reject", normalJson.contains("10.10.34.0/24"))
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+}

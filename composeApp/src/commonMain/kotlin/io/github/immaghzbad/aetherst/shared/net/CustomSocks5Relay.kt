@@ -317,5 +317,12 @@ class CustomSocks5Relay(
     }
 
     fun isRunning(): Boolean = isRunning.get()
+
+    fun isHealthy(): Boolean {
+        if (!isRunning.get()) return false
+        val sock = serverSocket ?: return false
+        if (sock.isClosed || !sock.isBound) return false
+        return acceptThread?.isAlive == true
+    }
 }
 

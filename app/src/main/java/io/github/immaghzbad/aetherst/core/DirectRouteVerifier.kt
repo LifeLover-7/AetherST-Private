@@ -3,6 +3,8 @@ package io.github.immaghzbad.aetherst.core
 import android.net.Network
 import io.github.immaghzbad.aetherst.shared.data.IpInfoRepository
 import io.github.immaghzbad.aetherst.shared.data.LogRepository
+import io.github.immaghzbad.aetherst.shared.model.ConnectionStatus
+import io.github.immaghzbad.aetherst.shared.net.DirectProbeClassifier
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -58,22 +60,40 @@ object DirectRouteVerifier {
                     return@launch
                 }
 
-                var tunnel = IpInfoRepository.ipInfo.value
+                fun isTunnelSessionActive(): Boolean {
+                    val st = ConnectionController.status.value
+                    return st == ConnectionStatus.RUNNING ||
+                        st == ConnectionStatus.TUN_ACTIVE ||
+                        st == ConnectionStatus.VALIDATING ||
+                        st == ConnectionStatus.SOCKS_READY
+                }
+
+                var tunnel = IpInfoRepository.tunnelExitIpInfo.value
                 repeat(10) {
-                    if (tunnel.ip.isNotEmpty()) return@repeat
+                    if (!isTunnelSessionActive() || tunnel.ip.isNotEmpty()) return@repeat
                     delay(500.milliseconds)
-                    tunnel = IpInfoRepository.ipInfo.value
+                    tunnel = IpInfoRepository.tunnelExitIpInfo.value
                 }
-                val tunnelIp = tunnel.ip.ifEmpty { "unknown" }
-                val result = when {
-                    tunnel.ip.isEmpty() -> "DIRECT_API_CONFIRMED"
-                    direct.ip != tunnel.ip -> "DIRECT_CONFIRMED"
-                    else -> "ROUTE_MISMATCH"
+                val classification = DirectProbeClassifier.classify(
+                    directIp = direct.ip,
+                    tunnelExitIp = tunnel.ip,
+                    tunnelExitVerified = tunnel.ip.isNotEmpty(),
+                    isTunnelSessionActive = isTunnelSessionActive()
+                )
+                if (classification == DirectProbeClassifier.ResultCode.SKIPPED_SESSION_INACTIVE) {
+                    return@launch
                 }
+                val result = when (classification) {
+                    DirectProbeClassifier.ResultCode.DIRECT_PHYSICAL_PENDING_TUNNEL_EXIT -> "DIRECT_PHYSICAL_CONFIRMED"
+                    DirectProbeClassifier.ResultCode.DIRECT_CONFIRMED -> "DIRECT_CONFIRMED"
+                    DirectProbeClassifier.ResultCode.ROUTE_MISMATCH -> "ROUTE_MISMATCH"
+                    DirectProbeClassifier.ResultCode.SKIPPED_SESSION_INACTIVE -> return@launch
+                }
+                val tunnelIp = tunnel.ip.ifEmpty { "pending" }
                 val location = listOf(direct.city, direct.country).filter { it.isNotEmpty() }.joinToString(", ").ifEmpty { "Unknown" }
                 val isp = direct.isp.ifEmpty { "Unknown" }
                 LogRepository.i(
-                    "[DirectVerify] $result domain=$normalizedDomain network=$networkType directIp=${direct.ip} location=$location countryCode=${direct.countryCode.ifEmpty { "--" }} isp=$isp tunnelIp=$tunnelIp tunnelCountry=${tunnel.country.ifEmpty { "Unknown" }}",
+                    "[DirectVerify] $result domain=$normalizedDomain network=$networkType directIp=${direct.ip} location=$location countryCode=${direct.countryCode.ifEmpty { "--" }} isp=$isp tunnelIp=$tunnelIp tunnelCountry=${tunnel.country.ifEmpty { "Pending" }}",
                     "DirectVerify"
                 )
             } catch (exception: Exception) {

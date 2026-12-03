@@ -94,6 +94,8 @@ actual object ConnectionController {
         private var statusJob: Job? = null
         private var watchdogJob: Job? = null
         private var reconnectJob: Job? = null
+        private val shutdownCoordinator = DesktopShutdownCoordinator()
+        val shutdownPhase: StateFlow<DesktopShutdownCoordinator.ShutdownPhase> get() = shutdownCoordinator.phase
         private val activeAttemptId = java.util.concurrent.atomic.AtomicLong(0L)
 
         private fun ensureAttemptActive(attemptId: Long) {
@@ -103,6 +105,12 @@ actual object ConnectionController {
         }
 
         init {
+            Bridge.stopFirefoxVpnExitOnly = {
+                runCatching { firefoxVpnTunnel?.stop() }
+                firefoxVpnTunnel = null
+                ActiveProxyProvider.firefoxVpnPort = null
+                LogRepository.i("[FirefoxVpn] Stopped Desktop Firefox exit tunnel after sign-out (Layer-1 kept intact)", "FirefoxVpn")
+            }
             scope.launch {
                 Bridge.statusOverride.collect { s ->
                     if (s != null) {
@@ -130,6 +138,7 @@ actual object ConnectionController {
                     ) return@withLock
 
                     isUserInitiatedStop = false
+                    shutdownCoordinator.markActiveSessionRunning()
                     _lastError.value = null
                     val attemptId = activeAttemptId.incrementAndGet()
                     watchdogJob?.cancel()
@@ -1575,54 +1584,96 @@ actual object ConnectionController {
             }
         }
 
-        fun stopBlocking(timeoutMs: Long = 5000L) {
-            runBlocking {
-                withTimeoutOrNull(timeoutMs) {
-                    actionMutex.withLock {
-                        isUserInitiatedStop = true
-                        activeAttemptId.incrementAndGet()
-                        watchdogJob?.cancel()
-                        watchdogJob = null
-                        reconnectJob?.cancel()
-                        reconnectJob = null
-                        _status.value = ConnectionStatus.STOPPED
-                        _isWaitingForCode.value = false
-                        stopTimer()
-                        connectJob?.cancelAndJoin()
-                        connectJob = null
-                        doStop(clearKillSwitch = true)
-                    }
-                } ?: run {
-                    isUserInitiatedStop = true
-                    doStop(clearKillSwitch = true)
-                }
+        /**
+         * Blocking shutdown wrapper intended ONLY for JVM shutdown hooks and non-UI CLI cleanup
+         * (`UninstallCleanup`). UI/Swing/Compose callers MUST use [stop] or [stopAsync].
+         */
+        fun stopBlocking(timeoutMs: Long = 8000L) {
+            runBlocking(Dispatchers.IO) {
+                stopAndAwait(clearKillSwitch = true, timeoutMs = timeoutMs)
             }
         }
 
         fun stop() {
             scope.launch {
-                actionMutex.withLock {
-                    isUserInitiatedStop = true
-                    activeAttemptId.incrementAndGet()
-                    watchdogJob?.cancel()
-                    watchdogJob = null
-                    reconnectJob?.cancel()
-                    reconnectJob = null
-
-                    if (_status.value == ConnectionStatus.STOPPED && connectJob?.isActive != true && !DesktopKillSwitch.isActive()) {
-                        return@withLock
-                    }
-                    _status.value = ConnectionStatus.STOPPED
-                    _isWaitingForCode.value = false
-                    stopTimer()
-                    connectJob?.cancelAndJoin()
-                    connectJob = null
-                    doStop(clearKillSwitch = true)
-                }
+                stopAndAwait(clearKillSwitch = true, timeoutMs = 8000L)
             }
         }
 
-        private fun doStop(clearKillSwitch: Boolean = false) {
+        fun stopAsync(
+            timeoutMs: Long = 9000L,
+            onComplete: (Boolean) -> Unit
+        ) {
+            scope.launch {
+                val ok = runCatching { stopAndAwait(clearKillSwitch = true, timeoutMs = timeoutMs) }.getOrDefault(false)
+                onComplete(ok)
+            }
+        }
+
+        fun restartAsync(caller: String = "restart", reason: String = "requested") {
+            scope.launch {
+                stopAndAwait(clearKillSwitch = false, timeoutMs = 6000L)
+                LogRepository.i("[Controller] Restarting after ordered stop (caller=$caller, reason=$reason)")
+                start()
+            }
+        }
+
+        suspend fun stopAndAwait(
+            clearKillSwitch: Boolean = true,
+            timeoutMs: Long = 9000L
+        ): Boolean = withContext(Dispatchers.IO) {
+            actionMutex.withLock {
+                isUserInitiatedStop = true
+                activeAttemptId.incrementAndGet()
+                val alreadyIdle = _status.value == ConnectionStatus.STOPPED &&
+                    connectJob?.isActive != true &&
+                    !TunHelper.isActive() &&
+                    !DesktopKillSwitch.isActive()
+                if (alreadyIdle) {
+                    return@withLock true
+                }
+                _status.value = ConnectionStatus.STOPPING
+                _isWaitingForCode.value = false
+                stopTimer()
+
+                shutdownCoordinator.shutdownOrdered(
+                    boundedTimeoutMs = timeoutMs,
+                    cancelActiveConnection = {
+                        watchdogJob?.cancel()
+                        watchdogJob = null
+                        reconnectJob?.cancel()
+                        reconnectJob = null
+                        statusJob?.cancel()
+                        statusJob = null
+                        connectJob?.cancelAndJoin()
+                        connectJob = null
+                    },
+                    stopEnginesAndRouting = {
+                        stopEnginesAndRoutingInternal()
+                    },
+                    stopTunAndRestoreNetwork = { tunBudgetMs ->
+                        tunnelModeStarted = false
+                        TunHelper.stop(waitMs = tunBudgetMs)
+                    },
+                    disableKillSwitchLast = {
+                        val strictActive = runCatching {
+                            AetherConfigRepository.getInstance(getSettings(context)).config.value.let { it.killSwitch && it.strictKillSwitch }
+                        }.getOrDefault(false)
+                        if (clearKillSwitch || isUserInitiatedStop || !strictActive) {
+                            runCatching {
+                                val dataDir = File(getSystemUtils(context).getFilesDir())
+                                DesktopKillSwitch.disable(dataDir)
+                            }
+                        }
+                    },
+                    onCompleted = {
+                        _status.value = ConnectionStatus.STOPPED
+                    }
+                )
+            }
+        }
+
+        private fun stopEnginesAndRoutingInternal() {
             LogRepository.i("[Controller] Stopping all Aether/Sing-box components")
             watchdogJob?.cancel()
             watchdogJob = null
@@ -1645,11 +1696,16 @@ actual object ConnectionController {
             ActiveProxyProvider.psiphonProxyUrl = null
             ActiveProxyProvider.customWgPort = null
             ActiveProxyProvider.firefoxVpnPort = null
+            ActiveProxyProvider.customSocks5Port = null
             isPsiphonActive = false
 
             try { getSystemUtils(context).clearSystemProxy() } catch (_: Throwable) {}
+        }
+
+        private fun doStop(clearKillSwitch: Boolean = false) {
+            stopEnginesAndRoutingInternal()
             tunnelModeStarted = false
-            try { TunHelper.stop() } catch (_: Throwable) {}
+            try { TunHelper.stop(waitMs = 6000L) } catch (_: Throwable) {}
 
             val strictActive = runCatching {
                 AetherConfigRepository.getInstance(getSettings(context)).config.value.let { it.killSwitch && it.strictKillSwitch }

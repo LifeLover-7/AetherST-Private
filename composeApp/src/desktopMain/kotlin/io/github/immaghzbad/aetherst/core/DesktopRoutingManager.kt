@@ -56,7 +56,9 @@ object DesktopRoutingManager {
         val interfaceAlias: String = "",
         val gateway: String = "",
         val primaryDns: String = "",
-        val hasIpv6DefaultRoute: Boolean = false
+        val hasIpv6DefaultRoute: Boolean = false,
+        val localSubnets: List<String> = emptyList(),
+        val localGateways: List<String> = emptyList()
     )
 
     data class SrsBundlePaths(
@@ -132,34 +134,140 @@ object DesktopRoutingManager {
         return true
     }
 
+    internal fun parseIpv4Cidr(cidr: String): Pair<Long, Int>? {
+        val raw = cidr.trim()
+        val slash = raw.indexOf('/')
+        val ipStr = if (slash >= 0) raw.substring(0, slash).trim() else raw
+        val prefix = if (slash >= 0) raw.substring(slash + 1).trim().toIntOrNull() ?: return null else 32
+        if (prefix !in 0..32) return null
+        val parts = ipStr.split('.')
+        if (parts.size != 4) return null
+        var value = 0L
+        for (part in parts) {
+            val octet = part.toIntOrNull() ?: return null
+            if (octet !in 0..255) return null
+            value = (value shl 8) or octet.toLong()
+        }
+        val mask = if (prefix == 0) 0L else (-1L shl (32 - prefix)) and 0xFFFFFFFFL
+        return (value and mask) to prefix
+    }
+
+    internal fun cidrOverlaps(cidrA: String, cidrB: String): Boolean {
+        val (netA, pA) = parseIpv4Cidr(cidrA) ?: return false
+        val (netB, pB) = parseIpv4Cidr(cidrB) ?: return false
+        val minPrefix = minOf(pA, pB)
+        val mask = if (minPrefix == 0) 0L else (-1L shl (32 - minPrefix)) and 0xFFFFFFFFL
+        return (netA and mask) == (netB and mask)
+    }
+
+    internal fun isIpInCidr(ip: String, cidr: String): Boolean {
+        val cleanIp = ip.trim().substringBefore('/')
+        if (!isValidIpv4(cleanIp)) return false
+        return cidrOverlaps("$cleanIp/32", cidr)
+    }
+
+    internal fun shouldRejectSinkholeRange(
+        sinkholeCidr: String,
+        localSubnets: List<String>,
+        localGateways: List<String>
+    ): Boolean {
+        val normalizedLocal = localSubnets.filter { it.isNotBlank() }
+        val normalizedGws = localGateways.filter { isValidIpv4(it) }
+        if (normalizedLocal.any { cidrOverlaps(sinkholeCidr, it) }) return false
+        if (normalizedGws.any { isIpInCidr(it, sinkholeCidr) }) return false
+        return true
+    }
+
+    internal fun detectLocalIpv4SubnetsFromJvm(): List<String> {
+        return runCatching {
+            val cidrs = LinkedHashSet<String>()
+            val ifaces = java.net.NetworkInterface.getNetworkInterfaces() ?: return emptyList()
+            while (ifaces.hasMoreElements()) {
+                val ni = ifaces.nextElement()
+                val name = ni.name.orEmpty()
+                val disp = ni.displayName.orEmpty()
+                if (!runCatching { ni.isUp }.getOrDefault(false)) continue
+                if (runCatching { ni.isLoopback }.getOrDefault(false)) continue
+                if (name.equals(TunHelper.TUN_NAME, ignoreCase = true) ||
+                    disp.contains("Wintun", ignoreCase = true) ||
+                    disp.contains("Loopback", ignoreCase = true)
+                ) {
+                    continue
+                }
+                for (ifAddr in ni.interfaceAddresses) {
+                    val v4 = ifAddr.address as? java.net.Inet4Address ?: continue
+                    val prefix = ifAddr.networkPrefixLength.toInt().coerceIn(0, 32)
+                    val host = v4.hostAddress ?: continue
+                    if (host.startsWith("127.") || host.startsWith("198.18.")) continue
+                    val parsed = parseIpv4Cidr("$host/$prefix") ?: continue
+                    val net = parsed.first
+                    val netStr = "${(net ushr 24) and 255}.${(net ushr 16) and 255}.${(net ushr 8) and 255}.${net and 255}/$prefix"
+                    cidrs.add(netStr)
+                }
+            }
+            cidrs.toList()
+        }.getOrDefault(emptyList())
+    }
+
     internal fun parsePhysicalInterfaceLines(lines: List<String>): PhysicalInterfaceInfo {
-        val parsed = lines.asSequence()
+        val subnets = LinkedHashSet<String>()
+        val gateways = LinkedHashSet<String>()
+        var chosen: PhysicalInterfaceInfo? = null
+        lines.asSequence()
             .map { it.trim() }
             .filter { it.isNotEmpty() && !it.startsWith("+") && !it.contains("Write-Output") }
-            .mapNotNull { line ->
-                val parts = line.split("|", limit = 4)
-                if (parts.size < 4) return@mapNotNull null
-                val alias = parts[0].trim()
-                val gw = parts[1].trim()
-                val dnsRaw = parts[2].trim()
-                val has6 = parts[3].trim() == "1"
-                if (!isSaneInterfaceAlias(alias)) return@mapNotNull null
-                if (gw.isNotEmpty() && !isValidIpv4(gw)) return@mapNotNull null
-                val validDns = if (isValidIpv4(dnsRaw)) dnsRaw else ""
-                PhysicalInterfaceInfo(
-                    interfaceAlias = alias,
-                    gateway = gw,
-                    primaryDns = validDns,
-                    hasIpv6DefaultRoute = has6
-                )
+            .forEach { line ->
+                when {
+                    line.startsWith("SUBNET|") -> {
+                        val rawCidr = line.removePrefix("SUBNET|").trim()
+                        val parsed = parseIpv4Cidr(rawCidr)
+                        if (parsed != null) {
+                            val net = parsed.first
+                            val p = parsed.second
+                            val norm = "${(net ushr 24) and 255}.${(net ushr 16) and 255}.${(net ushr 8) and 255}.${net and 255}/$p"
+                            if (!norm.startsWith("127.") && !norm.startsWith("198.18.")) {
+                                subnets.add(norm)
+                            }
+                        }
+                    }
+                    line.startsWith("GW|") -> {
+                        val gw = line.removePrefix("GW|").trim()
+                        if (isValidIpv4(gw) && gw != "0.0.0.0" && !gw.startsWith("127.")) {
+                            gateways.add(gw)
+                        }
+                    }
+                    chosen == null -> {
+                        val parts = line.split("|", limit = 4)
+                        if (parts.size >= 4) {
+                            val alias = parts[0].trim()
+                            val gw = parts[1].trim()
+                            val dnsRaw = parts[2].trim()
+                            val has6 = parts[3].trim() == "1"
+                            if (isSaneInterfaceAlias(alias) && (gw.isEmpty() || isValidIpv4(gw))) {
+                                if (isValidIpv4(gw) && gw != "0.0.0.0") gateways.add(gw)
+                                val validDns = if (isValidIpv4(dnsRaw)) dnsRaw else ""
+                                chosen = PhysicalInterfaceInfo(
+                                    interfaceAlias = alias,
+                                    gateway = gw,
+                                    primaryDns = validDns,
+                                    hasIpv6DefaultRoute = has6
+                                )
+                            }
+                        }
+                    }
+                }
             }
-            .firstOrNull()
-        return parsed ?: PhysicalInterfaceInfo()
+        subnets.addAll(detectLocalIpv4SubnetsFromJvm())
+        return (chosen ?: PhysicalInterfaceInfo()).copy(
+            localSubnets = subnets.toList(),
+            localGateways = gateways.toList()
+        )
     }
 
     fun detectPhysicalInterface(): PhysicalInterfaceInfo {
+        val jvmSubnets = detectLocalIpv4SubnetsFromJvm()
         if (!System.getProperty("os.name").orEmpty().lowercase().contains("win")) {
-            return PhysicalInterfaceInfo()
+            return PhysicalInterfaceInfo(localSubnets = jvmSubnets)
         }
         return runCatching {
             // Pure in-process .NET NetworkInterface query (<100ms, never invokes CIM Get-NetRoute which
@@ -168,6 +276,8 @@ object DesktopRoutingManager {
                 ${'$'}best = ${'$'}null
                 ${'$'}bestMetric = [int]::MaxValue
                 ${'$'}has6 = '0'
+                ${'$'}subnets = New-Object 'System.Collections.Generic.HashSet[string]'
+                ${'$'}gateways = New-Object 'System.Collections.Generic.HashSet[string]'
                 try {
                   ${'$'}nis = [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()
                   foreach (${'$'}ni in ${'$'}nis) {
@@ -175,6 +285,13 @@ object DesktopRoutingManager {
                     if (${'$'}ni.NetworkInterfaceType -eq [System.Net.NetworkInformation.NetworkInterfaceType]::Loopback) { continue }
                     if (${'$'}ni.Name -eq 'AetherST' -or ${'$'}ni.Name -like '*Loopback*' -or ${'$'}ni.Description -like '*Loopback*') { continue }
                     ${'$'}ipProps = ${'$'}ni.GetIPProperties()
+                    foreach (${'$'}u4 in ${'$'}ipProps.UnicastAddresses) {
+                      if (${'$'}u4.Address.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
+                        ${'$'}ip4 = ${'$'}u4.Address.ToString()
+                        ${'$'}plen = [int]${'$'}u4.PrefixLength
+                        if (${'$'}ip4 -and ${'$'}plen -ge 0 -and ${'$'}plen -le 32) { [void]${'$'}subnets.Add("${'$'}ip4/${'$'}plen") }
+                      }
+                    }
                     foreach (${'$'}g6 in ${'$'}ipProps.GatewayAddresses) {
                       if (${'$'}g6.Address.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6) {
                         ${'$'}g6s = ${'$'}g6.Address.ToString()
@@ -185,7 +302,10 @@ object DesktopRoutingManager {
                     foreach (${'$'}g4 in ${'$'}ipProps.GatewayAddresses) {
                       if (${'$'}g4.Address.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
                         ${'$'}g4s = ${'$'}g4.Address.ToString()
-                        if (${'$'}g4s -and ${'$'}g4s -ne '0.0.0.0') { ${'$'}gw4 = ${'$'}g4s; break }
+                        if (${'$'}g4s -and ${'$'}g4s -ne '0.0.0.0') {
+                          [void]${'$'}gateways.Add(${'$'}g4s)
+                          if (-not ${'$'}gw4) { ${'$'}gw4 = ${'$'}g4s }
+                        }
                       }
                     }
                     if (-not ${'$'}gw4) { continue }
@@ -213,6 +333,8 @@ object DesktopRoutingManager {
                 if (${'$'}best) {
                   Write-Output "${'$'}best|${'$'}has6"
                 }
+                foreach (${'$'}s in ${'$'}subnets) { Write-Output "SUBNET|${'$'}s" }
+                foreach (${'$'}g in ${'$'}gateways) { Write-Output "GW|${'$'}g" }
                 exit 0
             """.trimIndent()
             val encoded = java.util.Base64.getEncoder().encodeToString(ps.toByteArray(Charsets.UTF_16LE))
@@ -224,15 +346,15 @@ object DesktopRoutingManager {
                 .start()
             if (!proc.waitFor(6, TimeUnit.SECONDS)) {
                 proc.destroyForcibly()
-                return@runCatching PhysicalInterfaceInfo()
+                return@runCatching PhysicalInterfaceInfo(localSubnets = jvmSubnets)
             }
             val lines = proc.inputStream.bufferedReader().use { it.readLines() }
             if (proc.exitValue() != 0) {
                 LogRepository.w("[$TAG] detectPhysicalInterface PS exited ${proc.exitValue()}: ${lines.take(3).joinToString(" ")}", TAG)
-                return@runCatching PhysicalInterfaceInfo()
+                return@runCatching PhysicalInterfaceInfo(localSubnets = jvmSubnets)
             }
             parsePhysicalInterfaceLines(lines)
-        }.getOrDefault(PhysicalInterfaceInfo())
+        }.getOrDefault(PhysicalInterfaceInfo(localSubnets = jvmSubnets))
     }
 
     fun resolveSrsBundle(dataDir: File): SrsBundlePaths {
@@ -376,7 +498,9 @@ object DesktopRoutingManager {
                     directDnsServer = physicalInfo.primaryDns.takeIf { it.isNotBlank() && config.connectionMode == ConnectionMode.TUNNEL },
                     rejectQuicUdp443 = shouldRejectQuicUdp443(config),
                     rejectAllNonDnsUdp = tcpOnlyUpstream,
-                    listenAddress = routerListenAddr
+                    listenAddress = routerListenAddr,
+                    localLanCidrs = physicalInfo.localSubnets,
+                    localGateways = physicalInfo.localGateways
                 )
                 cfgFile.writeText(configJson, Charsets.UTF_8)
 
@@ -689,7 +813,9 @@ object DesktopRoutingManager {
         directDnsServer: String? = null,
         rejectQuicUdp443: Boolean = false,
         rejectAllNonDnsUdp: Boolean = false,
-        listenAddress: String = "127.0.0.1"
+        listenAddress: String = "127.0.0.1",
+        localLanCidrs: List<String> = emptyList(),
+        localGateways: List<String> = emptyList()
     ): String {
         val blockRules = userRules.filter { it.mode == RoutingMode.BLOCK }
         val tunnelRules = userRules.filter { it.mode == RoutingMode.TUNNEL }
@@ -837,14 +963,16 @@ object DesktopRoutingManager {
                     put("outbound", "direct-wan")
                 })
             }
-            // Reject known ISP DNS-poison sinkhole ranges inside 10.0.0.0/8 before ip_is_private;
-            // otherwise they hit unbound direct-lan -> Wintun AetherST -> AetherST_CoreBypass WSAEACCES.
-            add(buildJsonObject {
-                put("ip_cidr", buildJsonArray {
-                    add(JsonPrimitive("10.10.34.0/24"))
+            // Only reject ISP DNS-poison sinkhole 10.10.34.0/24 when it does NOT overlap any active
+            // local LAN subnet/gateway/route; otherwise legitimate LAN hosts stay directly reachable.
+            if (shouldRejectSinkholeRange("10.10.34.0/24", localLanCidrs, localGateways)) {
+                add(buildJsonObject {
+                    put("ip_cidr", buildJsonArray {
+                        add(JsonPrimitive("10.10.34.0/24"))
+                    })
+                    put("action", "reject")
                 })
-                put("action", "reject")
-            })
+            }
             // Built-in private, loopback, CGNAT, and IPv6 link-local / ULA space always direct
             add(buildJsonObject {
                 put("ip_is_private", true)

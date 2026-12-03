@@ -12,17 +12,18 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 class LocalDnsResolver(
     private val vpnService: VpnService,
-    @Volatile private var socksHost: String,
-    @Volatile private var socksPort: Int
+    socksHost: String,
+    socksPort: Int
 ) {
+    @Volatile private var upstreamTarget: Pair<String, Int> = socksHost to socksPort
     private val dnsCache = DnsQueryCache()
     private val closed = AtomicBoolean(false)
 
     fun updateUpstream(host: String, port: Int) {
-        val changed = socksHost != host || socksPort != port
-        socksHost = host
-        socksPort = port
-        if (changed) {
+        val next = host to port
+        val prev = upstreamTarget
+        upstreamTarget = next
+        if (prev != next) {
             dnsCache.clear()
         }
     }
@@ -75,11 +76,12 @@ class LocalDnsResolver(
     private fun resolveViaSocks(query: ByteArray, serverIp: String): ByteArray? {
         if (closed.get()) return null
         val address = runCatching { InetAddress.getByName(serverIp) }.getOrNull() ?: return null
+        val (currentHost, currentPort) = upstreamTarget
         val socket = Socket()
         runCatching { vpnService.protect(socket) }
         return try {
             socket.tcpNoDelay = true
-            socket.connect(InetSocketAddress(socksHost, socksPort), 2500)
+            socket.connect(InetSocketAddress(currentHost, currentPort), 2500)
             socket.soTimeout = 3000
             val ins = socket.getInputStream()
             val out = socket.getOutputStream()

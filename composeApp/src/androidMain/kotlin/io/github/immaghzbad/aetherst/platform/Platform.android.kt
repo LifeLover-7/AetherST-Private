@@ -184,8 +184,8 @@ class AndroidSystemUtils(private val context: Context) : SystemUtils {
         } else {
             @Suppress("DEPRECATION") pm.getPackageInfo(context.packageName, 0)
         }
-        info.versionName ?: "2.5.4"
-    } catch (_: Exception) { "2.5.4" }
+        info.versionName ?: "2.5.5"
+    } catch (_: Exception) { "2.5.5" }
     override fun getAppVersionCode(): Int = try {
         val pm = context.packageManager
         val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -198,7 +198,7 @@ class AndroidSystemUtils(private val context: Context) : SystemUtils {
         } else {
             @Suppress("DEPRECATION") info.versionCode
         }
-    } catch (_: Exception) { 40 }
+    } catch (_: Exception) { 41 }
     override fun exitApp() { Process.killProcess(Process.myPid()) }
 
     override fun readLastCrashLog(): String? {
@@ -365,7 +365,14 @@ class AndroidSystemUtils(private val context: Context) : SystemUtils {
     }
 }
 
-actual fun getVpnController(context: PlatformContext): VpnController = AndroidVpnController(context.context)
+actual fun getVpnController(context: PlatformContext): VpnController {
+    if (Bridge.clearFirefoxWebViewSession == null) {
+        Bridge.clearFirefoxWebViewSession = {
+            io.github.immaghzbad.aetherst.shared.ui.components.clearAndroidFirefoxWebViewSession()
+        }
+    }
+    return AndroidVpnController(context.context)
+}
 actual fun getTrafficProvider(context: PlatformContext): TrafficProvider = AndroidTrafficProvider()
 actual fun getAppInfoProvider(context: PlatformContext): AppInfoProvider = AndroidAppInfoProvider(context.context)
 actual fun getSystemUtils(context: PlatformContext): SystemUtils = AndroidSystemUtils(context.context)

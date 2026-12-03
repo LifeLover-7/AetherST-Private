@@ -32,4 +32,6 @@ object Bridge : BridgeContract {
     var saveFile: ((fileName: String, content: String, onResult: (Boolean) -> Unit) -> Unit)? = null
     var getTunPerUidTraffic: (() -> Map<Int, Pair<Long, Long>>)? = null
     var dropTunUidConnections: ((Int) -> Int)? = null
+    @Volatile var stopFirefoxVpnExitOnly: (() -> Unit)? = null
+    @Volatile var clearFirefoxWebViewSession: (() -> Unit)? = null
 }

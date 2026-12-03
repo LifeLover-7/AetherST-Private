@@ -41,6 +41,8 @@ private val MimOuterRegex = Regex("""selected\s+MASQUE\s+gateway\s+(\S+)""", Reg
 private val MimReadyRegex = Regex("""masque-in-masque\s+ready:?\s*(\S+)\s*\(outer\)\s+and\s+(\S+)\s*\(inner\)""", RegexOption.IGNORE_CASE)
 private val ExitDetailRegex = Regex("""(?i)\b(?:gool|warp-in-warp|masque-in-masque|masque|wireguard|wg|mim)\s+exit:\s*([0-9a-fA-F.:]+),\s*([A-Za-z]{2})(?:\s+via\s+([A-Za-z0-9]+))?""")
 private val SelectedWgEndpointRegex = Regex("""(?i)(?:selected|endpoint|gateway|validating|establishing|peer|using|candidate\s+ok)[^\n]*?\b((?:162\.159|188\.114|198\.41|172\.64)\.\d{1,3}\.\d{1,3}:\d{2,5})\b""")
+private val ActiveCandidateEndpointRegex = Regex("""(?i)(?:selected\s+wireguard\s+endpoint|using\s+cloudflare\s+edge|verifying\s+cached\s+wireguard\s+endpoint|retrying\s+last\s+known-good\s+wireguard\s+endpoint|validating\s+wireguard\s+tunnel\s+with)\s+(\d{1,3}(?:\.\d{1,3}){3}:\d{2,5}|\[[0-9a-fA-F:]+]:\d{2,5})""")
+private val FailedEndpointInLineRegex = Regex("""(?i)\b(\d{1,3}(?:\.\d{1,3}){3}:\d{2,5}|\[[0-9a-fA-F:]+]:\d{2,5})\b""")
 
 class AetherProcessRunner(private val context: Context) {
 
@@ -54,6 +56,9 @@ class AetherProcessRunner(private val context: Context) {
     private var dataPlaneOk = false
     private var lastBindAddress: String = "127.0.0.1:2020"
     private val isReconnecting = AtomicBoolean(false)
+    private val endpointCachePolicy = io.github.immaghzbad.aetherst.shared.net.EndpointCachePolicy()
+    @Volatile private var currentCandidateEndpoint: String? = null
+    @Volatile private var activeCooldownSecs: Int = 300
 
     private val _connectionStatus = MutableStateFlow(ConnectionStatus.STOPPED)
     val connectionStatus: StateFlow<ConnectionStatus> = _connectionStatus.asStateFlow()
@@ -96,7 +101,7 @@ class AetherProcessRunner(private val context: Context) {
                         updateState(ConnectionStatus.RECONNECTING, attemptId)
                         delay(waitTime.milliseconds)
                     } else {
-                        LogRepository.i("=== AetherST Engine v2.5.4 (libaether + HEV 2.20.0-snap + Sing-box 1.14.7) ===")
+                        LogRepository.i("=== AetherST Engine v2.5.5 (libaether + HEV 2.20.0-snap + Sing-box 1.14.7) ===")
                         LogRepository.i("Starting Layer-1 Aether anti-DPI core...")
                         runCatching {
                             val staleSingBoxCfg = java.io.File(context.filesDir, "config.json")
@@ -134,10 +139,20 @@ class AetherProcessRunner(private val context: Context) {
         var proc: Process? = null
         try {
             dataPlaneOk = false
+            currentCandidateEndpoint = null
+            activeCooldownSecs = config.wgEndpointCooldownSecs.coerceAtLeast(60)
             val binaryFile = BinaryManager.prepareBinary(context)
             if (currentAttemptId.get() != attemptId) return@coroutineScope true
 
             cleanupCustomWireGuardArtifacts(config, context.filesDir)
+            val quarantined = evictCooldownLastconn()
+            if (quarantined.isNotEmpty()) {
+                LogRepository.w(
+                    "[EndpointCache] Quarantined unhealthy cached endpoint(s) ${quarantined.joinToString()}; forcing clean single rescan",
+                    "EndpointCache"
+                )
+            }
+            val allowQuickReconnect = config.quickReconnect && quarantined.isEmpty()
 
             val effectiveNoise = if ((config.protocol == AetherProtocol.GOOL || config.exitNodeMode == ExitNodeMode.CUSTOM_WG) && config.noise == AetherNoise.OFF) {
                 AetherNoise.BALANCED.rawValue
@@ -238,7 +253,11 @@ class AetherProcessRunner(private val context: Context) {
                 commandList.add("--exit-loc")
                 commandList.add("!IR")
             }
-            if (config.quickReconnect) commandList.add("--quick-reconnect") else commandList.add("--no-quick-reconnect")
+            if (allowQuickReconnect) commandList.add("--quick-reconnect") else commandList.add("--no-quick-reconnect")
+            if (config.perfProfile != AetherPerfProfile.AUTO) {
+                commandList.add("--perf")
+                commandList.add(config.perfProfile.rawValue)
+            }
 
             val wiwOuter = if (config.protocol == AetherProtocol.GOOL) config.wiwOuter.trim().ifEmpty { config.peer.trim() } else ""
             val wiwInner = if (config.protocol == AetherProtocol.GOOL) config.wiwInner.trim().ifEmpty { config.wgPeer.trim() } else ""
@@ -456,7 +475,7 @@ class AetherProcessRunner(private val context: Context) {
                 env["AETHER_EXIT_LOC"] = "!IR"
             }
 
-            env["AETHER_QUICK_RECONNECT"] = if (config.quickReconnect) "1" else "0"
+            env["AETHER_QUICK_RECONNECT"] = if (allowQuickReconnect) "1" else "0"
 
             when (config.protocol) {
                 AetherProtocol.GOOL -> {
@@ -660,6 +679,20 @@ class AetherProcessRunner(private val context: Context) {
                 runCatching { java.io.File(context.filesDir, "aether-active-endpoint.txt").writeText(ep) }
             }
         }
+        ActiveCandidateEndpointRegex.find(line)?.groupValues?.getOrNull(1)?.let { ep ->
+            currentCandidateEndpoint = ep.trim()
+        }
+        if (lower.contains("tunnel failed validation") ||
+            lower.contains("no longer responds") ||
+            lower.contains("wireguard handshake failed") ||
+            lower.contains("all gateways failed")
+        ) {
+            val failedEp = FailedEndpointInLineRegex.find(line)?.groupValues?.getOrNull(1) ?: currentCandidateEndpoint
+            if (!failedEp.isNullOrBlank()) {
+                endpointCachePolicy.markValidationFailed(failedEp, activeCooldownSecs * 1000L)
+                evictCooldownLastconn()
+            }
+        }
 
         ExitDetailRegex.find(line)?.let { match ->
             val ip = match.groupValues.getOrNull(1)?.trim() ?: ""
@@ -844,8 +877,22 @@ class AetherProcessRunner(private val context: Context) {
 
     private fun updateState(state: ConnectionStatus, attemptId: Long = currentAttemptId.get()) {
         if (currentAttemptId.get() == attemptId) {
+            if (state == ConnectionStatus.DATAPLANE_VALIDATED) {
+                currentCandidateEndpoint?.let { ep ->
+                    endpointCachePolicy.markHandshakeAndDataPlaneValidated(ep)
+                }
+            }
             _connectionStatus.value = state
         }
+    }
+
+    fun evictCooldownLastconn(): List<String> {
+        val lastconns = runCatching {
+            context.filesDir.listFiles()?.filter {
+                it.name.startsWith("aether") && it.name.contains("lastconn")
+            }.orEmpty()
+        }.getOrDefault(emptyList())
+        return endpointCachePolicy.quarantinePoisonedLastconnFiles(lastconns)
     }
 
     private fun writeRoutingFile(config: AetherConfig): java.io.File? {
