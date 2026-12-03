@@ -14,6 +14,7 @@ import io.github.immaghzbad.aetherst.shared.net.DirectProbeClassifier.ResultCode
 import io.github.immaghzbad.aetherst.shared.net.EndpointCachePolicy
 import io.github.immaghzbad.aetherst.shared.net.FirefoxVpnAccountManager
 import io.github.immaghzbad.aetherst.shared.net.FirefoxVpnExitTunnel
+import io.github.immaghzbad.aetherst.shared.net.FirefoxH2SessionLifecycle
 import io.github.immaghzbad.aetherst.shared.net.Layer2ExitCoordinator
 import io.github.immaghzbad.aetherst.shared.net.Layer2ExitCoordinator.ManagedExitTunnel
 import io.github.immaghzbad.aetherst.shared.net.MobileResourceBudget
@@ -383,6 +384,32 @@ class FinalStabilityRepairTest {
         assertEquals("DE", cleared.firefoxVpnCountry)
         assertEquals("2020", cleared.socksPort)
         assertEquals("", repo.config.value.firefoxVpnToken)
+    }
+
+    @Test
+    fun firefoxH2SessionIsRetiredAfterGoAwaySoItCannotAcceptNewStreams() {
+        val lifecycle = FirefoxH2SessionLifecycle()
+        assertTrue(lifecycle.canOpenStreams())
+        assertTrue(lifecycle.retireOnGoAway())
+        assertFalse(lifecycle.canOpenStreams())
+        assertFalse("A second GOAWAY retirement is idempotent", lifecycle.retireOnGoAway())
+        assertFalse(lifecycle.canOpenStreams())
+    }
+
+    @Test
+    fun desktopShutdownKeepsKillSwitchActiveWhenTunCleanupCannotBeVerified() = runBlocking {
+        val coordinator = DesktopShutdownCoordinator()
+        var killSwitchDisabled = false
+        val ok = coordinator.shutdownOrdered(
+            boundedTimeoutMs = 5_000L,
+            cancelActiveConnection = {},
+            stopEnginesAndRouting = {},
+            stopTunAndRestoreNetwork = { false },
+            disableKillSwitchLast = { killSwitchDisabled = true }
+        )
+        assertFalse(ok)
+        assertFalse("Kill Switch must remain active if Wintun routes/DNS were not restored", killSwitchDisabled)
+        assertEquals(ShutdownPhase.ERROR, coordinator.phase.value)
     }
 
     @Test
