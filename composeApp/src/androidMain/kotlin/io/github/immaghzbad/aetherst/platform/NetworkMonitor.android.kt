@@ -60,6 +60,7 @@ class AndroidNetworkMonitor(private val platformContext: PlatformContext) : Netw
         val uid: Int,
         val label: String,
         val packageName: String?,
+        val packageNames: Set<String>,
         val isSystemApp: Boolean
     )
 
@@ -246,10 +247,16 @@ class AndroidNetworkMonitor(private val platformContext: PlatformContext) : Netw
             val label = runCatching { pm.getApplicationLabel(primary).toString() }.getOrDefault(primary.packageName)
             val finalLabel = if (group.size > 1) "$label (+${group.size - 1} shared UID)" else label
             val isSys = (primary.flags and ApplicationInfo.FLAG_SYSTEM) != 0 && primary.packageName != ctx.packageName
-            map[uid] = AppUidMeta(uid = uid, label = finalLabel, packageName = primary.packageName, isSystemApp = isSys)
+            map[uid] = AppUidMeta(
+                uid = uid,
+                label = finalLabel,
+                packageName = primary.packageName,
+                packageNames = group.map { it.packageName }.toSet(),
+                isSystemApp = isSys
+            )
         }
-        map.putIfAbsent(1000, AppUidMeta(1000, "Android System (UID 1000)", "android", true))
-        map.putIfAbsent(0, AppUidMeta(0, "Root / Kernel (UID 0)", null, true))
+        map.putIfAbsent(1000, AppUidMeta(1000, "Android System (UID 1000)", "android", setOf("android"), true))
+        map.putIfAbsent(0, AppUidMeta(0, "Root / Kernel (UID 0)", null, emptySet(), true))
         cachedUidInfo = map
     }
 
@@ -278,11 +285,7 @@ class AndroidNetworkMonitor(private val platformContext: PlatformContext) : Netw
             val tunPair = tunPerUid[uid]
             val nsPair = periodStatsByUid[uid]
             val isOwnVpn = uid == ownUid
-            val packagesForUid = runCatching {
-                ctx.packageManager.getPackagesForUid(uid)?.toSet().orEmpty()
-            }.getOrDefault(emptySet()).ifEmpty {
-                setOfNotNull(meta?.packageName)
-            }
+            val packagesForUid = meta?.packageNames.orEmpty()
             val expectedToUseTunnel = when {
                 isOwnVpn -> true
                 packagesForUid.isEmpty() -> false
