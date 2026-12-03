@@ -292,15 +292,15 @@ class DesktopSystemUtils : SystemUtils {
         return try {
             val props = java.util.Properties()
             val stream = this::class.java.classLoader.getResourceAsStream("app.properties")
-            if (stream != null) { stream.use { props.load(it) }; props.getProperty("app.version", "2.5.5") } else "2.5.5"
-        } catch (_: Exception) { "2.5.5" }
+            if (stream != null) { stream.use { props.load(it) }; props.getProperty("app.version", "2.5.6") } else "2.5.6"
+        } catch (_: Exception) { "2.5.6" }
     }
     override fun getAppVersionCode(): Int {
         return try {
             val props = java.util.Properties()
             val stream = this::class.java.classLoader.getResourceAsStream("app.properties")
-            if (stream != null) { stream.use { props.load(it) }; props.getProperty("app.version_code", props.getProperty("app.versionCode", "41")).toIntOrNull() ?: 41 } else 41
-        } catch (_: Exception) { 40 }
+            if (stream != null) { stream.use { props.load(it) }; props.getProperty("app.version_code", props.getProperty("app.versionCode", "42")).toIntOrNull() ?: 42 } else 41
+        } catch (_: Exception) { 42 }
     }
     override fun exitApp() {
         try {

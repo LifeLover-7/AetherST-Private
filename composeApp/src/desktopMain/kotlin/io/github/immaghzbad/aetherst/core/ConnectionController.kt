@@ -599,7 +599,7 @@ actual object ConnectionController {
             val (e2eOk, tunDataplaneOk) = coroutineScope {
                 val e2eDef = async { verifyEndToEndConnectivity("127.0.0.1", configuredUserSocks, timeoutMs = 6000L) }
                 val tunDef = async {
-                    if (isTunnelMode) verifyTunDataplaneConnectivity(timeoutMs = 2400L) else true
+                    if (isTunnelMode) verifyTunDataplaneConnectivity(timeoutMs = 3000L) else true
                 }
                 e2eDef.await() to tunDef.await()
             }
@@ -1343,36 +1343,50 @@ actual object ConnectionController {
         }
 
         private suspend fun verifyTunDataplaneConnectivity(timeoutMs: Long): Boolean = withContext(Dispatchers.IO) {
-            // Keep this a bounded readiness probe: two independent endpoints, one attempt
-            // each, with short connect/read budgets so validation cannot add another long
-            // timeout chain to an already slow Windows TUN startup.
+            // Test real OS-routed traffic with Proxy.NO_PROXY. Windows routes/DNS can
+            // need a short convergence interval after the helper reports READY.
+            // A successful probe remains mandatory before RUNNING is published.
             val targets = listOf(
                 "https://www.gstatic.com/generate_204",
                 "https://cp.cloudflare.com/generate_204"
             )
-            for (target in targets) {
-                val passed = runCatching {
-                    val connection = (URL(target).openConnection(Proxy.NO_PROXY) as HttpURLConnection)
-                    try {
-                        connection.requestMethod = "GET"
-                        connection.connectTimeout = timeoutMs.toInt().coerceIn(1200, 2500)
-                        connection.readTimeout = timeoutMs.toInt().coerceIn(1200, 2500)
-                        connection.instanceFollowRedirects = false
-                        connection.useCaches = false
-                        connection.setRequestProperty("Cache-Control", "no-cache")
-                        connection.setRequestProperty("Connection", "close")
-                        val code = connection.responseCode
-                        code in 200..299
-                    } finally {
-                        connection.disconnect()
+            val requestTimeoutMs = timeoutMs.toInt().coerceIn(2_400, 3_500)
+            var lastFailure = "no HTTP response"
+            for (attempt in 1..3) {
+                for (target in targets) {
+                    val passed = runCatching {
+                        val connection = (URL(target).openConnection(Proxy.NO_PROXY) as HttpURLConnection)
+                        try {
+                            connection.requestMethod = "GET"
+                            connection.connectTimeout = requestTimeoutMs
+                            connection.readTimeout = requestTimeoutMs
+                            connection.instanceFollowRedirects = false
+                            connection.useCaches = false
+                            connection.setRequestProperty("Cache-Control", "no-cache")
+                            connection.setRequestProperty("Connection", "close")
+                            val code = connection.responseCode
+                            if (code in 200..299) true else {
+                                lastFailure = "HTTP $code from $target"
+                                false
+                            }
+                        } finally {
+                            connection.disconnect()
+                        }
+                    }.getOrElse { error ->
+                        lastFailure = "${error.javaClass.simpleName}: ${error.message.orEmpty().take(100)}"
+                        false
                     }
-                }.getOrDefault(false)
-                if (passed) {
-                    LogRepository.i("[Tun] Direct no-proxy OS traffic probe passed ($target)", "Tun")
-                    return@withContext true
+                    if (passed) {
+                        LogRepository.i("[Tun] Direct no-proxy OS traffic probe passed ($target, attempt=$attempt)", "Tun")
+                        return@withContext true
+                    }
+                }
+                if (attempt < 3) {
+                    LogRepository.w("[Tun] Direct no-proxy probe round $attempt failed ($lastFailure); retrying after route/DNS convergence", "Tun")
+                    delay(450L * attempt)
                 }
             }
-            LogRepository.e("[Tun] Direct no-proxy OS traffic probe failed on all fallback targets", "Tun")
+            LogRepository.e("[Tun] Direct no-proxy OS traffic probe failed after 3 bounded rounds: $lastFailure", "Tun")
             false
         }
 

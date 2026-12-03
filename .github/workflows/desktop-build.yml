@@ -53,51 +53,9 @@ jobs:
         run: |
           ./gradlew :composeApp:desktopTest -PskipAndroid=true --no-daemon --no-configuration-cache --console=plain
 
-      - name: Install and Verify Official UPX v5.3.1
-        shell: pwsh
-        run: |
-          $upxUrl = "https://github.com/upx/upx/releases/download/v5.3.1/upx-5.3.1-win64.zip"
-          $expectedSha = "9ff51d1646153b33e8c595b02a4f042fe76be6e7f0abcb752918373ac1f9af04"
-          $toolsDir = Join-Path $env:RUNNER_TEMP "upx-tools"
-          New-Item -ItemType Directory -Path $toolsDir -Force | Out-Null
-          $zipPath = Join-Path $toolsDir "upx-5.3.1-win64.zip"
-          Invoke-WebRequest -Uri $upxUrl -OutFile $zipPath -UseBasicParsing
-          $actualSha = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($actualSha -ne $expectedSha) {
-            throw "UPX v5.3.1 SHA-256 mismatch: expected=$expectedSha actual=$actualSha"
-          }
-          Expand-Archive -Path $zipPath -DestinationPath $toolsDir -Force
-          $upxExe = Get-ChildItem -Path $toolsDir -Filter "upx.exe" -Recurse | Select-Object -First 1
-          if (-not $upxExe) { throw "upx.exe missing from archive" }
-          "UPX_EXE=$($upxExe.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "UPX_REQUIRE=true" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          Write-Output "Verified UPX at $($upxExe.FullName) (SHA-256=$actualSha)"
-
       - name: Build EXE and MSI
         run: |
           ./gradlew :composeApp:packageReleaseDistributionForCurrentOS -PskipAndroid=true --no-daemon --no-configuration-cache --console=plain
-
-      - name: Verify UPX-packed Staged Desktop Runtimes
-        shell: pwsh
-        run: |
-          $stagedBin = "composeApp/build/desktopAppResources/windows/bin"
-          foreach ($name in @("sing-box.exe", "aether.exe", "hev-socks5-tunnel.exe", "cloak.exe")) {
-            $p = Join-Path $stagedBin $name
-            if (!(Test-Path $p)) { throw "Staged packed binary missing: $p" }
-            & $env:UPX_EXE -t $p
-            if ($LASTEXITCODE -ne 0) { throw "UPX integrity test failed for $p" }
-          }
-          $sbOut = (& (Join-Path $stagedBin "sing-box.exe") version 2>&1 | Out-String)
-          if ($LASTEXITCODE -ne 0 -or $sbOut -notmatch "sing-box version 1\.14\.7") { throw "Packed sing-box runtime check failed ($LASTEXITCODE): $sbOut" }
-          $aeOut = (& (Join-Path $stagedBin "aether.exe") --version 2>&1 | Out-String)
-          if ($LASTEXITCODE -ne 0 -or $aeOut -notmatch "2\.4\.0") { throw "Packed aether runtime check failed ($LASTEXITCODE): $aeOut" }
-          $hvOut = (& (Join-Path $stagedBin "hev-socks5-tunnel.exe") --version 2>&1 | Out-String)
-          # Upstream hev-socks5-tunnel --version prints the banner to stderr/stdout and returns -1.
-          $global:LASTEXITCODE = 0
-          if ($hvOut -notmatch "Version:\s+2\.20\.0\s+607882e") { throw "Packed hev-socks5-tunnel runtime check failed: $hvOut" }
-          Write-Output "All UPX-packed staged binaries verified intact and runnable."
-          Get-ChildItem $stagedBin | Select-Object Name, Length | Format-Table -AutoSize
-          exit 0
 
       - name: Verify HEV snapshot, Sing-box, Psiphon, and Aether Windows runtimes
         shell: pwsh
@@ -131,7 +89,7 @@ jobs:
       - name: Upload EXE Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: AetherST-Tunnel-2.5.5-Windows-EXE
+          name: AetherST-Tunnel-2.5.6-Windows-EXE
           path: composeApp/build/compose/binaries/main-release/exe/*.exe
           if-no-files-found: error
           retention-days: 14
@@ -139,7 +97,7 @@ jobs:
       - name: Upload MSI Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: AetherST-Tunnel-2.5.5-Windows-MSI
+          name: AetherST-Tunnel-2.5.6-Windows-MSI
           path: composeApp/build/compose/binaries/main-release/msi/*.msi
           if-no-files-found: error
           retention-days: 14
