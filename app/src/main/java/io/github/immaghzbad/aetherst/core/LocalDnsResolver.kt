@@ -273,6 +273,30 @@ class LocalDnsResolver(
         return null
     }
 
+    /** Reads and validates the complete SOCKS5 CONNECT reply (RFC 1928). */
+    private fun readSocksReply(input: InputStream): Boolean {
+        val header = ByteArray(4)
+        if (!readExact(input, header)) return false
+        if (header[0] != 5.toByte() || header[1] != 0.toByte() || header[2] != 0.toByte()) {
+            return false
+        }
+
+        val addressLength = when (header[3].toInt() and 0xFF) {
+            1 -> 4 // IPv4
+            3 -> {
+                val length = ByteArray(1)
+                if (!readExact(input, length)) return false
+                length[0].toInt() and 0xFF
+            }
+            4 -> 16 // IPv6
+            else -> return false
+        }
+        if (addressLength == 0 || !readExact(input, ByteArray(addressLength))) return false
+
+        // The bound address is followed by a two-byte network-order port.
+        return readExact(input, ByteArray(2))
+    }
+
     private fun readExact(ins: InputStream, buffer: ByteArray): Boolean {
         var offset = 0
         while (offset < buffer.size) {
