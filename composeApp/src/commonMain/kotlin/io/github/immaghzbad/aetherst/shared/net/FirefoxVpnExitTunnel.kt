@@ -131,6 +131,7 @@ class FirefoxVpnExitTunnel(
     private val passRefresher = SingleFlightProxyPassRefresher()
     private val warmHttp1Pool = WarmHttp1TlsPool(maxWarm = 4, idleTtlMs = 100_000L)
     private val refusedUdpPortsUntilMs = ConcurrentHashMap<Int, Long>()
+    private val blockedTcpPortsLogged = ConcurrentHashMap.newKeySet<Int>()
     private val udpConnectStreams = ConcurrentHashMap<String, UdpCapsuleRelay>()
     private val activeClientSockets = ConcurrentHashMap.newKeySet<Socket>()
     private val workerLifecycleLock = Any()
@@ -483,6 +484,17 @@ class FirefoxVpnExitTunnel(
     }
 
     private fun openDataConnectStream(session: H2ConnectSession, targetHost: String, targetPort: Int): H2Stream? {
+        // Mozilla/Fastly's current exit policy only permits TCP CONNECT on 80/443.
+        // Reject unsupported ports locally instead of spending time on Bearer, ProxyPass,
+        // and HTTP/1.1 retries that the edge will reject anyway.
+        if (targetPort != 80 && targetPort != 443) {
+            lastErrorMessage = "Firefox VPN edge does not permit TCP destination port $targetPort"
+            if (blockedTcpPortsLogged.add(targetPort)) {
+                LogRepository.w("[FirefoxVpn] Blocking unsupported TCP destination port $targetPort locally (Fastly permits 80/443).", "FirefoxVpn")
+            }
+            return null
+        }
+
         // Warm-pooled HTTP/1.1 TLS bypasses Fastly H2's 64 KB upload flow-control ceiling when supported
         if (h1EdgeConnectVerified) {
             prewarmHttp1PoolAsync()
@@ -1264,6 +1276,11 @@ class FirefoxVpnExitTunnel(
                     if (runningCheck()) {
                         LogRepository.w("[FirefoxVpn] $lastStageFailure", "FirefoxVpn")
                     }
+                    // A 502 policy denial is not an authentication failure. Do not retry it
+                    // with a second auth scheme or a second transport (HTTP/1.1).
+                    if (status == 502 && bodySnippet.contains("Destination IP Prohibited", ignoreCase = true)) {
+                        return null
+                    }
                     if (sawFastlyAuthFailure && !passRefreshedOnce) break
                 }
 
@@ -1908,6 +1925,8 @@ class FirefoxVpnExitTunnel(
         val dohEndpoints = listOf(
             "https://1.1.1.1/dns-query",
             "https://1.0.0.1/dns-query",
+            "https://dns.google/dns-query",
+            "https://dns.quad9.net/dns-query",
             "https://9.9.9.9/dns-query"
         )
         val socksProxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", localListenPort))
