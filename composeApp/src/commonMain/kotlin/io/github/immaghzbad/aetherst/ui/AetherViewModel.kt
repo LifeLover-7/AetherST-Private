@@ -233,7 +233,7 @@ private fun hasActiveNetworkInterface(): Boolean {
         var effectiveNewConfig = newConfig
         if (effectiveNewConfig.chainProvider != oldConfig.chainProvider) {
             effectiveNewConfig = if (effectiveNewConfig.chainProvider == io.github.immaghzbad.aetherst.shared.model.ChainProvider.TOR) {
-                effectiveNewConfig.copy(psiphonEnabled = false)
+                effectiveNewConfig.copy(psiphonEnabled = false, torEnabled = true)
             } else {
                 effectiveNewConfig.copy(torEnabled = false)
             }
