@@ -184,8 +184,8 @@ class AndroidSystemUtils(private val context: Context) : SystemUtils {
         } else {
             @Suppress("DEPRECATION") pm.getPackageInfo(context.packageName, 0)
         }
-        info.versionName ?: "2.5.6"
-    } catch (_: Exception) { "2.5.6" }
+        info.versionName ?: "2.5.7"
+    } catch (_: Exception) { "2.5.7" }
     override fun getAppVersionCode(): Int = try {
         val pm = context.packageManager
         val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
