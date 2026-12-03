@@ -173,7 +173,7 @@ object StringsFa : AppStrings {
     override val TUNNEL_DNS = "DNS تونل"
     override val TUNNEL_DNS_DESKTOP = "DNS ویندوز (TUN و پراکسی سیستم)"
     override val CUSTOM_DNS = "DNS دلخواه تونل"
-    override val CUSTOM_DNS_SUB = "DNS داخل تونل رو خودت بذار (خاموش = پیش‌فرض)"
+    override val CUSTOM_DNS_SUB = "سرورهای DNS که به برنامه‌های داخل تونل معرفی می‌شن رو انتخاب کن؛ در خروجی فایرفاکس، درخواست DNS با DoH رمزگذاری‌شده از HTTPS عبور می‌کنه."
     override val FORCED_PEER_IP = "IP همتا رو زورکی بذار"
     override val KEEPALIVE_PACKETS = "بسته‌های Keepalive"
     override val KEEPALIVE_ON_SUB = "با پینگ هر از گاهی NAT رو زنده نگه می‌داره"
