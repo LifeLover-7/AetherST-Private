@@ -61,7 +61,8 @@ jobs:
 
       - name: Build Android Release APKs
         run: |
-          ./gradlew assembleRelease --no-daemon --no-configuration-cache --console=plain
+          df -h
+          ./gradlew assembleRelease --no-daemon --no-configuration-cache --console=plain --stacktrace
 
       - name: Verify APK native libraries and standardize filenames
         run: |

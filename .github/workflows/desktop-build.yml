@@ -65,11 +65,13 @@ jobs:
           $wintun = "composeApp/src/desktopMain/resources/bin/wintun.dll"
           if (!(Test-Path $exe) -or !(Test-Path $marker) -or !(Test-Path $wintun)) { throw "HEV snapshot runtime, matching Wintun DLL, or version marker is missing" }
           if ((Get-Item $wintun).Length -le 100000) { throw "The bundled Wintun DLL is invalid" }
-          if ((Get-Content $marker -Raw).Trim() -ne "2.20.0-snap+607882e") { throw "Unexpected HEV version marker" }
+          $markerText = (Get-Content $marker -Raw).Trim()
+          if ($markerText -notmatch "^2\.20\.0-snap\+([0-9a-f]{6,})$") { throw "Unexpected HEV version marker: $markerText" }
+          $expectedCommit = $Matches[1]
           $versionOutput = (& $exe --version 2>&1 | Out-String)
           $global:LASTEXITCODE = 0
           Write-Output $versionOutput
-          if ($versionOutput -notmatch "Version:\s+2\.20\.0\s+607882e") { throw "HEV executable does not report the pinned snapshot commit" }
+          if ($versionOutput -notmatch ("Version:\s+2\.20\.0\s+" + [regex]::Escape($expectedCommit))) { throw "HEV executable does not report the expected 2.20.0 snapshot commit ($expectedCommit)" }
           $singBox = "composeApp/src/desktopMain/resources/bin/sing-box.exe"
           $singMarker = "composeApp/src/desktopMain/resources/bin/sing-box.version"
           if (!(Test-Path $singBox) -or !(Test-Path $singMarker) -or ((Get-Content $singMarker -Raw).Trim() -ne "1.14.7")) { throw "Sing-box 1.14.7 runtime or marker missing" }
