@@ -105,6 +105,7 @@ class AetherTileService : TileService() {
                             }
                         }
                         ConnectionMode.SYSTEM_PROXY -> "Proxy \u2022 HTTP :${config.httpPort}"
+                        ConnectionMode.HOTSPOT_TUNNEL -> "Hotspot Tunnel"
                     }
                 }
             }

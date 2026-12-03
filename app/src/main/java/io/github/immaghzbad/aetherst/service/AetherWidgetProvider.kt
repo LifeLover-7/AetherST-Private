@@ -63,6 +63,7 @@ class AetherWidgetProvider : AppWidgetProvider() {
                         }
                     }
                     ConnectionMode.SYSTEM_PROXY -> "Proxy Active \u2022 HTTP :${config.httpPort}"
+                    ConnectionMode.HOTSPOT_TUNNEL -> "Hotspot Tunnel"
                 }
                 ConnectionStatus.STARTING, ConnectionStatus.VALIDATING, ConnectionStatus.DATAPLANE_VALIDATED, ConnectionStatus.SOCKS_READY, ConnectionStatus.RECONNECTING -> "Connecting..."
                 ConnectionStatus.STOPPING -> "Disconnecting..."

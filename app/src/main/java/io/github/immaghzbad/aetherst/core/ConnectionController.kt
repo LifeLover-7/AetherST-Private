@@ -74,6 +74,7 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
     private var useTrafficStatsFallback = true
     private val proxyLock = Any()
     @Volatile private var frontendSocksServer: LocalSocksProxyServer? = null
+    @Volatile private var hotspotAliasSocksServer: LocalSocksProxyServer? = null
     @Volatile private var frontendHttpBridge: LocalHttpToSocks5Bridge? = null
     @Volatile private var frontendConfigSnapshot: AetherConfig? = null
     private val proxyExitCoordinator = Layer2ExitCoordinator()
