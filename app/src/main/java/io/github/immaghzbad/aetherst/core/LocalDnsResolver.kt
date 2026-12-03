@@ -133,12 +133,12 @@ class LocalDnsResolver(
             val tlsIn = tlsSocket.inputStream
             val tlsOut = tlsSocket.outputStream
             val requestHeaders = (
-                "POST /dns-query HTTP/1.1\\r\\n" +
-                "Host: ${resolver.host}\\r\\n" +
-                "Accept: application/dns-message\\r\\n" +
-                "Content-Type: application/dns-message\\r\\n" +
-                "Content-Length: ${query.size}\\r\\n" +
-                "Connection: close\\r\\n\\r\\n"
+                "POST /dns-query HTTP/1.1\r\n" +
+                "Host: ${resolver.host}\r\n" +
+                "Accept: application/dns-message\r\n" +
+                "Content-Type: application/dns-message\r\n" +
+                "Content-Length: ${query.size}\r\n" +
+                "Connection: close\r\n\r\n"
             ).toByteArray(Charsets.US_ASCII)
             tlsOut.write(requestHeaders)
             tlsOut.write(query)
