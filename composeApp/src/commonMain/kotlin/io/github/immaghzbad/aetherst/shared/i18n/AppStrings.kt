@@ -342,6 +342,7 @@ interface AppStrings {
     val ABOUT_ARCHITECTURE: String
     val ABOUT_LINKS: String
     val ABOUT_VERSION_APP: String
+    val ABOUT_VERSION_AETHER: String
     val ABOUT_VERSION_HEV: String
     val ABOUT_VERSION_SINGBOX: String
     val ABOUT_OVERVIEW_DESC: String
@@ -355,12 +356,16 @@ interface AppStrings {
     val ABOUT_WHY_RECOVERY_DESC: String
     val ABOUT_ARCH_AETHER: String
     val ABOUT_ARCH_AETHER_DESC: String
+    val ABOUT_ARCH_SINGBOX: String
+    val ABOUT_ARCH_SINGBOX_DESC: String
     val ABOUT_ARCH_HEV: String
     val ABOUT_ARCH_HEV_DESC: String
     val ABOUT_ARCH_SOCKS: String
     val ABOUT_ARCH_SOCKS_DESC: String
     val ABOUT_ARCH_PSIPHON: String
     val ABOUT_ARCH_PSIPHON_DESC: String
+    val ABOUT_ARCH_TOR: String
+    val ABOUT_ARCH_TOR_DESC: String
     val ABOUT_LINK_MAINTAINER: String
     val ABOUT_LINK_TELEGRAM: String
     val ABOUT_LINK_TELEGRAM_SUB: String
