@@ -593,7 +593,7 @@ private fun ConnectionPage(
                     val provider = if (idx == 1) ChainProvider.TOR else ChainProvider.PSIPHON
                     onUpdateConfig(config.copy(
                         chainProvider = provider,
-                        psiphonEnabled = if (provider == ChainProvider.TOR) false else config.psiphonEnabled,
+                        psiphonEnabled = provider == ChainProvider.PSIPHON,
                         torEnabled = provider == ChainProvider.TOR
                     ))
                 })
