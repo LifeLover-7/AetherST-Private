@@ -3,6 +3,7 @@ package io.github.immaghzbad.aetherst
 import io.github.immaghzbad.aetherst.shared.data.LogRepository
 import io.github.immaghzbad.aetherst.shared.model.AetherLogLevel
 import io.github.immaghzbad.aetherst.shared.net.FirefoxVpnExitTunnel
+import io.github.immaghzbad.aetherst.shared.net.edgeRaceSessionIsActive
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -34,6 +35,14 @@ import javax.net.ssl.TrustManagerFactory
 import kotlin.concurrent.thread
 
 class FirefoxVpnTest {
+
+    @Test
+    fun selectedFastlyEdgeRemainsUsableAfterLoserConnectionsAreCancelled() {
+        assertTrue(edgeRaceSessionIsActive(tunnelRunning = true, raceCancelled = true, isWinner = true, keepWinnerActive = true))
+        assertFalse(edgeRaceSessionIsActive(tunnelRunning = true, raceCancelled = true, isWinner = false, keepWinnerActive = true))
+        assertFalse(edgeRaceSessionIsActive(tunnelRunning = false, raceCancelled = true, isWinner = true, keepWinnerActive = true))
+        assertFalse(edgeRaceSessionIsActive(tunnelRunning = true, raceCancelled = true, isWinner = true, keepWinnerActive = false))
+    }
 
     private lateinit var tempDir: File
     private lateinit var serverSslContext: SSLContext
@@ -1248,3 +1257,4 @@ class FirefoxVpnTest {
         }
     }
 }
+

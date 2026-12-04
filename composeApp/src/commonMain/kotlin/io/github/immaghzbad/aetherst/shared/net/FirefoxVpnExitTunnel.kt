@@ -111,6 +111,13 @@ internal class FirefoxH2SessionLifecycle {
     fun retireOnGoAway(): Boolean = retired.compareAndSet(false, true)
 }
 
+internal fun edgeRaceSessionIsActive(
+    tunnelRunning: Boolean,
+    raceCancelled: Boolean,
+    isWinner: Boolean,
+    keepWinnerActive: Boolean
+): Boolean = tunnelRunning && (!raceCancelled || (keepWinnerActive && isWinner))
+
 class FirefoxVpnExitTunnel(
     private val token: String = "",
     private val country: String = "",
@@ -118,7 +125,8 @@ class FirefoxVpnExitTunnel(
     private val workingDir: String,
     private val primarySocksHost: String = "127.0.0.1",
     private val primarySocksPort: Int = 2020,
-    val localListenPort: Int = 10810
+    val localListenPort: Int = 10810,
+    private val keepWinningEdgeActiveAfterRace: Boolean = false
 ) {
     private val isRunning = AtomicBoolean(false)
     @Volatile private var socksServerSocket: ServerSocket? = null
@@ -249,6 +257,7 @@ class FirefoxVpnExitTunnel(
         val winner = CompletableFuture<Triple<EdgeEndpoint, H2ConnectSession, String>?>()
         val remaining = AtomicInteger(batch.size)
         val batchCancel = AtomicBoolean(false)
+        val winnerSession = java.util.concurrent.atomic.AtomicReference<H2ConnectSession?>(null)
 
         for ((idx, candidate) in batch.withIndex()) {
             val dialThread = Thread({
@@ -263,13 +272,21 @@ class FirefoxVpnExitTunnel(
                     }
                     if (winner.isDone || batchCancel.get() || !isRunning.get()) return@Thread
                     LogRepository.i("[FirefoxVpn] [3/10] Dialing edge ${candidate.host}:${candidate.port} (${candidate.countryCode}) via SOCKS5 $primarySocksHost:$primarySocksPort...", "FirefoxVpn")
-                    val session = H2ConnectSession(
+                    lateinit var session: H2ConnectSession
+                    session = H2ConnectSession(
                         edgeHost = candidate.host,
                         edgePort = candidate.port,
                         socksHost = primarySocksHost,
                         socksPort = primarySocksPort,
                         proxyPassProvider = { currentProxyPass },
-                        runningCheck = { isRunning.get() && !batchCancel.get() && !winner.isDone },
+                        runningCheck = {
+                            edgeRaceSessionIsActive(
+                                tunnelRunning = isRunning.get(),
+                                raceCancelled = batchCancel.get() || winner.isDone,
+                                isWinner = winnerSession.get() === session,
+                                keepWinnerActive = keepWinningEdgeActiveAfterRace
+                            )
+                        },
                         warmHttp1Pool = warmHttp1Pool,
                         onPassRefused = { rejected -> refreshProxyPassOnAuthFailed(rejected) },
                         parallelDialRoutes = if (candidate.host == "127.0.0.1" || candidate.host.equals("localhost", ignoreCase = true)) 1 else 2
@@ -297,8 +314,13 @@ class FirefoxVpnExitTunnel(
                     val exitIp = probeOutcome.exitIp
                     if (!exitIp.isNullOrBlank()) {
                         val triple = Triple(candidate, session, exitIp)
-                        if (winner.complete(triple)) {
-                            batchCancel.set(true)
+                        if (winnerSession.compareAndSet(null, session)) {
+                            if (winner.complete(triple)) {
+                                batchCancel.set(true)
+                            } else {
+                                winnerSession.compareAndSet(session, null)
+                                session.close()
+                            }
                         } else {
                             session.close()
                         }
@@ -1687,7 +1709,7 @@ class FirefoxVpnExitTunnel(
                 break
             }
 
-            // Preserve the v2.5.0–v2.5.2 data-plane fallback: Fastly may accept the
+            // Preserve the v2.5.0â€“v2.5.2 data-plane fallback: Fastly may accept the
             // initial H2 probe but reject or reset subsequent CONNECT streams on H2.
             // In that case retry the same destination over a fresh HTTP/1.1 CONNECT
             // socket instead of returning SOCKS REP=5 to every application.
@@ -2812,31 +2834,31 @@ class FirefoxVpnExitTunnel(
         )
 
         val BUILTIN_SERVER_OPTIONS: List<FirefoxServerOption> = listOf(
-            FirefoxServerOption("us", "US", "آمریکا (اتوماتیک سریع‌ترین سرور)", "United States (Auto Best)", "us.m1.fastly-masque.net:2499"),
-            FirefoxServerOption("de", "DE", "آلمان (فرانکفورت / برلین)", "Germany (Frankfurt / Berlin)", "muc139.m1.fastly-masque.net:2499"),
-            FirefoxServerOption("nl", "NL", "هلند (آمستردام)", "Netherlands (Amsterdam)", "ehrd229.m1.fastly-masque.net:2499"),
-            FirefoxServerOption("gb", "GB", "بریتانیا (لندن / منچستر)", "United Kingdom (London)", "eglc860.m1.fastly-masque.net:2499"),
-            FirefoxServerOption("fr", "FR", "فرانسه (پاریس / مارسی)", "France (Paris)", "lfpb115.m1.fastly-masque.net:2499"),
-            FirefoxServerOption("ch", "CH", "سوئیس (زوریخ)", "Switzerland (Zurich)", "ch.m1.fastly-masque.net:2499"),
-            FirefoxServerOption("se", "SE", "سوئد (استکهلم / مالمو)", "Sweden (Stockholm)", "essb127.m1.fastly-masque.net:2499"),
-            FirefoxServerOption("fi", "FI", "فنلاند (هلسینکی)", "Finland (Helsinki)", "hel141.m1.fastly-masque.net:2499"),
-            FirefoxServerOption("ca", "CA", "کانادا (تورنتو / مونترال / ونکوور)", "Canada (Toronto / Vancouver)", "ca.m1.fastly-masque.net:2499"),
-            FirefoxServerOption("at", "AT", "اتریش (وین)", "Austria (Vienna)", "vie63.m1.fastly-masque.net:2499"),
-            FirefoxServerOption("es", "ES", "اسپانیا (مادرید)", "Spain (Madrid)", "leto235.m1.fastly-masque.net:2499"),
-            FirefoxServerOption("it", "IT", "ایتالیا (میلان / رم)", "Italy (Milan / Rome)", "lime121.m1.fastly-masque.net:2499"),
-            FirefoxServerOption("jp", "JP", "ژاپن (توکیو / اوزاکا)", "Japan (Tokyo / Osaka)", "rjtf770.m1.fastly-masque.net:2499"),
-            FirefoxServerOption("sg", "SG", "سنگاپور (سنگاپور)", "Singapore", "wsat188.m1.fastly-masque.net:2499"),
-            FirefoxServerOption("au", "AU", "استرالیا (سیدنی / ملبورن)", "Australia (Sydney)", "ysbk106.m1.fastly-masque.net:2499"),
-            FirefoxServerOption("be", "BE", "بلژیک (بروکسل)", "Belgium (Brussels)", "be.m1.fastly-masque.net:2499"),
-            FirefoxServerOption("dk", "DK", "دانمارک (کپنهاگ)", "Denmark (Copenhagen)", "dk.m1.fastly-masque.net:2499"),
-            FirefoxServerOption("ie", "IE", "ایرلند (دوبلین)", "Ireland (Dublin)", "ie.m1.fastly-masque.net:2499"),
-            FirefoxServerOption("no", "NO", "نروژ (اسلو)", "Norway (Oslo)", "no.m1.fastly-masque.net:2499"),
-            FirefoxServerOption("pl", "PL", "لهستان (ورشو)", "Poland (Warsaw)", "pl.m1.fastly-masque.net:2499"),
-            FirefoxServerOption("pt", "PT", "پرتغال (لیسبون)", "Portugal (Lisbon)", "pt.m1.fastly-masque.net:2499"),
-            FirefoxServerOption("cz", "CZ", "جمهوری چک (پراگ)", "Czechia (Prague)", "cz.m1.fastly-masque.net:2499"),
-            FirefoxServerOption("ro", "RO", "رومانی (بخارست)", "Romania (Bucharest)", "ro.m1.fastly-masque.net:2499"),
-            FirefoxServerOption("bg", "BG", "بلغارستان (صوفیه)", "Bulgaria (Sofia)", "bg.m1.fastly-masque.net:2499"),
-            FirefoxServerOption("hu", "HU", "مجارستان (بوداپست)", "Hungary (Budapest)", "hu.m1.fastly-masque.net:2499")
+            FirefoxServerOption("us", "US", "Ø¢Ù…Ø±ÛŒÚ©Ø§ (Ø§ØªÙˆÙ…Ø§ØªÛŒÚ© Ø³Ø±ÛŒØ¹â€ŒØªØ±ÛŒÙ† Ø³Ø±ÙˆØ±)", "United States (Auto Best)", "us.m1.fastly-masque.net:2499"),
+            FirefoxServerOption("de", "DE", "Ø¢Ù„Ù…Ø§Ù† (ÙØ±Ø§Ù†Ú©ÙÙˆØ±Øª / Ø¨Ø±Ù„ÛŒÙ†)", "Germany (Frankfurt / Berlin)", "muc139.m1.fastly-masque.net:2499"),
+            FirefoxServerOption("nl", "NL", "Ù‡Ù„Ù†Ø¯ (Ø¢Ù…Ø³ØªØ±Ø¯Ø§Ù…)", "Netherlands (Amsterdam)", "ehrd229.m1.fastly-masque.net:2499"),
+            FirefoxServerOption("gb", "GB", "Ø¨Ø±ÛŒØªØ§Ù†ÛŒØ§ (Ù„Ù†Ø¯Ù† / Ù…Ù†Ú†Ø³ØªØ±)", "United Kingdom (London)", "eglc860.m1.fastly-masque.net:2499"),
+            FirefoxServerOption("fr", "FR", "ÙØ±Ø§Ù†Ø³Ù‡ (Ù¾Ø§Ø±ÛŒØ³ / Ù…Ø§Ø±Ø³ÛŒ)", "France (Paris)", "lfpb115.m1.fastly-masque.net:2499"),
+            FirefoxServerOption("ch", "CH", "Ø³ÙˆØ¦ÛŒØ³ (Ø²ÙˆØ±ÛŒØ®)", "Switzerland (Zurich)", "ch.m1.fastly-masque.net:2499"),
+            FirefoxServerOption("se", "SE", "Ø³ÙˆØ¦Ø¯ (Ø§Ø³ØªÚ©Ù‡Ù„Ù… / Ù…Ø§Ù„Ù…Ùˆ)", "Sweden (Stockholm)", "essb127.m1.fastly-masque.net:2499"),
+            FirefoxServerOption("fi", "FI", "ÙÙ†Ù„Ø§Ù†Ø¯ (Ù‡Ù„Ø³ÛŒÙ†Ú©ÛŒ)", "Finland (Helsinki)", "hel141.m1.fastly-masque.net:2499"),
+            FirefoxServerOption("ca", "CA", "Ú©Ø§Ù†Ø§Ø¯Ø§ (ØªÙˆØ±Ù†ØªÙˆ / Ù…ÙˆÙ†ØªØ±Ø§Ù„ / ÙˆÙ†Ú©ÙˆÙˆØ±)", "Canada (Toronto / Vancouver)", "ca.m1.fastly-masque.net:2499"),
+            FirefoxServerOption("at", "AT", "Ø§ØªØ±ÛŒØ´ (ÙˆÛŒÙ†)", "Austria (Vienna)", "vie63.m1.fastly-masque.net:2499"),
+            FirefoxServerOption("es", "ES", "Ø§Ø³Ù¾Ø§Ù†ÛŒØ§ (Ù…Ø§Ø¯Ø±ÛŒØ¯)", "Spain (Madrid)", "leto235.m1.fastly-masque.net:2499"),
+            FirefoxServerOption("it", "IT", "Ø§ÛŒØªØ§Ù„ÛŒØ§ (Ù…ÛŒÙ„Ø§Ù† / Ø±Ù…)", "Italy (Milan / Rome)", "lime121.m1.fastly-masque.net:2499"),
+            FirefoxServerOption("jp", "JP", "Ú˜Ø§Ù¾Ù† (ØªÙˆÚ©ÛŒÙˆ / Ø§ÙˆØ²Ø§Ú©Ø§)", "Japan (Tokyo / Osaka)", "rjtf770.m1.fastly-masque.net:2499"),
+            FirefoxServerOption("sg", "SG", "Ø³Ù†Ú¯Ø§Ù¾ÙˆØ± (Ø³Ù†Ú¯Ø§Ù¾ÙˆØ±)", "Singapore", "wsat188.m1.fastly-masque.net:2499"),
+            FirefoxServerOption("au", "AU", "Ø§Ø³ØªØ±Ø§Ù„ÛŒØ§ (Ø³ÛŒØ¯Ù†ÛŒ / Ù…Ù„Ø¨ÙˆØ±Ù†)", "Australia (Sydney)", "ysbk106.m1.fastly-masque.net:2499"),
+            FirefoxServerOption("be", "BE", "Ø¨Ù„Ú˜ÛŒÚ© (Ø¨Ø±ÙˆÚ©Ø³Ù„)", "Belgium (Brussels)", "be.m1.fastly-masque.net:2499"),
+            FirefoxServerOption("dk", "DK", "Ø¯Ø§Ù†Ù…Ø§Ø±Ú© (Ú©Ù¾Ù†Ù‡Ø§Ú¯)", "Denmark (Copenhagen)", "dk.m1.fastly-masque.net:2499"),
+            FirefoxServerOption("ie", "IE", "Ø§ÛŒØ±Ù„Ù†Ø¯ (Ø¯ÙˆØ¨Ù„ÛŒÙ†)", "Ireland (Dublin)", "ie.m1.fastly-masque.net:2499"),
+            FirefoxServerOption("no", "NO", "Ù†Ø±ÙˆÚ˜ (Ø§Ø³Ù„Ùˆ)", "Norway (Oslo)", "no.m1.fastly-masque.net:2499"),
+            FirefoxServerOption("pl", "PL", "Ù„Ù‡Ø³ØªØ§Ù† (ÙˆØ±Ø´Ùˆ)", "Poland (Warsaw)", "pl.m1.fastly-masque.net:2499"),
+            FirefoxServerOption("pt", "PT", "Ù¾Ø±ØªØºØ§Ù„ (Ù„ÛŒØ³Ø¨ÙˆÙ†)", "Portugal (Lisbon)", "pt.m1.fastly-masque.net:2499"),
+            FirefoxServerOption("cz", "CZ", "Ø¬Ù…Ù‡ÙˆØ±ÛŒ Ú†Ú© (Ù¾Ø±Ø§Ú¯)", "Czechia (Prague)", "cz.m1.fastly-masque.net:2499"),
+            FirefoxServerOption("ro", "RO", "Ø±ÙˆÙ…Ø§Ù†ÛŒ (Ø¨Ø®Ø§Ø±Ø³Øª)", "Romania (Bucharest)", "ro.m1.fastly-masque.net:2499"),
+            FirefoxServerOption("bg", "BG", "Ø¨Ù„ØºØ§Ø±Ø³ØªØ§Ù† (ØµÙˆÙÛŒÙ‡)", "Bulgaria (Sofia)", "bg.m1.fastly-masque.net:2499"),
+            FirefoxServerOption("hu", "HU", "Ù…Ø¬Ø§Ø±Ø³ØªØ§Ù† (Ø¨ÙˆØ¯Ø§Ù¾Ø³Øª)", "Hungary (Budapest)", "hu.m1.fastly-masque.net:2499")
         )
 
         internal data class ParsedRemoteServer(
@@ -4784,3 +4806,4 @@ class FirefoxVpnExitTunnel(
         }
     }
 }
+
