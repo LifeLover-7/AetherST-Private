@@ -39,7 +39,7 @@ jobs:
           # Psiphon is downloaded and cryptographically verified by preparePsiphonWindowsRuntime.
           # Do not seed or overwrite it here with an unpinned legacy i686 binary.
 
-          # Ú©Ù¾ÛŒ ÙØ§ÛŒÙ„ Ø³Ø±ÙˆØ±Ù‡Ø§ Ø§Ø² Ù¾ÙˆØ´Ù‡ Ø§Ù†Ø¯Ø±ÙˆÛŒØ¯ Ø¨Ù‡ Ù…Ù†Ø§Ø¨Ø¹ Ø¯Ø³Ú©ØªØ§Ù¾
+          # کپی فایل سرورها از پوشه اندروید به منابع دسکتاپ
           if [ -f "app/src/main/assets/server_entries.txt" ]; then
             cp app/src/main/assets/server_entries.txt composeApp/src/desktopMain/resources/server_entries.txt
             cp app/src/main/assets/server_entries.txt composeApp/src/desktopMain/resources/bin/server_entries.txt
@@ -93,7 +93,7 @@ jobs:
         with:
           name: AetherST-Tunnel-2.5.8-Windows-EXE
           path: composeApp/build/compose/binaries/main-release/exe/*.exe
-          compression-level: 9
+          compression-level: '9'
           if-no-files-found: error
           retention-days: 14
 
@@ -102,8 +102,7 @@ jobs:
         with:
           name: AetherST-Tunnel-2.5.8-Windows-MSI
           path: composeApp/build/compose/binaries/main-release/msi/*.msi
-          compression-level: 9
+          compression-level: '9'
           if-no-files-found: error
           retention-days: 14
-
 
