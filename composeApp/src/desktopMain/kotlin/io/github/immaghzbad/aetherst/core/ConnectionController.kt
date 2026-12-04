@@ -146,7 +146,19 @@ actual object ConnectionController {
                     watchdogJob = null
                     reconnectJob?.cancel()
                     reconnectJob = null
-                    doStop()
+                    // A fresh first connection should not perform a full teardown of
+                    // components that were never started. TunHelper.stop() can wait several
+                    // seconds for a Wintun process to exit, so only run teardown when runtime
+                    // state or a prior connection actually exists.
+                    val needsTeardown = _status.value != ConnectionStatus.STOPPED ||
+                        TunHelper.isActive() ||
+                        DesktopRoutingManager.isActive() ||
+                        runner.connectionStatus.value != ConnectionStatus.STOPPED ||
+                        firefoxVpnTunnel != null ||
+                        wgExitTunnel != null ||
+                        customSocksRelay != null ||
+                        isPsiphonActive
+                    if (needsTeardown) doStop()
                     _status.value = ConnectionStatus.STARTING
 
                     connectJob = scope.launch {
@@ -2200,7 +2212,9 @@ actual object ConnectionController {
         private fun doStop(clearKillSwitch: Boolean = false) {
             stopEnginesAndRoutingInternal()
             tunnelModeStarted = false
-            try { TunHelper.stop(waitMs = 6000L) } catch (_: Throwable) {}
+            if (TunHelper.isActive()) {
+                try { TunHelper.stop(waitMs = 6000L) } catch (_: Throwable) {}
+            }
 
             val strictActive = runCatching {
                 AetherConfigRepository.getInstance(getSettings(context)).config.value.let { it.killSwitch && it.strictKillSwitch }
