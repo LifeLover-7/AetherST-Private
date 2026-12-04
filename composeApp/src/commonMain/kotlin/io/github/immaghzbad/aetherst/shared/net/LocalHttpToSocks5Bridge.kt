@@ -282,9 +282,10 @@ class LocalHttpToSocks5Bridge(
         ): Int {
             val primaryPort = config.socksPort.toIntOrNull()?.takeIf { it in 1..65535 } ?: 2020
             if (isDesktopPlatform) {
-                return ActiveProxyProvider.layer1SocksPort
-                    ?.takeIf { it in 1..65535 }
-                    ?: primaryPort
+                // Desktop control-plane clients (Firefox account exchange, server lists)
+                // use the stable public local proxy port. Layer-1's internal SOCKS port
+                // is an upstream implementation detail and must not replace this port.
+                return primaryPort
             }
             val fallbackLayer1Port = ActiveProxyProvider.layer1SocksPort?.takeIf { it in 1..65535 } ?: primaryPort
             return when (config.exitNodeMode) {
