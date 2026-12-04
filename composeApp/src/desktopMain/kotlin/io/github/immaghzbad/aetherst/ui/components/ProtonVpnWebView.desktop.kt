@@ -260,10 +260,23 @@ actual fun ProtonVpnWebView(
                     Button(
                         onClick = {
                             val clipText = clipboardManager.getText()?.text.orEmpty()
-                            if (clipText.contains("[Interface]") && clipText.contains("[Peer]")) {
-                                onConfigExtracted(clipText)
+                            if (clipText.contains("\\\\"sessionToken\\\\"")) {
+                                clipText = clipText.replace("\\\\\"", "\"")
+                            }
+                            if (clipText.startsWith("AETHER_FXA_ERROR:")) {
+                                feedbackMsg = clipText
                             } else {
-                                localErrorBanner = "Clipboard does not contain a valid WireGuard config"
+                                val hasSession = Regex(""""sessionToken"\\s*:\\s*"[0-9a-fA-F]{64}"""").containsMatchIn(clipText)
+                                val hasOAuth = Regex(""""access_token"\\s*:\\s*"[^"]+"""").containsMatchIn(clipText)
+                                val hasJwt = clipText.startsWith("eyJ") && clipText.count { it == '.' } == 2
+                                val hasBundle = clipText.startsWith("fxa:", ignoreCase = true)
+                                if (hasSession || hasOAuth || hasJwt || hasBundle) {
+                                    val emailMatch = Regex(""""email"\\s*:\\s*"([^"]+)"""").find(clipText)
+                                    val extractedEmail = emailMatch?.groupValues?.get(1).orEmpty()
+                                    onTokenExtracted(extractedEmail, clipText)
+                                } else {
+                                    feedbackMsg = "Clipboard does not contain a valid Firefox sessionToken or OAuth token. Copy the command result from accounts.firefox.com."
+                                }
                             }
                         },
                         modifier = Modifier.weight(1f).height(46.dp),
@@ -290,7 +303,7 @@ actual fun FirefoxVpnWebView(
     var hasOpenedBrowser by remember { mutableStateOf(false) }
     var feedbackMsg by remember { mutableStateOf<String?>(null) }
 
-    val consoleCommand = "copy(localStorage.getItem('__fxa_storage.accounts'))"
+    val consoleCommand = """(()=>{try{const raw=localStorage.getItem('__fxa_storage.accounts');if(!raw){copy('AETHER_FXA_ERROR: No Firefox account session found in this browser profile. Sign in first.');return;}const accounts=JSON.parse(raw);const acc=Object.values(accounts||{}).find(a=>a&&/^[0-9a-fA-F]{64}$/.test(a.sessionToken||''));if(!acc){copy('AETHER_FXA_ERROR: No 64-character FxA sessionToken found. Complete Firefox sign-in and email verification first.');return;}copy(JSON.stringify({email:acc.email||'',sessionToken:acc.sessionToken,verified:acc.verified===true}));}catch(e){copy('AETHER_FXA_ERROR: '+String(e));}})()"""
 
     LaunchedEffect(Unit) {
         if (!hasOpenedBrowser) {
