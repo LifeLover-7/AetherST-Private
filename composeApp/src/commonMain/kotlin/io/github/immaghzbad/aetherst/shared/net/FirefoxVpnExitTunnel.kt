@@ -1693,6 +1693,28 @@ class FirefoxVpnExitTunnel(
                 break
             }
 
+            // Preserve the v2.5.0–v2.5.2 data-plane fallback: Fastly may accept the
+            // initial H2 probe but reject or reset subsequent CONNECT streams on H2.
+            // In that case retry the same destination over a fresh HTTP/1.1 CONNECT
+            // socket instead of returning SOCKS REP=5 to every application.
+            val h2Failure = lastStageFailure
+            if (runningCheck()) {
+                LogRepository.w(
+                    "[FirefoxVpn] H2 CONNECT to $authority failed; retrying with HTTP/1.1 CONNECT",
+                    "FirefoxVpn"
+                )
+            }
+            val h1Stream = openHttp1ConnectStream(targetHost, targetPort, timeoutMs)
+            if (h1Stream != null) {
+                LogRepository.i(
+                    "[FirefoxVpn] HTTP/1.1 CONNECT fallback succeeded for $authority; preferring H1 for subsequent data streams",
+                    "FirefoxVpn"
+                )
+                return h1Stream
+            }
+            if (!h2Failure.isNullOrBlank()) {
+                lastStageFailure = "$h2Failure; HTTP/1.1 fallback failed"
+            }
             return null
         }
 
