@@ -732,7 +732,6 @@ compose.desktop {
 
             modules(
                 *listOfNotNull(
-                    "java.instrument",
                     "jdk.unsupported",
                     "jdk.crypto.ec",
                     "jdk.crypto.cryptoki",
