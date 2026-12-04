@@ -776,25 +776,10 @@ class FirefoxVpnExitTunnel(
         // previous code kept reusing a dead H2 transport and every SOCKS CONNECT failed.
         // Try a fresh HTTP/1.1 CONNECT, then rotate the H2 session once and retry.
         if (!isRunning.get() || !isRetryableH2TransportFailure(session)) return null
-        val h1Fallback = session.openHttp1ConnectStream(targetHost, targetPort, timeoutMs = 6_000L)
-        if (h1Fallback != null) {
-            h1EdgeConnectVerified = true
-            LogRepository.i("[FirefoxVpn] Recovered CONNECT through a fresh HTTP/1.1 edge socket after H2 transport failure", "FirefoxVpn")
-            return h1Fallback
-        }
-
         val replacement = refreshFailedH2Session(session) ?: return null
         if (replacement === session) return null
-        val retried = replacement.openConnectStream(targetHost, targetPort)
-        if (retried != null) return retried
-        if (isRetryableH2TransportFailure(replacement)) {
-            val h1Retry = replacement.openHttp1ConnectStream(targetHost, targetPort, timeoutMs = 6_000L)
-            if (h1Retry != null) {
-                h1EdgeConnectVerified = true
-                return h1Retry
-            }
-        }
-        return null
+        // openConnectStream itself performs the HTTP/1.1 fallback before returning null.
+        return replacement.openConnectStream(targetHost, targetPort)
     }
 
     private fun startProxyPassRenewalLoop(rawToken: String) {
@@ -1706,6 +1691,7 @@ class FirefoxVpnExitTunnel(
             }
             val h1Stream = openHttp1ConnectStream(targetHost, targetPort, timeoutMs)
             if (h1Stream != null) {
+                h1EdgeConnectVerified = true
                 LogRepository.i(
                     "[FirefoxVpn] HTTP/1.1 CONNECT fallback succeeded for $authority; preferring H1 for subsequent data streams",
                     "FirefoxVpn"
