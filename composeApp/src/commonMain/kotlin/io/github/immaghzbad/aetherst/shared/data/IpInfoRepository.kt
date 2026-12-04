@@ -38,7 +38,7 @@ object IpInfoRepository {
     @Volatile private var activeFetchJob: kotlinx.coroutines.Job? = null
     @Volatile private var activeFetchKey: String? = null
     private val fetchResetGeneration = java.util.concurrent.atomic.AtomicLong(0)
-    private val probeTimeoutMs: Long get() = if (isDesktop) 3500L else 8000L
+    private val probeTimeoutMs: Long get() = if (isDesktop) 7000L else 8000L
 
     data class ExitCountry(val ip: String, val countryCode: String, val source: String)
 
