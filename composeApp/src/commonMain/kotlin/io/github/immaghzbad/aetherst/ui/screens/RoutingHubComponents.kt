@@ -94,47 +94,58 @@ fun RoutingHubCard(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        // Protocol Badge
-                        val protoLabel = if (config.protocol == AetherProtocol.ZERO_TRUST) "Z-TRUST" else config.protocol.displayName.split(" ")[0].uppercase()
-                        HubBadge(
-                            text = protoLabel,
-                            bg = Color(0xFF1E3A5F),
-                            fg = Color(0xFF60A5FA),
-                            scaleFactor = scaleFactor
-                        )
-
-                        // Exit Node Badge
-                        val (exitLabel, exitBg, exitFg) = when (config.exitNodeMode) {
-                            ExitNodeMode.DIRECT -> Triple(if (isFa) "مستقیم" else "Direct", Color(0xFF1E2330), Color(0xFFCBD5E1))
-                            ExitNodeMode.PSIPHON_POOL -> {
-                                val reg = config.psiphonEgressRegion.trim().uppercase()
-                                Triple(if (reg.isNotEmpty()) "سایفون ($reg)" else if (isFa) "سایفون" else "Psiphon", Color(0xFF163840), Color(0xFF38BDF8))
-                            }
-                            ExitNodeMode.CUSTOM_WG -> Triple(if (isFa) "وایرگارد" else "WireGuard", Color(0xFF143825), Color(0xFF4ADE80))
-                            ExitNodeMode.CUSTOM_SOCKS5 -> Triple(if (isFa) "ساکس ۵" else "SOCKS5", Color(0xFF3D2E14), Color(0xFFFACC15))
-                            ExitNodeMode.FIREFOX_VPN -> Triple(if (isFa) "فایرفاکس" else "Firefox", Color(0xFF381E14), Color(0xFFFF944D))
-                        }
-                        HubBadge(
-                            text = exitLabel,
-                            bg = exitBg,
-                            fg = exitFg,
-                            scaleFactor = scaleFactor
-                        )
-
-                        // Desktop Mode Badge
-                        if (isDesktop && isWindows) {
-                            val modeLabel = when (config.connectionMode) {
-                                ConnectionMode.TUNNEL -> "TUN"
-                                ConnectionMode.HOTSPOT_TUNNEL -> "Hotspot TUN"
-                                ConnectionMode.SYSTEM_PROXY -> "Proxy"
-                                ConnectionMode.PROXY_ONLY -> "Manual"
-                            }
+                        if (isDesktop && isWindows && config.connectionMode == ConnectionMode.HOTSPOT_TUNNEL) {
+                            // The Android phone supplies the upstream proxy in this mode;
+                            // primary protocol and exit-node selections do not apply.
                             HubBadge(
-                                text = modeLabel,
+                                text = if (isFa) "هات‌اسپات اندروید" else "Android Hotspot",
                                 bg = Color(0xFF1E2330),
                                 fg = Color(0xFFCBD5E1),
                                 scaleFactor = scaleFactor
                             )
+                        } else {
+                            // Protocol Badge
+                            val protoLabel = if (config.protocol == AetherProtocol.ZERO_TRUST) "Z-TRUST" else config.protocol.displayName.split(" ")[0].uppercase()
+                            HubBadge(
+                                text = protoLabel,
+                                bg = Color(0xFF1E3A5F),
+                                fg = Color(0xFF60A5FA),
+                                scaleFactor = scaleFactor
+                            )
+
+                            // Exit Node Badge
+                            val (exitLabel, exitBg, exitFg) = when (config.exitNodeMode) {
+                                ExitNodeMode.DIRECT -> Triple(if (isFa) "مستقیم" else "Direct", Color(0xFF1E2330), Color(0xFFCBD5E1))
+                                ExitNodeMode.PSIPHON_POOL -> {
+                                    val reg = config.psiphonEgressRegion.trim().uppercase()
+                                    Triple(if (reg.isNotEmpty()) "سایفون ($reg)" else if (isFa) "سایفون" else "Psiphon", Color(0xFF163840), Color(0xFF38BDF8))
+                                }
+                                ExitNodeMode.CUSTOM_WG -> Triple(if (isFa) "وایرگارد" else "WireGuard", Color(0xFF143825), Color(0xFF4ADE80))
+                                ExitNodeMode.CUSTOM_SOCKS5 -> Triple(if (isFa) "ساکس ۵" else "SOCKS5", Color(0xFF3D2E14), Color(0xFFFACC15))
+                                ExitNodeMode.FIREFOX_VPN -> Triple(if (isFa) "فایرفاکس" else "Firefox", Color(0xFF381E14), Color(0xFFFF944D))
+                            }
+                            HubBadge(
+                                text = exitLabel,
+                                bg = exitBg,
+                                fg = exitFg,
+                                scaleFactor = scaleFactor
+                            )
+
+                            // Desktop Mode Badge
+                            if (isDesktop && isWindows) {
+                                val modeLabel = when (config.connectionMode) {
+                                    ConnectionMode.TUNNEL -> "TUN"
+                                    ConnectionMode.HOTSPOT_TUNNEL -> "Hotspot TUN"
+                                    ConnectionMode.SYSTEM_PROXY -> "Proxy"
+                                    ConnectionMode.PROXY_ONLY -> "Manual"
+                                }
+                                HubBadge(
+                                    text = modeLabel,
+                                    bg = Color(0xFF1E2330),
+                                    fg = Color(0xFFCBD5E1),
+                                    scaleFactor = scaleFactor
+                                )
+                            }
                         }
 
                         if (config.bypassIran) {
