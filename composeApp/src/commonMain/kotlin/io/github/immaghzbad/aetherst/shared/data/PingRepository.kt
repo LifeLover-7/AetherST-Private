@@ -6,7 +6,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import java.net.InetSocketAddress
-import java.net.Proxy
 import java.net.Socket
 import java.util.concurrent.TimeUnit
 import io.github.immaghzbad.aetherst.shared.core.NetworkClient
@@ -20,8 +19,8 @@ object PingRepository {
 
     private val mutex = kotlinx.coroutines.sync.Mutex()
 
-    private const val TCP_TIMEOUT_MS = 4000
-    private const val HTTP_TIMEOUT_MS = 7000
+    private const val TCP_TIMEOUT_MS = 7000
+    private const val HTTP_TIMEOUT_MS = 9000
 
     @Volatile private var cachedClientKey: String? = null
     @Volatile private var cachedClient: OkHttpClient? = null
@@ -136,17 +135,78 @@ object PingRepository {
         useProxy: Boolean
     ): Pair<Long, String?> {
         return try {
-            val proxy = if (useProxy) Proxy(Proxy.Type.SOCKS, InetSocketAddress(socksHost, socksPort)) else Proxy.NO_PROXY
-            val socket = if (useProxy) Socket(proxy) else Socket()
-            socket.use { s ->
-                s.soTimeout = TCP_TIMEOUT_MS
-                val start = System.nanoTime()
-                s.connect(InetSocketAddress.createUnresolved(host, port), TCP_TIMEOUT_MS)
-                ((System.nanoTime() - start) / 1_000_000) to null
+            Socket().use { socket ->
+                socket.soTimeout = TCP_TIMEOUT_MS
+                val startedAt = System.nanoTime()
+                val connectHost = if (useProxy) socksHost else host
+                val connectPort = if (useProxy) socksPort else port
+                socket.connect(
+                    InetSocketAddress(connectHost, connectPort),
+                    TCP_TIMEOUT_MS
+                )
+
+                if (useProxy) {
+                    // Use an explicit SOCKS5 CONNECT exchange instead of the JVM's
+                    // SOCKS Socket implementation. This keeps remote DNS at the proxy
+                    // and measures the complete proxy-to-destination connection RTT.
+                    val input = socket.getInputStream()
+                    val output = socket.getOutputStream()
+                    output.write(byteArrayOf(0x05, 0x01, 0x00))
+                    output.flush()
+                    val greeting = readExact(input, 2)
+                    if (greeting[0] != 0x05.toByte() || greeting[1] != 0x00.toByte()) {
+                        throw java.io.IOException("SOCKS5 no-auth negotiation rejected")
+                    }
+
+                    val hostBytes = java.net.IDN.toASCII(host).toByteArray(Charsets.US_ASCII)
+                    require(hostBytes.isNotEmpty() && hostBytes.size <= 255) { "Invalid ping target hostname" }
+                    val request = ByteArray(7 + hostBytes.size)
+                    request[0] = 0x05
+                    request[1] = 0x01
+                    request[2] = 0x00
+                    request[3] = 0x03
+                    request[4] = hostBytes.size.toByte()
+                    System.arraycopy(hostBytes, 0, request, 5, hostBytes.size)
+                    request[5 + hostBytes.size] = ((port ushr 8) and 0xFF).toByte()
+                    request[6 + hostBytes.size] = (port and 0xFF).toByte()
+                    output.write(request)
+                    output.flush()
+
+                    val reply = readExact(input, 4)
+                    if (reply[0] != 0x05.toByte()) {
+                        throw java.io.IOException("Invalid SOCKS5 CONNECT response")
+                    }
+                    val replyCode = reply[1].toInt() and 0xFF
+                    if (replyCode != 0) {
+                        throw java.io.IOException("SOCKS5 CONNECT rejected (code=$replyCode)")
+                    }
+                    when (reply[3].toInt() and 0xFF) {
+                        0x01 -> readExact(input, 6)
+                        0x03 -> {
+                            val length = readExact(input, 1)[0].toInt() and 0xFF
+                            readExact(input, length + 2)
+                        }
+                        0x04 -> readExact(input, 18)
+                        else -> throw java.io.IOException("Invalid SOCKS5 bound-address type")
+                    }
+                }
+
+                ((System.nanoTime() - startedAt) / 1_000_000L) to null
             }
         } catch (e: Exception) {
             -1L to classifyPingFailure("TCP", e)
         }
+    }
+
+    private fun readExact(input: java.io.InputStream, size: Int): ByteArray {
+        val bytes = ByteArray(size)
+        var offset = 0
+        while (offset < size) {
+            val count = input.read(bytes, offset, size - offset)
+            if (count < 0) throw java.io.EOFException("SOCKS5 response ended early")
+            offset += count
+        }
+        return bytes
     }
 
     private fun measureHttpWarm(
