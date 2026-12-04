@@ -158,7 +158,19 @@ object IpInfoRepository {
                 } else {
                     runningJob?.cancel()
                     val createdJob = launch(start = CoroutineStart.LAZY) {
-                        _ipInfo.value = _ipInfo.value.copy(isLoading = true, error = null)
+                        // Never leave a direct-network IP on the dashboard while a tunnel
+                        // egress lookup is running. Keep only the last verified tunnel IP;
+                        // otherwise show a neutral loading state until the proxy probe wins.
+                        if (useProxy) {
+                            val previousExit = _tunnelExitIpInfo.value
+                            _ipInfo.value = if (previousExit.ip.isNotBlank()) {
+                                previousExit.copy(isLoading = true, error = null)
+                            } else {
+                                IpInfo(isLoading = true)
+                            }
+                        } else {
+                            _ipInfo.value = _ipInfo.value.copy(isLoading = true, error = null)
+                        }
                         withContext(Dispatchers.Default) {
                             if (!useProxy) {
                                 LogRepository.i("Querying public IP (direct)...", "IpWhois")
@@ -195,14 +207,23 @@ object IpInfoRepository {
                                 LogRepository.w("SOCKS proxy lookup stopped without response.", "IpWhois")
                             }
                             LogRepository.w("${if (useProxy) "SOCKS proxy" else "Direct"} IP lookup failed after all attempts.", "IpWhois")
-                            val prev = _ipInfo.value
-                            if (prev.ip.isNotEmpty()) {
-                                _ipInfo.value = prev.copy(isLoading = false, error = null)
+                            if (useProxy) {
+                                // A failed egress lookup must never fall back to _ipInfo's
+                                // former direct result: that makes the app report the phone's
+                                // real IP as though it were the active VPN exit.
+                                val previousExit = _tunnelExitIpInfo.value
+                                _ipInfo.value = if (previousExit.ip.isNotBlank()) {
+                                    previousExit.copy(isLoading = false, error = "Proxy Lookup Failed")
+                                } else {
+                                    IpInfo(isLoading = false, error = "Proxy Lookup Failed")
+                                }
                             } else {
-                                _ipInfo.value = prev.copy(
-                                    isLoading = false,
-                                    error = if (useProxy) "Proxy Lookup Failed" else "Direct Lookup Failed"
-                                )
+                                val prev = _ipInfo.value
+                                _ipInfo.value = if (prev.ip.isNotEmpty()) {
+                                    prev.copy(isLoading = false, error = null)
+                                } else {
+                                    prev.copy(isLoading = false, error = "Direct Lookup Failed")
+                                }
                             }
                         }
                     }
