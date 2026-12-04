@@ -260,21 +260,10 @@ actual fun ProtonVpnWebView(
                     Button(
                         onClick = {
                             val clipText = clipboardManager.getText()?.text.orEmpty()
-                            if (clipText.startsWith("AETHER_FXA_ERROR:")) {
-                                feedbackMsg = clipText
+                            if (clipText.contains("[Interface]") && clipText.contains("[Peer]")) {
+                                onConfigExtracted(clipText)
                             } else {
-                                val hasSession = clipText.contains("sessionToken") &&
-                                    Regex("[0-9a-fA-F]{64}").containsMatchIn(clipText)
-                                val hasOAuth = clipText.contains("access_token")
-                                val hasJwt = clipText.startsWith("eyJ") && clipText.count { it == '.' } == 2
-                                val hasBundle = clipText.startsWith("fxa:", ignoreCase = true)
-                                if (hasSession || hasOAuth || hasJwt || hasBundle) {
-                                    val emailMatch = Regex(""""email"\\s*:\\s*"([^"]+)"""").find(clipText)
-                                    val extractedEmail = emailMatch?.groupValues?.get(1).orEmpty()
-                                    onTokenExtracted(extractedEmail, clipText)
-                                } else {
-                                    feedbackMsg = "Clipboard does not contain a valid Firefox sessionToken or OAuth token. Copy the command result from accounts.firefox.com."
-                                }
+                                localErrorBanner = "Clipboard does not contain a valid WireGuard config"
                             }
                         },
                         modifier = Modifier.weight(1f).height(46.dp),
@@ -435,15 +424,21 @@ actual fun FirefoxVpnWebView(
                             ) {
                                 clipText = clipText.substring(1, clipText.length - 1).trim()
                             }
-                            if (clipText.contains("\\\"sessionToken\\\"")) {
-                                clipText = clipText.replace("\\\"", "\"")
-                            }
-                            if (clipText.isNotEmpty()) {
-                                val emailMatch = Regex(""""email"\s*:\s*"([^"]+)"""").find(clipText)
-                                val extractedEmail = emailMatch?.groupValues?.get(1).orEmpty()
-                                onTokenExtracted(extractedEmail, clipText)
+                            if (clipText.startsWith("AETHER_FXA_ERROR:")) {
+                                feedbackMsg = clipText
                             } else {
-                                feedbackMsg = "Clipboard is empty."
+                                val hasSession = clipText.contains("sessionToken") &&
+                                    Regex("[0-9a-fA-F]{64}").containsMatchIn(clipText)
+                                val hasOAuth = clipText.contains("access_token")
+                                val hasJwt = clipText.startsWith("eyJ") && clipText.count { it == '.' } == 2
+                                val hasBundle = clipText.startsWith("fxa:", ignoreCase = true)
+                                if (hasSession || hasOAuth || hasJwt || hasBundle) {
+                                    val emailMatch = Regex(""""email"\s*:\s*"([^"]+)"""").find(clipText)
+                                    val extractedEmail = emailMatch?.groupValues?.get(1).orEmpty()
+                                    onTokenExtracted(extractedEmail, clipText)
+                                } else {
+                                    feedbackMsg = "Clipboard does not contain a valid Firefox sessionToken or OAuth token. Copy the command result from accounts.firefox.com."
+                                }
                             }
                         },
                         modifier = Modifier.weight(1f).height(46.dp),
