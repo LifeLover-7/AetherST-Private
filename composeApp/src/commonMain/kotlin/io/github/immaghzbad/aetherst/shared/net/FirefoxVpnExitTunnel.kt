@@ -3454,6 +3454,22 @@ class FirefoxVpnExitTunnel(
                 if (sessHex == null && oauthTok == null && !bundle.cachedJwt.isNullOrBlank()) {
                     return@runCatching bundle.cachedJwt
                 }
+                // Desktop browser sign-in can happen before Aether Layer-1 is connected.
+                // In that case preserve the long-lived FxA session token now; the live
+                // ProxyPass JWT will be minted through the verified Layer-1 SOCKS port
+                // when Firefox VPN is actually started.
+                val socksReady = runCatching {
+                    Socket().use { probe ->
+                        probe.connect(InetSocketAddress(socksHost, socksPort), 350)
+                        true
+                    }
+                }.getOrDefault(false)
+                if (!socksReady) {
+                    if (!sessHex.isNullOrBlank()) return@runCatching "fxa:$sessHex"
+                    if (!oauthTok.isNullOrBlank()) return@runCatching oauthTok
+                    if (!bundle.cachedJwt.isNullOrBlank()) return@runCatching bundle.cachedJwt
+                }
+
                 val client = buildClient(socksHost, socksPort, timeoutSec = 15)
                 var proxyPassJwt: String? = null
                 if (!oauthTok.isNullOrBlank()) {
