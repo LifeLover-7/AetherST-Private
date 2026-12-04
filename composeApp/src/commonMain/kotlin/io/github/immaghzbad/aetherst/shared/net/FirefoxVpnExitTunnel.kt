@@ -770,7 +770,10 @@ class FirefoxVpnExitTunnel(
         }
 
         val firstAttempt = session.openConnectStream(targetHost, targetPort)
-        if (firstAttempt != null) return firstAttempt
+        if (firstAttempt != null) {
+            if (session.lastConnectUsedHttp1Fallback) h1EdgeConnectVerified = true
+            return firstAttempt
+        }
 
         // A remote GOAWAY/EOF can leave SSLSocket.isConnected=true. In that case the
         // previous code kept reusing a dead H2 transport and every SOCKS CONNECT failed.
@@ -993,6 +996,11 @@ class FirefoxVpnExitTunnel(
         private val parallelDialRoutes: Int = 1
     ) {
         @Volatile var negotiatedProtocol: String = "h2"
+            private set
+
+        // Set when the most recent CONNECT request succeeded through the HTTP/1.1
+        // fallback. The owning FirefoxVpnExitTunnel uses this to prefer H1 next time.
+        @Volatile var lastConnectUsedHttp1Fallback: Boolean = false
             private set
 
         @Volatile var preferredAuthScheme: String = "Bearer"
@@ -1554,6 +1562,7 @@ class FirefoxVpnExitTunnel(
         }
 
         fun openConnectStream(targetHost: String, targetPort: Int, timeoutMs: Long = 10_000L): H2Stream? {
+            lastConnectUsedHttp1Fallback = false
             if (!isAlive() || !runningCheck()) {
                 if (lastStageFailure.isNullOrBlank()) {
                     lastStageFailure = if (!runningCheck()) "Cancelled by user" else (lastGoAwaySummary ?: "H2 session is not alive")
@@ -1691,7 +1700,7 @@ class FirefoxVpnExitTunnel(
             }
             val h1Stream = openHttp1ConnectStream(targetHost, targetPort, timeoutMs)
             if (h1Stream != null) {
-                h1EdgeConnectVerified = true
+                lastConnectUsedHttp1Fallback = true
                 LogRepository.i(
                     "[FirefoxVpn] HTTP/1.1 CONNECT fallback succeeded for $authority; preferring H1 for subsequent data streams",
                     "FirefoxVpn"
