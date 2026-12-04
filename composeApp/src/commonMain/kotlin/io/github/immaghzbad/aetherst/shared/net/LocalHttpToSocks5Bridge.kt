@@ -282,7 +282,9 @@ class LocalHttpToSocks5Bridge(
         ): Int {
             val primaryPort = config.socksPort.toIntOrNull()?.takeIf { it in 1..65535 } ?: 2020
             if (isDesktopPlatform) {
-                return primaryPort
+                return ActiveProxyProvider.layer1SocksPort
+                    ?.takeIf { it in 1..65535 }
+                    ?: primaryPort
             }
             val fallbackLayer1Port = ActiveProxyProvider.layer1SocksPort?.takeIf { it in 1..65535 } ?: primaryPort
             return when (config.exitNodeMode) {
