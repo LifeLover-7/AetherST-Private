@@ -427,6 +427,7 @@ actual object ConnectionController {
             }
 
             ensureAttemptActive(attemptId)
+            ActiveProxyProvider.layer1SocksPort = internalCoreSocks
             _status.value = ConnectionStatus.DATAPLANE_VALIDATED
 
             var effectiveUpstreamPort = internalCoreSocks
@@ -2197,6 +2198,7 @@ actual object ConnectionController {
             try { CloakController.stop() } catch (_: Throwable) {}
 
             ActiveProxyProvider.psiphonProxyUrl = null
+            ActiveProxyProvider.layer1SocksPort = null
             ActiveProxyProvider.customWgPort = null
             ActiveProxyProvider.firefoxVpnPort = null
             ActiveProxyProvider.customSocks5Port = null
