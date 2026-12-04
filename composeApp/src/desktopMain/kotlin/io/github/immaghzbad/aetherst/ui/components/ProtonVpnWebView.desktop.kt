@@ -260,14 +260,12 @@ actual fun ProtonVpnWebView(
                     Button(
                         onClick = {
                             val clipText = clipboardManager.getText()?.text.orEmpty()
-                            if (clipText.contains("\\\\"sessionToken\\\\"")) {
-                                clipText = clipText.replace("\\\\\"", "\"")
-                            }
                             if (clipText.startsWith("AETHER_FXA_ERROR:")) {
                                 feedbackMsg = clipText
                             } else {
-                                val hasSession = Regex(""""sessionToken"\\s*:\\s*"[0-9a-fA-F]{64}"""").containsMatchIn(clipText)
-                                val hasOAuth = Regex(""""access_token"\\s*:\\s*"[^"]+"""").containsMatchIn(clipText)
+                                val hasSession = clipText.contains("sessionToken") &&
+                                    Regex("[0-9a-fA-F]{64}").containsMatchIn(clipText)
+                                val hasOAuth = clipText.contains("access_token")
                                 val hasJwt = clipText.startsWith("eyJ") && clipText.count { it == '.' } == 2
                                 val hasBundle = clipText.startsWith("fxa:", ignoreCase = true)
                                 if (hasSession || hasOAuth || hasJwt || hasBundle) {
