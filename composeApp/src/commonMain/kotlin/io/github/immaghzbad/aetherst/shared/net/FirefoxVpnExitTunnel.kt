@@ -58,6 +58,25 @@ import javax.net.ssl.SSLSocketFactory
 import kotlin.concurrent.thread
 
 /**
+ * Fastly MASQUE edges use Bearer proxy-pass authentication for both HTTP/2 and
+ * the HTTP/1.1 fallback. Keep legacy edge preference for non-MASQUE servers.
+ */
+internal fun firefoxHttp1ConnectAuthSchemes(
+    edgeHost: String,
+    edgePort: Int,
+    preferredAuthScheme: String
+): List<String> {
+    val isFastlyMasque = edgeHost.contains("fastly-masque.net", ignoreCase = true) || edgePort == 2499
+    return if (isFastlyMasque) {
+        listOf("Bearer")
+    } else if (preferredAuthScheme == "ProxyPass") {
+        listOf("ProxyPass", "Bearer")
+    } else {
+        listOf("Bearer", "ProxyPass")
+    }
+}
+
+/**
  * Exception thrown when Firefox Accounts requires a 6-digit email verification code
  * on a newly created sessionToken before issuing OAuth tokens.
  */
@@ -1485,7 +1504,7 @@ class FirefoxVpnExitTunnel(
 
             while (runningCheck()) {
                 val tokenVal = proxyPassProvider().trim()
-                val schemes = if (preferredAuthScheme == "ProxyPass") listOf("ProxyPass", "Bearer") else listOf("Bearer", "ProxyPass")
+                val schemes = firefoxHttp1ConnectAuthSchemes(edgeHost, edgePort, preferredAuthScheme)
                 var sawFastlyAuthFailure = false
 
                 for (scheme in schemes) {
