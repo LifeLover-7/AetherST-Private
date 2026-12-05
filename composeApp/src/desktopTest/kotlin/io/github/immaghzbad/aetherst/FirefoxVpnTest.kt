@@ -964,7 +964,8 @@ class FirefoxVpnTest {
                 candidates.any { it.host.contains("fastly-masque", ignoreCase = true) && it.port == 443 }
             )
 
-            // A cached edge from another country must never override an explicit desktop selection.
+            // A stale cache entry and Remote Settings records from other regions must not
+            // silently override an explicit desktop country selection.
             FirefoxVpnExitTunnel.rememberWorkingEdge(
                 "US",
                 FirefoxVpnExitTunnel.EdgeEndpoint("cached-gh.m1.fastly-masque.net", 2499, "GH")
@@ -1273,4 +1274,3 @@ class FirefoxVpnTest {
         }
     }
 }
-

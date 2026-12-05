@@ -38,9 +38,15 @@ object IpInfoRepository {
     @Volatile private var activeFetchJob: kotlinx.coroutines.Job? = null
     @Volatile private var activeFetchKey: String? = null
     private val fetchResetGeneration = java.util.concurrent.atomic.AtomicLong(0)
+    @Volatile private var verifiedTunnelExitIp: String? = null
     private val probeTimeoutMs: Long get() = if (isDesktop) 7000L else 8000L
 
     data class ExitCountry(val ip: String, val countryCode: String, val source: String)
+
+    internal fun matchesVerifiedTunnelExitIp(verifiedIp: String?, observedIp: String): Boolean {
+        val expected = verifiedIp?.trim().orEmpty()
+        return expected.isEmpty() || expected.equals(observedIp.trim(), ignoreCase = true)
+    }
 
     private val geoProviders = setOf(
         IpInfoProvider.CLOUDFLARE,
@@ -145,7 +151,8 @@ object IpInfoRepository {
     }
 
     suspend fun fetchIpInfo(socksHost: String = "127.0.0.1", socksPort: Int = 2020, useProxy: Boolean = true, provider: IpInfoProvider = IpInfoProvider.AUTO) {
-        val fetchKey = socksHost + "|" + socksPort + "|" + useProxy + "|" + provider.name + "|" + fetchResetGeneration.get()
+        val requestGeneration = fetchResetGeneration.get()
+        val fetchKey = socksHost + "|" + socksPort + "|" + useProxy + "|" + provider.name + "|" + requestGeneration
 
         coroutineScope {
             // Several lifecycle/UI observers can request the same exit-IP refresh at once.
@@ -175,7 +182,9 @@ object IpInfoRepository {
                             if (!useProxy) {
                                 LogRepository.i("Querying public IP (direct)...", "IpWhois")
                                 val rawResult = fetchParallelDirect(provider)
+                                if (fetchResetGeneration.get() != requestGeneration) return@withContext
                                 val result = enrichCountryIfMissing(rawResult)
+                                if (fetchResetGeneration.get() != requestGeneration) return@withContext
                                 if (result != null) {
                                     val cleanDirect = result.copy(isLoading = false, error = null)
                                     _directIpInfo.value = cleanDirect
@@ -186,15 +195,31 @@ object IpInfoRepository {
                             } else {
                                 val maxAttempts = if (isDesktop) 2 else 4
                                 for (attempt in 1..maxAttempts) {
-                                    if (!isActive || !isProxyPortReachable(socksHost, socksPort)) {
+                                    if (!isActive || fetchResetGeneration.get() != requestGeneration || !isProxyPortReachable(socksHost, socksPort)) {
                                         LogRepository.i("Aborting proxy IP lookup because $socksHost:$socksPort is no longer listening", "IpWhois")
                                         break
                                     }
                                     LogRepository.i("Querying public IP via tunnel ($socksHost:$socksPort) attempt $attempt/$maxAttempts...", "IpWhois")
                                     val rawResult = fetchParallelViaProxy(socksHost, socksPort, provider)
+                                    if (fetchResetGeneration.get() != requestGeneration) return@withContext
                                     val result = enrichCountryIfMissing(rawResult, socksHost, socksPort)
+                                    if (fetchResetGeneration.get() != requestGeneration) return@withContext
                                     if (result != null && result.ip.isNotEmpty()) {
-                                        val cleanExit = result.copy(isLoading = false, error = null)
+                                        val verifiedIp = verifiedTunnelExitIp
+                                        if (!matchesVerifiedTunnelExitIp(verifiedIp, result.ip)) {
+                                            LogRepository.w(
+                                                "Ignoring provider IP ${result.ip}; it disagrees with the verified WireGuard exit $verifiedIp",
+                                                "IpWhois"
+                                            )
+                                            if (attempt < maxAttempts) delay(450.milliseconds)
+                                            continue
+                                        }
+                                        val verifiedInfo = _tunnelExitIpInfo.value
+                                        val cleanExit = if (!verifiedIp.isNullOrBlank() && verifiedInfo.ip == verifiedIp.trim()) {
+                                            verifiedInfo.copy(isLoading = false, error = null)
+                                        } else {
+                                            result.copy(isLoading = false, error = null)
+                                        }
                                         _tunnelExitIpInfo.value = cleanExit
                                         _ipInfo.value = cleanExit
                                         LogRepository.i("Tunnel IP: ${cleanExit.ip} (${cleanExit.country}) [${cleanExit.countryCode}]", "IpWhois")
@@ -206,6 +231,7 @@ object IpInfoRepository {
                                 }
                                 LogRepository.w("SOCKS proxy lookup stopped without response.", "IpWhois")
                             }
+                            if (fetchResetGeneration.get() != requestGeneration) return@withContext
                             LogRepository.w("${if (useProxy) "SOCKS proxy" else "Direct"} IP lookup failed after all attempts.", "IpWhois")
                             if (useProxy) {
                                 // A failed egress lookup must never fall back to _ipInfo's
@@ -868,6 +894,9 @@ object IpInfoRepository {
     }
 
     fun updateFromExitLine(ip: String, countryCode: String, colo: String = "") {
+        verifiedTunnelExitIp = ip.trim().takeIf { it.isNotEmpty() }
+        // A refresh started before this verification can only describe an earlier layer or route.
+        fetchResetGeneration.incrementAndGet()
         val upperCountry = countryCode.trim().uppercase()
         val flag = getFlagEmoji(upperCountry)
         val current = _ipInfo.value
@@ -890,6 +919,7 @@ object IpInfoRepository {
 
     fun reset() {
         fetchResetGeneration.incrementAndGet()
+        verifiedTunnelExitIp = null
         activeFetchJob?.cancel()
         activeFetchJob = null
         activeFetchKey = null

@@ -654,7 +654,7 @@ actual object ConnectionController {
                 val resolved = IpInfoRepository.ipInfo.value
                 if (effectiveConfig.exitNodeMode == ExitNodeMode.DIRECT && resolved.countryCode.equals("IR", ignoreCase = true)) {
                     LogRepository.w(
-                        "[ExitGuard] Tunnel egress IP (${resolved.ip}) resolved to IR â€” Cloudflare WARP routed through a domestic/nearby PoP; try Gool/MIM with Verified scan or Layer-2 (Custom WireGuard/Psiphon) to change exit country.",
+                        "[ExitGuard] Tunnel egress IP (${resolved.ip}) resolved to IR — Cloudflare WARP routed through a domestic/nearby PoP; try Gool/MIM with Verified scan or Layer-2 (Custom WireGuard/Psiphon) to change exit country.",
                         "ExitGuard"
                     )
                 }
@@ -786,7 +786,7 @@ actual object ConnectionController {
             HotspotTunnelStatusRegistry.update {
                 it.copy(
                     stageMessage = "Stage 3/6: Verifying end-to-end internet connectivity via $gatewayIp:$verifiedPort...",
-                    socksProbeStatus = "Handshake OK â€” Verifying E2E HTTP..."
+                    socksProbeStatus = "Handshake OK — Verifying E2E HTTP..."
                 )
             }
             val phoneE2eOk = verifyLayer1EgressConnectivity(gatewayIp, verifiedPort, timeoutMs = 2_500L)
@@ -936,7 +936,7 @@ actual object ConnectionController {
             HotspotTunnelStatusRegistry.update {
                 it.copy(
                     active = true,
-                    stageMessage = "Connected â€” Full-System Wintun via Android Hotspot ($gatewayIp:$verifiedPort)",
+                    stageMessage = "Connected — Full-System Wintun via Android Hotspot ($gatewayIp:$verifiedPort)",
                     lastError = null
                 )
             }
@@ -1101,7 +1101,7 @@ actual object ConnectionController {
                                 targetSocksEndpoint = "$currentGw:$currentPort",
                                 socksProbeStatus = "Verified ($currentGw:$currentPort SOCKS5 + E2E OK)",
                                 tunAdapterStatus = "Active (${TunHelper.TUN_NAME} ${TunHelper.TUN_IPV4})",
-                                stageMessage = "Connected â€” Full-System Wintun via Android Hotspot ($currentGw:$currentPort)",
+                                stageMessage = "Connected — Full-System Wintun via Android Hotspot ($currentGw:$currentPort)",
                                 lastError = null
                             )
                         }
@@ -2342,4 +2342,3 @@ actual object ConnectionController {
         }
     }
 }
-

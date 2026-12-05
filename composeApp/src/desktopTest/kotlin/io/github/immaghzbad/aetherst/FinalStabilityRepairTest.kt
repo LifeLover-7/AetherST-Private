@@ -654,6 +654,15 @@ class FinalStabilityRepairTest {
     }
 
     @Test
+    fun providerRefreshCannotReplaceVerifiedWireGuardExitIp() {
+        assertTrue(IpInfoRepository.matchesVerifiedTunnelExitIp("72.251.221.4", "72.251.221.4"))
+        assertTrue(IpInfoRepository.matchesVerifiedTunnelExitIp("2001:db8::1", "2001:DB8::1"))
+        assertTrue(IpInfoRepository.matchesVerifiedTunnelExitIp(null, "104.28.214.161"))
+        assertTrue(IpInfoRepository.matchesVerifiedTunnelExitIp("", "104.28.214.161"))
+        assertTrue(!IpInfoRepository.matchesVerifiedTunnelExitIp("72.251.221.4", "104.28.214.161"))
+    }
+
+    @Test
     fun fetchExitCountryWinnerRaceDoesNotWaitForStalledProvider() = runBlocking {
         val stalledCancelled = AtomicBoolean(false)
         val startedMs = System.currentTimeMillis()
