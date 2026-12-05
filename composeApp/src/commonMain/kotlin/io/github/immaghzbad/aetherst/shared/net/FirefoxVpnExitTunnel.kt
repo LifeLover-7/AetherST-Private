@@ -126,7 +126,8 @@ class FirefoxVpnExitTunnel(
     private val primarySocksHost: String = "127.0.0.1",
     private val primarySocksPort: Int = 2020,
     val localListenPort: Int = 10810,
-    private val keepWinningEdgeActiveAfterRace: Boolean = false
+    private val keepWinningEdgeActiveAfterRace: Boolean = false,
+    private val strictCountrySelection: Boolean = false
 ) {
     private val isRunning = AtomicBoolean(false)
     @Volatile private var socksServerSocket: ServerSocket? = null
@@ -450,7 +451,7 @@ class FirefoxVpnExitTunnel(
                     preVerifiedExitIp = winIp
                     warmHttp1Pool.switchEdge("${winEdge.host}:${winEdge.port}")
                     h1EdgeConnectVerified = (winSession.negotiatedProtocol == "http/1.1")
-                    rememberWorkingEdge(country.trim(), winEdge)
+                    rememberSuccessfulEdge(winEdge)
                     LogRepository.i(
                         "[FirefoxVpn] [6/10] Edge ${winEdge.host}:${winEdge.port} VERIFIED (ALPN=${winSession.negotiatedProtocol}, Auth=${winSession.preferredAuthScheme}, Exit IP=$winIp).",
                         "FirefoxVpn"
@@ -707,7 +708,7 @@ class FirefoxVpnExitTunnel(
                     warmHttp1Pool.switchEdge("${candidate.host}:${candidate.port}")
                     LogRepository.i("[FirefoxVpn] Rotated H2 session cleanly to ${candidate.host}:${candidate.port}", "FirefoxVpn")
                 }
-                rememberWorkingEdge(country.trim(), candidate)
+                rememberSuccessfulEdge(candidate)
                 prewarmDohAsync()
                 return session
             }
@@ -735,6 +736,12 @@ class FirefoxVpnExitTunnel(
             LogRepository.i("[FirefoxVpn] Refreshed ProxyPass JWT immediately after x-fastly-proxy-auth-failed", "FirefoxVpn")
         }
         return fresh
+    }
+
+    private fun rememberSuccessfulEdge(edge: EdgeEndpoint) {
+        // Desktop must not pin a fallback edge from another country under the user's selection.
+        val cacheKey = if (strictCountrySelection) edge.countryCode else country.trim()
+        rememberWorkingEdge(cacheKey, edge)
     }
 
     private fun prewarmHttp1PoolAsync() {
@@ -3113,16 +3120,19 @@ class FirefoxVpnExitTunnel(
             socksPort: Int,
             workingDir: String? = null,
             runningCheck: () -> Boolean = { true },
-            clientSink: ((OkHttpClient) -> Unit)? = null
+            clientSink: ((OkHttpClient) -> Unit)? = null,
+            strictCountrySelection: Boolean = false
         ): List<EdgeEndpoint> {
             val results = mutableListOf<EdgeEndpoint>()
             val trimmedSpec = countryCode.trim()
+            val isAutoSelection = trimmedSpec.isBlank() || trimmedSpec.equals("AUTO", ignoreCase = true)
+            val allowCrossCountryFallback = !strictCountrySelection || isAutoSelection
             val explicitHostPort = when {
                 trimmedSpec.contains("|") -> trimmedSpec.substringAfter("|").trim()
                 trimmedSpec.contains(".") -> trimmedSpec
                 else -> null
             }
-            val targetCc = normalizeEdgeCacheKey(trimmedSpec)
+            val targetCc = if (strictCountrySelection && isAutoSelection) "US" else normalizeEdgeCacheKey(trimmedSpec)
             if (!explicitHostPort.isNullOrBlank()) {
                 val h = explicitHostPort.substringBefore(":").trim()
                 val pt = explicitHostPort.substringAfter(":", "2499").toIntOrNull() ?: 2499
@@ -3131,7 +3141,9 @@ class FirefoxVpnExitTunnel(
                 }
             } else {
                 lastKnownGoodEdgeByCountry[targetCc]?.let { cachedFastEdge ->
-                    results.add(cachedFastEdge)
+                    if (allowCrossCountryFallback || cachedFastEdge.countryCode.equals(targetCc, ignoreCase = true)) {
+                        results.add(cachedFastEdge)
+                    }
                 }
             }
 
@@ -3153,9 +3165,11 @@ class FirefoxVpnExitTunnel(
                     }
                 }
                 results.addAll(expanded.filter { it.countryCode.equals(targetCc, ignoreCase = true) })
-                results.addAll(expanded.filter { it.countryCode.equals("REC", ignoreCase = true) })
-                results.addAll(expanded.filter { it.countryCode.equals("US", ignoreCase = true) })
-                results.addAll(expanded)
+                if (allowCrossCountryFallback) {
+                    results.addAll(expanded.filter { it.countryCode.equals("REC", ignoreCase = true) })
+                    results.addAll(expanded.filter { it.countryCode.equals("US", ignoreCase = true) })
+                    results.addAll(expanded)
+                }
             }
 
             // Mozilla Fastly MASQUE/CONNECT edges serve *.m1.fastly-masque.net exclusively on port 2499;
@@ -3190,17 +3204,19 @@ class FirefoxVpnExitTunnel(
             fallbackHostsByCountry[targetCc]?.let { host ->
                 results.add(EdgeEndpoint(host, 2499, targetCc))
             }
-            results.addAll(
-                listOf(
-                    EdgeEndpoint("p.m1.fastly-masque.net", 2499, "REC"),
-                    EdgeEndpoint("us.m1.fastly-masque.net", 2499, "US"),
-                    EdgeEndpoint("muc139.m1.fastly-masque.net", 2499, "DE"),
-                    EdgeEndpoint("ehrd229.m1.fastly-masque.net", 2499, "NL"),
-                    EdgeEndpoint("eglc860.m1.fastly-masque.net", 2499, "GB"),
-                    EdgeEndpoint("ca.m1.fastly-masque.net", 2499, "CA"),
-                    EdgeEndpoint("lfpb115.m1.fastly-masque.net", 2499, "FR")
+            if (allowCrossCountryFallback) {
+                results.addAll(
+                    listOf(
+                        EdgeEndpoint("p.m1.fastly-masque.net", 2499, "REC"),
+                        EdgeEndpoint("us.m1.fastly-masque.net", 2499, "US"),
+                        EdgeEndpoint("muc139.m1.fastly-masque.net", 2499, "DE"),
+                        EdgeEndpoint("ehrd229.m1.fastly-masque.net", 2499, "NL"),
+                        EdgeEndpoint("eglc860.m1.fastly-masque.net", 2499, "GB"),
+                        EdgeEndpoint("ca.m1.fastly-masque.net", 2499, "CA"),
+                        EdgeEndpoint("lfpb115.m1.fastly-masque.net", 2499, "FR")
+                    )
                 )
-            )
+            }
             return results.distinctBy { "${it.host.lowercase()}:${it.port}" }
         }
 

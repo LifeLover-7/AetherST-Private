@@ -964,6 +964,22 @@ class FirefoxVpnTest {
                 candidates.any { it.host.contains("fastly-masque", ignoreCase = true) && it.port == 443 }
             )
 
+            // A cached edge from another country must never override an explicit desktop selection.
+            FirefoxVpnExitTunnel.rememberWorkingEdge(
+                "US",
+                FirefoxVpnExitTunnel.EdgeEndpoint("cached-gh.m1.fastly-masque.net", 2499, "GH")
+            )
+            val strictUsCandidates = FirefoxVpnExitTunnel.resolveCountryExitCandidates(
+                countryCode = "US",
+                socksHost = "127.0.0.1",
+                socksPort = deadSocksPort,
+                workingDir = tempDir.absolutePath,
+                strictCountrySelection = true
+            )
+            assertTrue(strictUsCandidates.isNotEmpty())
+            assertTrue(strictUsCandidates.all { it.countryCode.equals("US", ignoreCase = true) })
+            assertFalse(strictUsCandidates.any { it.host == "cached-gh.m1.fastly-masque.net" })
+
             FirefoxVpnExitTunnel.rememberWorkingEdge(
                 "DE",
                 FirefoxVpnExitTunnel.EdgeEndpoint("fast-de.m1.fastly-masque.net", 2499, "DE")

@@ -562,7 +562,8 @@ actual object ConnectionController {
                     primarySocksHost = "127.0.0.1",
                     primarySocksPort = internalCoreSocks,
                     localListenPort = ffListenPort,
-                    keepWinningEdgeActiveAfterRace = true
+                    keepWinningEdgeActiveAfterRace = true,
+                    strictCountrySelection = true
                 )
                 val started = runCatching { tunnel.start() }.getOrDefault(false)
                 if (started) {
@@ -1535,7 +1536,8 @@ actual object ConnectionController {
                             primarySocksHost = "127.0.0.1",
                             primarySocksPort = internalCoreSocks,
                             localListenPort = fPort,
-                            keepWinningEdgeActiveAfterRace = true
+                            keepWinningEdgeActiveAfterRace = true,
+                            strictCountrySelection = true
                         )
                         if (!tunnel.start()) return@runCatching false
                         firefoxVpnTunnel = tunnel
@@ -1717,7 +1719,8 @@ actual object ConnectionController {
                                     primarySocksHost = "127.0.0.1",
                                     primarySocksPort = internalCoreSocks,
                                     localListenPort = fPort,
-                                    keepWinningEdgeActiveAfterRace = true
+                                    keepWinningEdgeActiveAfterRace = true,
+                                    strictCountrySelection = true
                                 )
                                 if (!tunnel.start()) throw IllegalStateException(tunnel.lastErrorMessage ?: "Firefox reconnect failed")
                                 firefoxVpnTunnel = tunnel
