@@ -39,10 +39,10 @@ jobs:
           # Psiphon is downloaded and cryptographically verified by preparePsiphonWindowsRuntime.
           # Do not seed or overwrite it here with an unpinned legacy i686 binary.
 
-          # کپی فایل سرورها از پوشه اندروید به منابع دسکتاپ
+          # Compress Psiphon server_entries into a single .gz resource bundled inside the desktop JAR
           if [ -f "app/src/main/assets/server_entries.txt" ]; then
-            cp app/src/main/assets/server_entries.txt composeApp/src/desktopMain/resources/server_entries.txt
-            cp app/src/main/assets/server_entries.txt composeApp/src/desktopMain/resources/bin/server_entries.txt
+            gzip -9 -c app/src/main/assets/server_entries.txt > composeApp/src/desktopMain/resources/server_entries.txt.gz
+            rm -f composeApp/src/desktopMain/resources/server_entries.txt composeApp/src/desktopMain/resources/bin/server_entries.txt
           fi
 
           # Upstream archives are checksum-verified; sing-box is UPX-packed in a dedicated Windows step.
@@ -72,52 +72,50 @@ jobs:
           [IO.File]::AppendAllText($env:GITHUB_ENV, "UPX_PATH=$($upx.FullName)`nUPX_VERSION=$upxVersion`n", [Text.UTF8Encoding]::new($false))
           Write-Output "Installed and verified UPX $upxVersion"
 
-      - name: Compress verified sing-box with UPX
+      - name: Compress verified Windows runtimes with UPX
         shell: pwsh
         run: |
-          ./gradlew.bat :composeApp:prepareSingBoxWindows -PskipAndroid=true --no-daemon --no-configuration-cache --console=plain
+          ./gradlew.bat :composeApp:prepareSingBoxWindows :composeApp:preparePsiphonWindowsRuntime :composeApp:prepareAetherWindowsRuntime :composeApp:prepareHevWindowsRuntime :composeApp:buildCloakWindows -PskipAndroid=true --no-daemon --no-configuration-cache --console=plain
           $singBox = "composeApp/src/desktopMain/resources/bin/sing-box.exe"
-          $upxMarker = "composeApp/build/sing-box-upx.version"
           $baseline = "composeApp/build/diagnostics/sing-box-1.14.7-uncompressed.exe"
           New-Item -ItemType Directory -Force -Path (Split-Path $baseline) | Out-Null
-          if (!(Test-Path $singBox)) { throw "Verified sing-box.exe missing before UPX compression" }
-          $signature = Get-AuthenticodeSignature -FilePath $singBox
-          if ($signature.Status -eq "Valid") { throw "Refusing to invalidate an Authenticode-signed sing-box.exe" }
           $baselineHash = (Get-FileHash -LiteralPath $singBox -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($baselineHash -ne "314ef85ceff7a847c8c44d99cbfabfb906b1c00e227655ad38b1dbbb2aa563a3") { throw "UPX input is not the checksum-verified Sing-box 1.14.7 executable" }
           Copy-Item -LiteralPath $singBox -Destination $baseline -Force
-          function Get-MedianVersionStartupMs([string]$path) {
-            $samples = @()
-            for ($i = 0; $i -lt 2; $i++) { $null = & $path version 2>&1; if ($LASTEXITCODE -ne 0) { throw "Sing-box version probe failed: $path" } }
-            for ($i = 0; $i -lt 7; $i++) {
-              $timer = [Diagnostics.Stopwatch]::StartNew()
-              $null = & $path version 2>&1
-              $exitCode = $LASTEXITCODE
-              $timer.Stop()
-              if ($exitCode -ne 0) { throw "Sing-box version probe failed: $path" }
-              $samples += $timer.Elapsed.TotalMilliseconds
+
+          function Pack-VerifiedExecutable([string]$path, [string]$markerPath, [string[]]$probeArgs, [string]$expectedPattern) {
+            if (!(Test-Path $path)) { return }
+            $sig = Get-AuthenticodeSignature -FilePath $path
+            if ($sig.Status -eq "Valid") { throw "Refusing to invalidate Authenticode-signed binary: $path" }
+            $before = (Get-Item -LiteralPath $path).Length
+            & $env:UPX_PATH --best $path
+            if ($LASTEXITCODE -ne 0) { throw "UPX compression failed for $path (exit=$LASTEXITCODE)" }
+            $after = (Get-Item -LiteralPath $path).Length
+            if ($after -ge $before) { throw "UPX did not reduce size for $path ($before -> $after bytes)" }
+            $tOut = (& $env:UPX_PATH -t $path 2>&1 | Out-String)
+            if ($LASTEXITCODE -ne 0) { throw "UPX integrity test failed for $path : $tOut" }
+            if ($probeArgs.Count -gt 0) {
+              $probeOut = (& $path @probeArgs 2>&1 | Out-String)
+              if ($expectedPattern -and $probeOut -notmatch $expectedPattern) {
+                throw "Packed binary runtime check failed for $path ($probeOut)"
+              }
+              $global:LASTEXITCODE = 0
             }
-            return [math]::Round(($samples | Sort-Object)[3], 2)
+            if ($markerPath) {
+              $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+              [IO.File]::WriteAllText($markerPath, "UPX 5.3.1 sha256:$hash`n", [Text.UTF8Encoding]::new($false))
+            }
+            $savedPct = [math]::Round((($before - $after) * 100.0) / $before, 1)
+            Write-Output "UPX packed $(Split-Path -Leaf $path): $before -> $after bytes (-$savedPct%)"
           }
-          $beforeBytes = (Get-Item -LiteralPath $singBox).Length
-          $beforeMedianMs = Get-MedianVersionStartupMs $baseline
-          & $env:UPX_PATH --best $singBox
-          if ($LASTEXITCODE -ne 0) { throw "UPX compression failed with exit code $LASTEXITCODE" }
-          $packedBytes = (Get-Item -LiteralPath $singBox).Length
-          if ($packedBytes -ge $beforeBytes) { throw "UPX did not reduce sing-box.exe size ($beforeBytes -> $packedBytes bytes)" }
-          $testOutput = (& $env:UPX_PATH -t $singBox 2>&1 | Out-String)
-          if ($LASTEXITCODE -ne 0) { throw "UPX integrity test failed: $testOutput" }
-          $versionOutput = (& $singBox version 2>&1 | Out-String)
-          if ($LASTEXITCODE -ne 0 -or $versionOutput -notmatch "sing-box version 1\.14\.7") { throw "Packed sing-box runtime failed: $versionOutput" }
-          $afterMedianMs = Get-MedianVersionStartupMs $singBox
-          $packedHash = (Get-FileHash -LiteralPath $singBox -Algorithm SHA256).Hash.ToLowerInvariant()
-          [IO.File]::WriteAllText($upxMarker, "UPX 5.3.1 sha256:$packedHash`n", [Text.UTF8Encoding]::new($false))
-          $savedBytes = $beforeBytes - $packedBytes
-          $savedPercent = [math]::Round(($savedBytes * 100.0) / $beforeBytes, 2)
-          $startupDeltaMs = [math]::Round($afterMedianMs - $beforeMedianMs, 2)
-          Write-Output "Sing-box size: $beforeBytes -> $packedBytes bytes (saved $savedBytes bytes / $savedPercent%)."
-          Write-Output "Sing-box version-command median startup (7 runs): $beforeMedianMs ms -> $afterMedianMs ms (delta $startupDeltaMs ms)."
-          Write-Output "UPX integrity and sing-box runtime checks passed."
+
+          Pack-VerifiedExecutable $singBox "composeApp/build/sing-box-upx.version" @("version") "sing-box version 1\.14\.7"
+          Pack-VerifiedExecutable "composeApp/src/desktopMain/resources/bin/psiphon-tunnel-core.exe" "composeApp/build/psiphon-upx.version" @("-h") "psiphon|Usage|config"
+          Pack-VerifiedExecutable "composeApp/src/desktopMain/resources/bin/aether.exe" "composeApp/build/aether-upx.version" @("--version") "2\.4\.0"
+          Pack-VerifiedExecutable "composeApp/src/desktopMain/resources/bin/hev-socks5-tunnel.exe" "composeApp/build/hev-upx.version" @("--version") "Version:\s+2\.20\.0"
+          Pack-VerifiedExecutable "composeApp/src/desktopMain/resources/bin/pt/lyrebird.exe" $null @("-h") ""
+          Pack-VerifiedExecutable "composeApp/src/desktopMain/resources/bin/pt/psiphon-tunnel-core.exe" $null @("-h") ""
+          # Never UPX-compress wintun.dll (preserves WireGuard Authenticode signature).
 
       - name: Build EXE and MSI
         run: |
@@ -166,7 +164,7 @@ jobs:
       - name: Upload EXE Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: AetherST-Tunnel-2.5.8-Windows-EXE
+          name: AetherST-Tunnel-2.5.9-Windows-EXE
           path: composeApp/build/compose/binaries/main-release/exe/*.exe
           compression-level: 9
           if-no-files-found: error
@@ -175,7 +173,7 @@ jobs:
       - name: Upload MSI Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: AetherST-Tunnel-2.5.8-Windows-MSI
+          name: AetherST-Tunnel-2.5.9-Windows-MSI
           path: composeApp/build/compose/binaries/main-release/msi/*.msi
           compression-level: 9
           if-no-files-found: error

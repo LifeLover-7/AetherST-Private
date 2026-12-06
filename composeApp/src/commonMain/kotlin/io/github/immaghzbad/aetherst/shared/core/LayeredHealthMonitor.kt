@@ -72,11 +72,12 @@ object LayeredHealthMonitor {
 
     /**
      * Computes Layer-1/Layer-2 WireGuard `AETHER_WG_STALE_SECS` headroom so keepalive intervals
-     * (commonly 5s–25s) and idle periods never trigger false 10s stale tunnel kills.
+     * (commonly 5s–25s), mobile Doze jitter, and nested Proton-over-WARP sessions never trigger
+     * premature stale tunnel kills that drop the Layer-1 SOCKS5 UDP ASSOCIATE socket.
      */
     fun computeWgStaleSecs(keepaliveEnabled: Boolean, keepaliveSecs: Int): Int {
         if (!keepaliveEnabled || keepaliveSecs <= 0) return 90
-        return maxOf(keepaliveSecs.coerceIn(5, 60) * 3, 45)
+        return maxOf(keepaliveSecs.coerceIn(5, 60) * 6, 90)
     }
 
     /**
@@ -161,6 +162,23 @@ object LayeredHealthMonitor {
         val txAgeMs = nowElapsedMs - lastTxElapsedMs
         val rxAgeMs = nowElapsedMs - lastRxElapsedMs
         return txAgeMs <= activeTxWindowMs.coerceAtLeast(1L) && rxAgeMs > staleRxAfterMs.coerceAtLeast(1L)
+    }
+
+    /**
+     * Classifies TCP/UDP upstream socket failures that happen simply because the local client flow
+     * was already closed/cancelled (e.g. `Socket closed` / `EINVAL` on closed sockets), so they do not
+     * count toward `consecutiveUpstreamFailures` and trigger false Layer-2 Proton recovery.
+     */
+    fun shouldIgnoreUpstreamConnectFailure(
+        bridgeRunning: Boolean,
+        flowClosed: Boolean,
+        errorMessage: String?
+    ): Boolean {
+        if (!bridgeRunning || flowClosed) return true
+        val lower = errorMessage?.lowercase().orEmpty()
+        return lower.contains("socket closed") ||
+            lower.contains("socket is closed") ||
+            lower.contains("thread interrupted")
     }
 
     /**

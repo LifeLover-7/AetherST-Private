@@ -114,7 +114,7 @@ class WireGuardExitTunnel(
         private val socksPort: Int,
         private val remoteHost: String,
         private val remotePort: Int,
-        private val retryDelaysMs: LongArray = longArrayOf(150L, 350L, 700L, 1200L, 1800L)
+        private val retryDelaysMs: LongArray = longArrayOf(150L, 350L, 700L, 1200L, 1800L, 2500L, 3000L)
     ) {
         private val active = AtomicBoolean(true)
         private val controlAlive = AtomicBoolean(false)
@@ -703,6 +703,12 @@ class WireGuardExitTunnel(
             val allowedV4 = config.allowedIpsV4.trim().ifBlank { "0.0.0.0/0" }
             val allowedV6 = config.allowedIpsV6.trim()
             val keepalive = config.persistentKeepalive.coerceIn(0, 300)
+            // Keep bridged Proton UDP-over-SOCKS5 NAT mappings alive even if the raw config uses 0 or >15s.
+            val bridgedKeepalive = if (!allowDirectWarpFallback) {
+                if (keepalive <= 0) 12 else keepalive.coerceIn(5, 15)
+            } else {
+                keepalive
+            }
 
             val candidatePorts = listOf(configuredPort, 443, 51820, 88, 4500, 53).distinct()
             val layer1Ready = isPortListening(primarySocksHost, primarySocksPort)
@@ -744,7 +750,7 @@ class WireGuardExitTunnel(
                             presharedKey = psk,
                             allowedIpsV4 = allowedV4,
                             allowedIpsV6 = allowedV6,
-                            keepalive = keepalive,
+                            keepalive = bridgedKeepalive,
                             mtu = INNER_WG_SAFE_MTU,
                             dnsServers = config.dns
                         )
@@ -795,7 +801,7 @@ class WireGuardExitTunnel(
                     presharedKey = psk,
                     allowedIpsV4 = allowedV4,
                     allowedIpsV6 = allowedV6,
-                    keepalive = keepalive,
+                    keepalive = bridgedKeepalive,
                     mtu = INNER_WG_SAFE_MTU,
                     dnsServers = config.dns
                 )
@@ -1061,9 +1067,12 @@ class WireGuardExitTunnel(
                     if (probe != null && probe.ip.isNotBlank() && !probe.ip.startsWith("104.28.") &&
                         !probe.country.equals("IR", ignoreCase = true) && probe.country.length == 2) {
                         unhealthyNotified.set(false)
+                        val prevIp = verifiedExitIp
                         verifiedExitIp = probe.ip
-                        runCatching {
-                            IpInfoRepository.updateFromExitLine(probe.ip, probe.country, "ProtonWG")
+                        if (prevIp != probe.ip) {
+                            runCatching {
+                                IpInfoRepository.updateFromExitLine(probe.ip, probe.country, "ProtonWG")
+                            }
                         }
                         LogRepository.i("[WgExit] Exit verification passed through local SOCKS: ${probe.ip} (${probe.country}); candidate elapsed=${elapsedMs(attemptStartedNs)}ms", "WgExit")
                         return true
@@ -1590,15 +1599,18 @@ ${spec.dnsServersJson}
     }
 
     /** Verifies real Layer-2 egress, not merely that the child process and local port are alive. */
-    fun verifyDataPlane(timeoutMs: Int = 3000): Boolean {
+    fun verifyDataPlane(timeoutMs: Int = 4500): Boolean {
         if (!isHealthy()) return false
-        val probe = probeExitViaSocks(localListenPort, timeoutMs.coerceIn(1200, 5000)) ?: return false
+        val probe = probeExitViaSocks(localListenPort, timeoutMs.coerceIn(2000, 6500)) ?: return false
         val validExit = probe.ip.isNotBlank() &&
             !probe.ip.startsWith("104.28.") &&
             !probe.country.equals("IR", ignoreCase = true) && probe.country.length == 2
         if (validExit) {
+            val prevIp = verifiedExitIp
             verifiedExitIp = probe.ip
-            runCatching { IpInfoRepository.updateFromExitLine(probe.ip, probe.country, "ProtonWG") }
+            if (prevIp != probe.ip) {
+                runCatching { IpInfoRepository.updateFromExitLine(probe.ip, probe.country, "ProtonWG") }
+            }
         }
         return validExit
     }

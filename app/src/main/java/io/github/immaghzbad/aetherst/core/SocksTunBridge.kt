@@ -443,12 +443,20 @@ class SocksTunBridge(
         LogRepository.i("[TunBridge] Upstream switched to $host:$port mtu=$mtu gate=${SocksGate.readiness.value} activeTcp=${tcpSessions.size} activeUdp=${udpSessions.size}")
     }
 
-    private fun recordUpstreamAttempt(success: Boolean, reason: String) {
+    private fun recordUpstreamAttempt(success: Boolean, reason: String, flowClosed: Boolean = false) {
         if (success) {
             consecutiveUpstreamFailures.set(0)
             return
         }
-        if (!isRunning.get() || !isLoopbackUpstream()) return
+        if (io.github.immaghzbad.aetherst.shared.core.LayeredHealthMonitor.shouldIgnoreUpstreamConnectFailure(
+                bridgeRunning = isRunning.get(),
+                flowClosed = flowClosed,
+                errorMessage = reason
+            )
+        ) {
+            return
+        }
+        if (!isLoopbackUpstream()) return
         val fails = consecutiveUpstreamFailures.incrementAndGet()
         if (fails >= 6) {
             val now = SystemClock.elapsedRealtime()
@@ -1417,16 +1425,22 @@ class SocksTunBridge(
                         s.soTimeout = socksHandshakeTimeoutMs()
                     } catch (e: Exception) {
                         val gate = SocksGate.readiness.value
-                        LogRepository.w("[TunBridge] upstream connect failed target=$targetIpStr:$serverPort gate=$gate err=${e.message}")
-                        recordUpstreamAttempt(false, "TCP upstream connect failed ($uHost:$uPort): ${e.message}")
+                        val closed = isClosed.get()
+                        if (!closed) {
+                            LogRepository.w("[TunBridge] upstream connect failed target=$targetIpStr:$serverPort gate=$gate err=${e.message}")
+                        }
+                        recordUpstreamAttempt(false, "TCP upstream connect failed ($uHost:$uPort): ${e.message}", flowClosed = closed)
                         sendRstOnce()
                         return
                     }
                     ins = s.getInputStream()
                     out = BufferedOutputStream(s.getOutputStream(), 131072)
                     if (!socksHandshake(ins, out)) {
-                        LogRepository.w("[TunBridge] SOCKS5 handshake failed for target=$targetIpStr:$serverPort mtu=$mtu gate=${SocksGate.readiness.value}")
-                        recordUpstreamAttempt(false, "TCP SOCKS5 handshake failed ($uHost:$uPort)")
+                        val closed = isClosed.get()
+                        if (!closed) {
+                            LogRepository.w("[TunBridge] SOCKS5 handshake failed for target=$targetIpStr:$serverPort mtu=$mtu gate=${SocksGate.readiness.value}")
+                        }
+                        recordUpstreamAttempt(false, "TCP SOCKS5 handshake failed ($uHost:$uPort)", flowClosed = closed)
                         sendRstOnce()
                         return
                     }
@@ -1714,16 +1728,22 @@ class SocksTunBridge(
                             ctrl.connect(InetSocketAddress(uHost, uPort), connectTimeoutMs())
                             ctrl.soTimeout = socksHandshakeTimeoutMs()
                         } catch (e: Exception) {
-                            LogRepository.w("[TunBridge] UDP upstream connect failed target=$targetIpStr:$serverPort gate=${SocksGate.readiness.value} err=${e.message}")
-                            recordUpstreamAttempt(false, "UDP upstream connect failed ($uHost:$uPort): ${e.message}")
+                            val closed = isClosed.get()
+                            if (!closed) {
+                                LogRepository.w("[TunBridge] UDP upstream connect failed target=$targetIpStr:$serverPort gate=${SocksGate.readiness.value} err=${e.message}")
+                            }
+                            recordUpstreamAttempt(false, "UDP upstream connect failed ($uHost:$uPort): ${e.message}", flowClosed = closed)
                             close()
                             return
                         }
                         val ins = ctrl.getInputStream()
                         val out = ctrl.getOutputStream()
                         if (!socksHandshake(ins, out)) {
-                            LogRepository.w("[TunBridge] UDP: SOCKS5 handshake failed for target=$targetIpStr:$serverPort mtu=$mtu gate=${SocksGate.readiness.value}")
-                            recordUpstreamAttempt(false, "UDP SOCKS5 handshake failed ($uHost:$uPort)")
+                            val closed = isClosed.get()
+                            if (!closed) {
+                                LogRepository.w("[TunBridge] UDP: SOCKS5 handshake failed for target=$targetIpStr:$serverPort mtu=$mtu gate=${SocksGate.readiness.value}")
+                            }
+                            recordUpstreamAttempt(false, "UDP SOCKS5 handshake failed ($uHost:$uPort)", flowClosed = closed)
                             close()
                             return
                         }

@@ -369,9 +369,20 @@ actual object ConnectionController {
                 clearGoolMimLastconn(workDir)
             }
 
+            val hadLastconnBeforeStart = runner.hasCachedLastconnFiles()
             var coreReady = runLayer1Attempt(effectiveConfig, internalCoreSocks, internalCoreHttp, attemptId)
             if (!coreReady && !isUserInitiatedStop && activeAttemptId.get() == attemptId) {
                 when {
+                    hadLastconnBeforeStart -> {
+                        LogRepository.w("[Controller] Layer-1 failed using cached endpoint; quarantining cache and retrying with a clean scan...", "EndpointCache")
+                        runCatching { runner.stop() }
+                        runner.quarantineActiveEndpoint(forceDeleteLastconn = true)
+                        delay(450.milliseconds)
+                        ensureAttemptActive(attemptId)
+                        effectiveConfig = effectiveConfig.copy(quickReconnect = false)
+                        _status.value = ConnectionStatus.STARTING
+                        coreReady = runLayer1Attempt(effectiveConfig, internalCoreSocks, internalCoreHttp, attemptId)
+                    }
                     effectiveConfig.protocol == AetherProtocol.MIM || effectiveConfig.mimEnabled -> {
                         LogRepository.w("[MIM] Dual-MASQUE Layer-1 failed/stalled; falling back to MASQUE-carried Gool...", "AetherSystem")
                         runCatching { runner.stop() }
@@ -1133,15 +1144,33 @@ actual object ConnectionController {
             val isNestedHop = attemptConfig.protocol == AetherProtocol.GOOL ||
                 attemptConfig.protocol == AetherProtocol.MIM ||
                 attemptConfig.mimEnabled
-            val maxIterations = if (isNestedHop) 600 else 450
-            val noProgressBudgetMs = if (isNestedHop) 30_000L else 20_000L
+            val hasCachedLastconn = attemptConfig.quickReconnect && runner.hasCachedLastconnFiles()
+            val maxStartupMs = io.github.immaghzbad.aetherst.shared.net.Layer1StartupPolicy.startupBudgetMs(
+                hasCachedLastconn = hasCachedLastconn,
+                isNestedHop = isNestedHop
+            )
+            val noProgressBudgetMs = io.github.immaghzbad.aetherst.shared.net.Layer1StartupPolicy.noProgressBudgetMs(isNestedHop)
+            val startedElapsedMs = System.nanoTime() / 1_000_000L
             var observedOutputAt = runner.lastOutputTimestampMs
             var lastProgressAt = System.currentTimeMillis()
             var lastLayer1EgressProbeAtMs = 0L
             var layer1EgressProbeAttempts = 0
-            for (i in 0..maxIterations) {
+            var consecutiveEgressFailures = 0
+            var socksPortFirstOpenAtMs = 0L
+            var iteration = 0
+            while (true) {
                 ensureAttemptActive(attemptId)
                 val now = System.currentTimeMillis()
+                val nowElapsedMs = System.nanoTime() / 1_000_000L
+                val totalElapsedMs = nowElapsedMs - startedElapsedMs
+                if (totalElapsedMs >= maxStartupMs) {
+                    if (hasCachedLastconn) {
+                        runner.quarantineActiveEndpoint(forceDeleteLastconn = true)
+                    }
+                    LogRepository.w("[Controller] Layer-1 startup exceeded bounded deadline (${maxStartupMs}ms, cached=$hasCachedLastconn, nested=$isNestedHop); stopping stalled core before retry", "Controller")
+                    runner.stop()
+                    return false
+                }
                 val outputAt = runner.lastOutputTimestampMs
                 if (outputAt > observedOutputAt) {
                     observedOutputAt = outputAt
@@ -1151,42 +1180,65 @@ actual object ConnectionController {
                 val runnerReportsReady = currentRunnerStatus == ConnectionStatus.RUNNING ||
                     currentRunnerStatus == ConnectionStatus.DATAPLANE_VALIDATED ||
                     currentRunnerStatus == ConnectionStatus.SOCKS_READY
-                val allowEarlyNoDataCheck = attemptConfig.noDataCheck && i > 15 && !isNestedHop
+                val allowEarlyNoDataCheck = attemptConfig.noDataCheck && iteration > 15 && !isNestedHop
                 if ((runnerReportsReady || allowEarlyNoDataCheck) && probePort("127.0.0.1", internalCoreSocks)) {
+                    if (socksPortFirstOpenAtMs == 0L) socksPortFirstOpenAtMs = nowElapsedMs
                     if (currentRunnerStatus == ConnectionStatus.RUNNING && !isNestedHop && !attemptConfig.noDataCheck) {
+                        runner.markActiveEndpointVerified()
                         LogRepository.i(
-                            "[Controller] Layer-1 SOCKS5 ready (aether validated WireGuard data-plane on port=$internalCoreSocks)",
+                            "[Controller] Layer-1 SOCKS5 ready (aether validated WireGuard data-plane on port=$internalCoreSocks in ${totalElapsedMs}ms)",
                             "Controller"
                         )
                         return true
                     }
-                    val nowElapsedMs = System.nanoTime() / 1_000_000L
-                    if (nowElapsedMs - lastLayer1EgressProbeAtMs >= 1_500L) {
-                        lastLayer1EgressProbeAtMs = nowElapsedMs
+                    if (nowElapsedMs - lastLayer1EgressProbeAtMs >= 1_200L) {
                         layer1EgressProbeAttempts++
-                        if (verifyLayer1EgressConnectivity("127.0.0.1", internalCoreSocks, timeoutMs = 1_800L)) {
+                        val probeOk = verifyLayer1EgressConnectivity("127.0.0.1", internalCoreSocks, timeoutMs = 1_500L)
+                        lastLayer1EgressProbeAtMs = System.nanoTime() / 1_000_000L
+                        if (probeOk) {
+                            runner.markActiveEndpointVerified()
                             LogRepository.i(
-                                "[Controller] Layer-1 SOCKS5 egress verified before starting the Layer-2 exit (port=$internalCoreSocks, probes=$layer1EgressProbeAttempts)",
+                                "[Controller] Layer-1 SOCKS5 egress verified before starting the Layer-2 exit (port=$internalCoreSocks, probes=$layer1EgressProbeAttempts, elapsed=${totalElapsedMs}ms)",
                                 "Controller"
                             )
                             return true
                         }
+                        consecutiveEgressFailures++
                         if (layer1EgressProbeAttempts == 1) {
                             LogRepository.w(
                                 "[Controller] Layer-1 SOCKS5 listener is open but end-to-end egress is not ready yet; waiting for a verified data path before starting Layer-2.",
                                 "Controller"
                             )
                         }
+                        val openElapsedMs = (System.nanoTime() / 1_000_000L) - socksPortFirstOpenAtMs
+                        if (io.github.immaghzbad.aetherst.shared.net.Layer1StartupPolicy.shouldAbortOpenSocksWithoutEgress(
+                                socksPortOpenElapsedMs = openElapsedMs,
+                                consecutiveEgressFailures = consecutiveEgressFailures,
+                                isNestedHop = isNestedHop
+                            )
+                        ) {
+                            val evicted = runner.quarantineActiveEndpoint(forceDeleteLastconn = hasCachedLastconn)
+                            LogRepository.w(
+                                "[Controller] Layer-1 SOCKS5 failed $consecutiveEgressFailures consecutive egress probes over ${openElapsedMs}ms; quarantining endpoint (${evicted.joinToString().ifEmpty { "active" }}) and aborting stalled attempt",
+                                "Controller"
+                            )
+                            runner.stop()
+                            return false
+                        }
                     }
                 }
-                if (i > 12 && currentRunnerStatus == ConnectionStatus.ERROR) {
+                if (iteration > 12 && currentRunnerStatus == ConnectionStatus.ERROR) {
+                    runner.quarantineActiveEndpoint(forceDeleteLastconn = false)
                     runner.stop()
                     return false
                 }
-                if (i > 30 &&
+                if (iteration > 30 &&
                     currentRunnerStatus in setOf(ConnectionStatus.STARTING, ConnectionStatus.VALIDATING) &&
                     now - lastProgressAt >= noProgressBudgetMs
                 ) {
+                    if (hasCachedLastconn) {
+                        runner.quarantineActiveEndpoint(forceDeleteLastconn = true)
+                    }
                     LogRepository.w(
                         "[Controller] Layer-1 startup stalled: no core output for ${now - lastProgressAt}ms (nested=$isNestedHop); terminating this attempt instead of waiting for the full deadline",
                         "Controller"
@@ -1194,11 +1246,9 @@ actual object ConnectionController {
                     runner.stop()
                     return false
                 }
+                iteration++
                 delay(100.milliseconds)
             }
-            LogRepository.w("[Controller] Layer-1 startup exceeded bounded deadline (${maxIterations * 100}ms); stopping stalled core before retry", "Controller")
-            runner.stop()
-            return false
         }
 
         private fun requiredDesktopBinaryNames(config: AetherConfig): List<String> = buildList {
@@ -1278,6 +1328,7 @@ actual object ConnectionController {
                 var lastEndToEndProbeSucceeded = true
                 var exitRecoveriesInWindow = 0
                 var routerRecoveriesInWindow = 0
+                var wgDataPlaneMissCount = 0
                 while (isActive && !isUserInitiatedStop && activeAttemptId.get() == attemptId) {
                     delay(4000.milliseconds)
                     tick++
@@ -1298,14 +1349,31 @@ actual object ConnectionController {
                         val nowElapsedMs = System.nanoTime() / 1_000_000L
                         if (trafficAdvanced) lastTrafficProgressElapsedMs = nowElapsedMs
                         val wgDataPlaneProbeDue =
-                            LayeredHealthMonitor.shouldRunDesktopWireGuardDataPlaneProbe(tick)
+                            LayeredHealthMonitor.shouldRunDesktopWireGuardDataPlaneProbe(tick) || wgDataPlaneMissCount > 0
 
                         val exitAlive = when {
                             effectiveConfig.exitNodeMode == ExitNodeMode.PSIPHON_POOL || isPsiphonActive ->
                                 PsiphonController.isConnected() && probePort("127.0.0.1", PsiphonController.getPort())
                             effectiveConfig.exitNodeMode == ExitNodeMode.CUSTOM_WG -> {
                                 val wg = wgExitTunnel
-                                wg?.isHealthy() == true && (!wgDataPlaneProbeDue || wg.verifyDataPlane(3000))
+                                if (wg?.isHealthy() != true) {
+                                    wgDataPlaneMissCount = 0
+                                    false
+                                } else if (!wgDataPlaneProbeDue) {
+                                    true
+                                } else if (wg.verifyDataPlane(4500)) {
+                                    wgDataPlaneMissCount = 0
+                                    true
+                                } else {
+                                    wgDataPlaneMissCount++
+                                    if (wgDataPlaneMissCount < 2) {
+                                        LogRepository.w("[Watchdog] Proton WireGuard data-plane probe timed out once (soft miss $wgDataPlaneMissCount/2); re-checking in 4s before teardown", "Watchdog")
+                                        true
+                                    } else {
+                                        wgDataPlaneMissCount = 0
+                                        false
+                                    }
+                                }
                             }
                             effectiveConfig.exitNodeMode == ExitNodeMode.FIREFOX_VPN ->
                                 firefoxVpnTunnel?.isHealthy() == true
@@ -2028,6 +2096,7 @@ actual object ConnectionController {
                 if (config.connectionMode != ConnectionMode.HOTSPOT_TUNNEL) {
                     if (config.peer.isNotBlank()) add(config.peer)
                     if (config.wgPeer.isNotBlank()) add(config.wgPeer)
+                    runner.activeEndpoint?.takeIf { it.isNotBlank() }?.let { add(it) }
                 }
                 addAll(extraHotspotEndpointIps)
             }

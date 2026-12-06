@@ -16,6 +16,8 @@ import io.github.immaghzbad.aetherst.shared.model.RoutingRule
 import io.github.immaghzbad.aetherst.shared.net.DirectProbeClassifier
 import io.github.immaghzbad.aetherst.shared.net.DirectProbeClassifier.ResultCode
 import io.github.immaghzbad.aetherst.shared.net.EndpointCachePolicy
+import io.github.immaghzbad.aetherst.shared.net.Layer1StartupPolicy
+import io.github.immaghzbad.aetherst.shared.core.LayeredHealthMonitor
 import io.github.immaghzbad.aetherst.shared.net.FirefoxVpnAccountManager
 import io.github.immaghzbad.aetherst.shared.net.FirefoxVpnExitTunnel
 import io.github.immaghzbad.aetherst.shared.net.FirefoxH2SessionLifecycle
@@ -702,5 +704,31 @@ class FinalStabilityRepairTest {
         assertEquals(IpInfoProvider.FREEIPAPI.rawValue, winner?.source)
         assertTrue("Winner race must finish quickly without waiting 10s (elapsed=${elapsedMs}ms)", elapsedMs < 2_500L)
         assertTrue("Stalled coroutine must be cancelled once winner resolves", stalledCancelled.get())
+    }
+
+    @Test
+    fun layer1StartupPolicyEnforcesBoundedWallClockDeadlinesAndAbortsWedgedSocks() {
+        assertEquals(20_000L, Layer1StartupPolicy.startupBudgetMs(hasCachedLastconn = true, isNestedHop = false))
+        assertEquals(28_000L, Layer1StartupPolicy.startupBudgetMs(hasCachedLastconn = true, isNestedHop = true))
+        assertEquals(45_000L, Layer1StartupPolicy.startupBudgetMs(hasCachedLastconn = false, isNestedHop = false))
+        assertEquals(65_000L, Layer1StartupPolicy.startupBudgetMs(hasCachedLastconn = false, isNestedHop = true))
+
+        assertFalse(Layer1StartupPolicy.shouldAbortOpenSocksWithoutEgress(10_000L, consecutiveEgressFailures = 3, isNestedHop = false))
+        assertFalse(Layer1StartupPolicy.shouldAbortOpenSocksWithoutEgress(5_000L, consecutiveEgressFailures = 4, isNestedHop = false))
+        assertTrue(Layer1StartupPolicy.shouldAbortOpenSocksWithoutEgress(8_000L, consecutiveEgressFailures = 4, isNestedHop = false))
+        assertFalse(Layer1StartupPolicy.shouldAbortOpenSocksWithoutEgress(9_000L, consecutiveEgressFailures = 4, isNestedHop = true))
+        assertTrue(Layer1StartupPolicy.shouldAbortOpenSocksWithoutEgress(12_000L, consecutiveEgressFailures = 4, isNestedHop = true))
+    }
+
+    @Test
+    fun layeredHealthMonitorStaleSecsAndClosedFlowErrorFiltering() {
+        assertEquals(90, LayeredHealthMonitor.computeWgStaleSecs(keepaliveEnabled = true, keepaliveSecs = 5))
+        assertEquals(150, LayeredHealthMonitor.computeWgStaleSecs(keepaliveEnabled = true, keepaliveSecs = 25))
+        assertEquals(90, LayeredHealthMonitor.computeWgStaleSecs(keepaliveEnabled = false, keepaliveSecs = 0))
+
+        assertTrue(LayeredHealthMonitor.shouldIgnoreUpstreamConnectFailure(bridgeRunning = false, flowClosed = false, errorMessage = "Connection refused"))
+        assertTrue(LayeredHealthMonitor.shouldIgnoreUpstreamConnectFailure(bridgeRunning = true, flowClosed = true, errorMessage = "EINVAL"))
+        assertTrue(LayeredHealthMonitor.shouldIgnoreUpstreamConnectFailure(bridgeRunning = true, flowClosed = false, errorMessage = "TCP upstream connect failed: Socket closed"))
+        assertFalse(LayeredHealthMonitor.shouldIgnoreUpstreamConnectFailure(bridgeRunning = true, flowClosed = false, errorMessage = "TCP upstream connect failed: Connection refused"))
     }
 }

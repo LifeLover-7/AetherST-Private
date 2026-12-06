@@ -1296,4 +1296,154 @@ class FirefoxVpnTest {
             serverThread.join(1000)
         }
     }
+
+    @Test
+    fun extractCountryCodeAndStrictSelectionPreventAutoToAuAndCrossCountryDrift() {
+        FirefoxVpnExitTunnel.clearCachesForTest()
+        val tempRsDir = Files.createTempDirectory("aether-ff-strict-rs").toFile()
+        val closed = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        val deadPort = closed.localPort
+        closed.close()
+        try {
+            assertEquals("AUTO", FirefoxVpnExitTunnel.extractCountryCode("AUTO"))
+            assertEquals("AUTO", FirefoxVpnExitTunnel.extractCountryCode("auto"))
+            assertEquals("REC", FirefoxVpnExitTunnel.extractCountryCode("rec"))
+            assertEquals("GB", FirefoxVpnExitTunnel.extractCountryCode("uk"))
+            assertEquals("DE", FirefoxVpnExitTunnel.extractCountryCode("de|muc139.m1.fastly-masque.net:2499"))
+
+            File(tempRsDir, "firefox-remote-settings.json").writeText(
+                """
+                {
+                  "data": [
+                    {
+                      "name": "Missing Code Entry",
+                      "cities": [
+                        { "name": "Accra", "servers": [{ "hostname": "acc-bad", "protocols": [{ "name": "connect", "host": "p.m1.fastly-masque.net", "port": 2499 }] }] }
+                      ]
+                    },
+                    {
+                      "code": "de",
+                      "name": "Germany",
+                      "cities": [
+                        { "name": "Frankfurt", "servers": [{ "hostname": "fra001", "protocols": [{ "name": "connect", "host": "fra001.m1.fastly-masque.net", "port": 2499 }] }] }
+                      ]
+                    },
+                    {
+                      "code": "us",
+                      "name": "United States",
+                      "cities": [
+                        { "name": "Ashburn", "servers": [{ "hostname": "iad123", "protocols": [{ "name": "connect", "host": "iad123.m1.fastly-masque.net", "port": 2499 }] }] },
+                        { "name": "Anycast", "servers": [{ "hostname": "us-anycast", "protocols": [{ "name": "connect", "host": "us.m1.fastly-masque.net", "port": 2499 }] }] }
+                      ]
+                    }
+                  ]
+                }
+                """.trimIndent()
+            )
+
+            // Default blank country in UI represents USA strictly on Desktop.
+            val blankStrict = FirefoxVpnExitTunnel.resolveCountryExitCandidates(
+                countryCode = "",
+                socksHost = "127.0.0.1",
+                socksPort = deadPort,
+                workingDir = tempRsDir.absolutePath,
+                strictCountrySelection = true
+            )
+            assertTrue(blankStrict.isNotEmpty())
+            assertTrue("Strict blank selection must stay in US only", blankStrict.all { it.countryCode == "US" })
+            assertFalse("Strict selection must never include p.m1 anycast fallback", blankStrict.any { it.host == "p.m1.fastly-masque.net" })
+            assertEquals("City-pinned US server must rank ahead of us.m1 anycast alias", "iad123.m1.fastly-masque.net", blankStrict.first().host)
+        } finally {
+            FirefoxVpnExitTunnel.clearCachesForTest()
+            tempRsDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun strictCountryRejectsMismatchedExitCountryTraceAndAllowsMatchingCountry() {
+        val mismatchTracePort = startTraceHttpsTarget("ip=198.51.100.10\nloc=DE\n")
+        val matchingTracePort = startTraceHttpsTarget("ip=198.51.100.20\nloc=US\n")
+
+        val edgeSs = startTlsServer("h2")
+        thread(start = true, isDaemon = true, name = "MockCountryCheckEdge") {
+            try {
+                (edgeSs.accept() as SSLSocket).use { sock ->
+                    sock.startHandshake()
+                    val inp = DataInputStream(sock.inputStream)
+                    val out = sock.outputStream
+                    inp.readFully(ByteArray(24))
+                    writeH2Frame(out, 0x04, 0x00, 0, ByteArray(0))
+                    var streamCount = 0
+                    val streamSocks = java.util.concurrent.ConcurrentHashMap<Int, Socket>()
+                    while (!sock.isClosed) {
+                        val (type, flags, sidPayload) = readH2Frame(inp)
+                        val (sid, payload) = sidPayload
+                        when (type) {
+                            0x04 -> if ((flags and 0x01) == 0) writeH2Frame(out, 0x04, 0x01, 0, ByteArray(0))
+                            0x01 -> {
+                                streamCount++
+                                writeH2Frame(out, 0x01, 0x04, sid, byteArrayOf(0x88.toByte()))
+                                val destPort = if (streamCount == 1) mismatchTracePort else matchingTracePort
+                                val target = Socket("127.0.0.1", destPort)
+                                streamSocks[sid] = target
+                                closables.add(target)
+                                thread(start = true, isDaemon = true) {
+                                    val buf = ByteArray(4096)
+                                    try {
+                                        while (true) {
+                                            val n = target.inputStream.read(buf)
+                                            if (n < 0) break
+                                            writeH2Frame(out, 0x00, 0x00, sid, buf.copyOfRange(0, n))
+                                        }
+                                    } catch (_: Exception) {
+                                    } finally {
+                                        runCatching { writeH2Frame(out, 0x00, 0x01, sid, ByteArray(0)) }
+                                    }
+                                }
+                            }
+                            0x00 -> {
+                                if (payload.isNotEmpty()) {
+                                    streamSocks[sid]?.outputStream?.apply { write(payload); flush() }
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        val tunnel = FirefoxVpnExitTunnel(
+            token = "jwt",
+            country = "US",
+            binaryPath = null,
+            workingDir = tempDir.absolutePath,
+            strictCountrySelection = true
+        )
+        tunnel.setRunningForTest(true)
+        val session = FirefoxVpnExitTunnel.H2ConnectSession(
+            edgeHost = "127.0.0.1",
+            edgePort = edgeSs.localPort,
+            socksHost = "127.0.0.1",
+            socksPort = 0,
+            proxyPassProvider = { "jwt" },
+            runningCheck = { true },
+            directTcpWithoutSocks = true,
+            edgeTrustManagersOverride = clientTrustManagers,
+            probeTrustManagersOverride = clientTrustManagers
+        )
+        closables.add(AutoCloseable { session.close() })
+        assertTrue(session.connect())
+
+        val mismatchOutcome = tunnel.verifyEdgeSessionConnectAndExitIp(session, listOf("1.1.1.1" to 443))
+        assertNull("Mismatched loc=DE must be rejected when US is selected", mismatchOutcome.exitIp)
+        assertTrue(
+            "Failure reason should report country mismatch: ${mismatchOutcome.failureReason}",
+            mismatchOutcome.failureReason.orEmpty().contains("mismatch", ignoreCase = true)
+        )
+
+        val matchOutcome = tunnel.verifyEdgeSessionConnectAndExitIp(session, listOf("1.1.1.1" to 443))
+        assertEquals("198.51.100.20", matchOutcome.exitIp)
+        assertEquals("US", matchOutcome.countryCode)
+    }
 }

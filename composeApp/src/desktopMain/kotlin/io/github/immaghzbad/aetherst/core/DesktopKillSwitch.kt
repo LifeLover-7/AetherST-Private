@@ -167,8 +167,15 @@ object DesktopKillSwitch {
             |${'$'}hadPriorState = Test-Path ${'$'}statePath
             |${'$'}hadPriorRules = ${'$'}false
             |try {
-            |  if (Get-NetFirewallRule -DisplayName '${RULE_PREFIX}*' -ErrorAction SilentlyContinue) { ${'$'}hadPriorRules = ${'$'}true }
-            |} catch {}
+            |  ${'$'}fwCheck = New-Object -ComObject HNetCfg.FwPolicy2
+            |  foreach (${'$'}r in ${'$'}fwCheck.Rules) {
+            |    if (${'$'}r.Name -and ${'$'}r.Name.StartsWith('${RULE_PREFIX}')) { ${'$'}hadPriorRules = ${'$'}true; break }
+            |  }
+            |} catch {
+            |  try {
+            |    if (Get-NetFirewallRule -DisplayName '${RULE_PREFIX}*' -ErrorAction SilentlyContinue) { ${'$'}hadPriorRules = ${'$'}true }
+            |  } catch {}
+            |}
             |${'$'}canTrustPreExistingBlock = (-not ${'$'}hadPriorState) -and (-not ${'$'}hadPriorRules)
             |${'$'}existing = @{}
             |${'$'}preBlock = @{ 'Domain' = ${'$'}false; 'Private' = ${'$'}false; 'Public' = ${'$'}false }
@@ -346,7 +353,13 @@ object DesktopKillSwitch {
         val safeTun = tunName.ifBlank { TunHelper.TUN_NAME }.replace("'", "''")
         val inner = """
             |${'$'}ErrorActionPreference = 'Stop'
-            |${'$'}adapter = Get-NetAdapter -Name '$safeTun' -ErrorAction Stop
+            |${'$'}tunReady = [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | Where-Object { ${'$'}_.Name -eq '$safeTun' } | Select-Object -First 1
+            |if (-not ${'$'}tunReady) {
+            |  ${'$'}adapter = Get-NetAdapter -Name '$safeTun' -ErrorAction Stop
+            |  ${'$'}tunAliasOut = ${'$'}adapter.Name
+            |} else {
+            |  ${'$'}tunAliasOut = ${'$'}tunReady.Name
+            |}
             |${'$'}comDone = ${'$'}false
             |try {
             |  ${'$'}fw = New-Object -ComObject HNetCfg.FwPolicy2
@@ -357,13 +370,13 @@ object DesktopKillSwitch {
             |  ${'$'}r.Action = 1
             |  ${'$'}r.Profiles = 0x7FFFFFFF
             |  ${'$'}r.Enabled = ${'$'}true
-            |  ${'$'}r.Interfaces = [object[]]@(${'$'}adapter.Name)
+            |  ${'$'}r.Interfaces = [object[]]@(${'$'}tunAliasOut)
             |  ${'$'}fw.Rules.Add(${'$'}r)
             |  ${'$'}comDone = ${'$'}true
             |} catch { ${'$'}comDone = ${'$'}false }
             |if (-not ${'$'}comDone) {
             |  Get-NetFirewallRule -DisplayName '${RULE_PREFIX}Allow_TUN' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
-            |  New-NetFirewallRule -DisplayName '${RULE_PREFIX}Allow_TUN' -Direction Outbound -Action Allow -Profile Any -InterfaceAlias ${'$'}adapter.Name -ErrorAction Stop | Out-Null
+            |  New-NetFirewallRule -DisplayName '${RULE_PREFIX}Allow_TUN' -Direction Outbound -Action Allow -Profile Any -InterfaceAlias ${'$'}tunAliasOut -ErrorAction Stop | Out-Null
             |  ${'$'}check = Get-NetFirewallRule -DisplayName '${RULE_PREFIX}Allow_TUN' -ErrorAction Stop
             |  if (-not ${'$'}check) { throw "Allow_TUN verification returned empty" }
             |}

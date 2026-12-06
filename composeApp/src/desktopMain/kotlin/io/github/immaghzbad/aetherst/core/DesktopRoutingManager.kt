@@ -359,6 +359,29 @@ object DesktopRoutingManager {
         if (!System.getProperty("os.name").orEmpty().lowercase().contains("win")) {
             return PhysicalInterfaceInfo(localSubnets = jvmSubnets)
         }
+        runCatching {
+            val nativeRoute = io.github.immaghzbad.aetherst.shared.net.WindowsWin32Net.detectPhysicalDefaultRoute()
+            if (nativeRoute != null && isSaneInterfaceAlias(nativeRoute.interfaceAlias) && isValidIpv4(nativeRoute.gatewayIp)) {
+                val hasIpv6 = runCatching {
+                    java.net.NetworkInterface.getNetworkInterfaces()?.toList().orEmpty().any { ni ->
+                        ni.isUp && !ni.isLoopback && !ni.displayName.contains("Loopback", ignoreCase = true) &&
+                            ni.interfaceAddresses.any { ia ->
+                                val addr = ia.address
+                                addr is java.net.Inet6Address && !addr.isLinkLocalAddress && !addr.isLoopbackAddress
+                            }
+                    }
+                }.getOrDefault(false)
+                val validDns = if (isValidIpv4(nativeRoute.primaryDns)) nativeRoute.primaryDns else ""
+                return PhysicalInterfaceInfo(
+                    interfaceAlias = nativeRoute.interfaceAlias,
+                    gateway = nativeRoute.gatewayIp,
+                    primaryDns = validDns,
+                    hasIpv6DefaultRoute = hasIpv6,
+                    localSubnets = jvmSubnets,
+                    localGateways = listOf(nativeRoute.gatewayIp)
+                )
+            }
+        }
         return runCatching {
             // Pure in-process .NET NetworkInterface query (<100ms, never invokes CIM Get-NetRoute which
             // can exit 1 or stall under restricted/initializing Windows network stacks).

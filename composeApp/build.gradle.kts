@@ -6,7 +6,10 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
+import java.util.zip.ZipOutputStream
 import org.gradle.language.jvm.tasks.ProcessResources
 
 plugins {
@@ -163,6 +166,7 @@ val prepareHevWindowsRuntime = tasks.register("prepareHevWindowsRuntime") {
     val hevExe = File(binDir, "hev-socks5-tunnel.exe")
     val wintunDll = File(binDir, "wintun.dll")
     val versionMarker = File(binDir, "hev-socks5-tunnel.version")
+    val upxMarkerFile = layout.buildDirectory.file("hev-upx.version").get().asFile
     val version = "2.20.0-snap+ee95947"
     val allowedArchiveSha256s = setOf(
         "5ada085f53899f6e7e6751cbc515ec129ffcf92925badb532237245444c1e8f0",
@@ -173,7 +177,7 @@ val prepareHevWindowsRuntime = tasks.register("prepareHevWindowsRuntime") {
     val tempWintun = File(binDir, "wintun.dll.tmp")
     onlyIf { isWindowsHost }
     inputs.property("hevVersion", version)
-    outputs.files(hevExe, wintunDll, versionMarker)
+    outputs.files(hevExe, wintunDll, versionMarker, upxMarkerFile)
     doLast {
         fun probeHevVersion(exeFile: File): Pair<String, String>? = runCatching {
             val proc = ProcessBuilder(exeFile.absolutePath, "--version").redirectErrorStream(true).start()
@@ -211,7 +215,7 @@ val prepareHevWindowsRuntime = tasks.register("prepareHevWindowsRuntime") {
             throw IOException("Could not install $label: ${lastErr?.message}", lastErr)
         }
 
-        val probedExisting = if (hevExe.isFile && hevExe.length() > 100_000L &&
+        val probedExisting = if (hevExe.isFile && hevExe.length() > 80_000L &&
             wintunDll.isFile && wintunDll.length() > 100_000L
         ) probeHevVersion(hevExe) else null
         val current = probedExisting != null && probedExisting.first.startsWith("2.20.0")
@@ -219,6 +223,17 @@ val prepareHevWindowsRuntime = tasks.register("prepareHevWindowsRuntime") {
             val expectedMarker = "${probedExisting!!.first}-snap+${probedExisting.second}"
             if (!versionMarker.isFile || versionMarker.readText().trim() != expectedMarker) {
                 versionMarker.writeText(expectedMarker)
+            }
+            if (upxMarkerFile.isFile) {
+                val upxText = upxMarkerFile.readText().trim()
+                val packedHash = Regex("""UPX 5\.3\.1 sha256:([0-9a-f]{64})""").matchEntire(upxText)?.groupValues?.getOrNull(1)
+                if (packedHash != null) {
+                    val actualSha = MessageDigest.getInstance("SHA-256").digest(hevExe.readBytes())
+                        .joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
+                    if (actualSha != packedHash) {
+                        throw IOException("Packed HEV SHA-256 mismatch against hev-upx.version")
+                    }
+                }
             }
             println("HEV $expectedMarker Windows runtime already verified")
         } else {
@@ -493,13 +508,27 @@ val preparePsiphonWindowsRuntime = tasks.register("preparePsiphonWindowsRuntime"
     val binDir = project.file("src/desktopMain/resources/bin")
     val exe = File(binDir, "psiphon-tunnel-core.exe")
     val markerFile = File(binDir, "psiphon.version")
+    val upxMarkerFile = layout.buildDirectory.file("psiphon-upx.version").get().asFile
     val version = "2.0.43+97c7eb11de"
     val sourceCommit = "ef9ab04f41a2a127976e02ea5f70a813b9ae1446"
     val expectedGitBlob = "d5c30f74b02cf74bb2991c0e1dd8950430108aef"
     onlyIf { isWindowsHost }
     inputs.property("psiphonCoreVersion", version)
-    outputs.files(exe, markerFile)
+    inputs.property("upxVersion", System.getenv("UPX_VERSION")?.trim().takeUnless { it.isNullOrEmpty() } ?: "uncompressed")
+    outputs.files(exe, markerFile, upxMarkerFile)
     doLast {
+        fun sha256(file: File): String {
+            val digest = MessageDigest.getInstance("SHA-256")
+            file.inputStream().use { input ->
+                val buffer = ByteArray(65536)
+                while (true) {
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    digest.update(buffer, 0, count)
+                }
+            }
+            return digest.digest().joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
+        }
         fun gitBlobSha1(file: File): String {
             val digest = MessageDigest.getInstance("SHA-1")
             digest.update(("blob " + file.length() + "\u0000").toByteArray(Charsets.UTF_8))
@@ -513,31 +542,65 @@ val preparePsiphonWindowsRuntime = tasks.register("preparePsiphonWindowsRuntime"
             }
             return digest.digest().joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
         }
-        val current = exe.isFile && exe.length() == 28225536L &&
-            markerFile.isFile && markerFile.readText().trim() == version &&
-            gitBlobSha1(exe) == expectedGitBlob
+        val upxText = if (upxMarkerFile.isFile) upxMarkerFile.readText().trim() else ""
+        val packedHash = Regex("""UPX 5\.3\.1 sha256:([0-9a-f]{64})""").matchEntire(upxText)?.groupValues?.getOrNull(1)
+        val isVerifiedPacked = exe.isFile && packedHash != null && sha256(exe) == packedHash
+        val isVerifiedUncompressed = exe.isFile && exe.length() == 28225536L && gitBlobSha1(exe) == expectedGitBlob
+        val current = markerFile.isFile && markerFile.readText().trim() == version &&
+            (isVerifiedUncompressed || isVerifiedPacked)
         if (current) {
-            println("Psiphon Windows core " + version + " already verified")
+            println("Psiphon Windows core " + version + " already verified" + if (isVerifiedPacked) " with UPX 5.3.1" else "")
         } else {
             binDir.mkdirs()
             val temp = File(binDir, "psiphon-tunnel-core.exe.tmp")
             temp.delete()
             try {
-                val url = URI("https://raw.githubusercontent.com/Psiphon-Labs/psiphon-tunnel-core-binaries/" + sourceCommit + "/windows/psiphon-tunnel-core-i686.exe").toURL()
-                val connection = (url.openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 20000
-                    readTimeout = 180000
-                    instanceFollowRedirects = true
+                val urlStr = "https://raw.githubusercontent.com/Psiphon-Labs/psiphon-tunnel-core-binaries/" + sourceCommit + "/windows/psiphon-tunnel-core-i686.exe"
+                var downloaded = false
+                var lastDlErr: Exception? = null
+                for (attempt in 1..3) {
+                    temp.delete()
+                    try {
+                        val conn = (URI(urlStr).toURL().openConnection() as HttpURLConnection).apply {
+                            connectTimeout = 20000
+                            readTimeout = 180000
+                            instanceFollowRedirects = true
+                        }
+                        try {
+                            val code = conn.responseCode
+                            if (code !in 200..299) throw IOException("HTTP " + code)
+                            val expectedLen = conn.contentLengthLong
+                            conn.inputStream.use { input -> temp.outputStream().use { output -> input.copyTo(output) } }
+                            if (expectedLen >= 0L && temp.length() != expectedLen) {
+                                throw IOException("Incomplete download: " + temp.length() + "/" + expectedLen)
+                            }
+                        } catch (httpErr: Exception) {
+                            conn.disconnect()
+                            temp.delete()
+                            val curlProc = ProcessBuilder("curl", "-fsSL", "--connect-timeout", "20", "--max-time", "240", "-o", temp.absolutePath, urlStr)
+                                .redirectErrorStream(true)
+                                .start()
+                            val curlOut = curlProc.inputStream.bufferedReader().use { it.readText() }
+                            if (!curlProc.waitFor(245, TimeUnit.SECONDS) || curlProc.exitValue() != 0) {
+                                runCatching { curlProc.destroyForcibly() }
+                                throw IOException("HTTP and curl download failed (" + (httpErr.message ?: "err") + "): " + curlOut, httpErr)
+                            }
+                        } finally {
+                            conn.disconnect()
+                        }
+                        if (temp.length() == 28225536L && gitBlobSha1(temp) == expectedGitBlob) {
+                            downloaded = true
+                            break
+                        }
+                        throw IOException("Official Psiphon Windows binary verification failed (bytes=" + temp.length() + ", blob=" + gitBlobSha1(temp) + ")")
+                    } catch (e: Exception) {
+                        lastDlErr = e
+                        temp.delete()
+                        if (attempt < 3) Thread.sleep(750L * attempt)
+                    }
                 }
-                try {
-                    val code = connection.responseCode
-                    if (code !in 200..299) throw IOException("HTTP " + code)
-                    connection.inputStream.use { input -> temp.outputStream().use { output -> input.copyTo(output) } }
-                } finally {
-                    connection.disconnect()
-                }
-                if (temp.length() != 28225536L || gitBlobSha1(temp) != expectedGitBlob) {
-                    throw IOException("Official Psiphon Windows binary Git blob verification failed")
+                if (!downloaded) {
+                    throw lastDlErr ?: IOException("Official Psiphon Windows binary download failed")
                 }
                 if (temp.inputStream().use { it.read() != 0x4d || it.read() != 0x5a }) {
                     throw IOException("Official Psiphon Windows binary is not a valid PE executable")
@@ -547,6 +610,7 @@ val preparePsiphonWindowsRuntime = tasks.register("preparePsiphonWindowsRuntime"
                 }
                 if (!temp.renameTo(exe)) throw IOException("Could not install official Psiphon Windows core")
                 markerFile.writeText(version)
+                upxMarkerFile.writeText("uncompressed")
                 println("Installed official Psiphon Windows core " + version + " (32-bit compatibility binary)")
             } catch (e: Exception) {
                 temp.delete()
@@ -570,9 +634,10 @@ val prepareAetherWindowsRuntime = tasks.register("prepareAetherWindowsRuntime") 
     val version = "2.4.0"
     val archiveSha256 = "21b1444628d37121e873878e2eddd7932215418af1a2a12470caee5809026f1a"
     val archive = layout.buildDirectory.file("aether-windows-x86_64-v2.4.0.zip").get().asFile
+    val upxMarkerFile = layout.buildDirectory.file("aether-upx.version").get().asFile
     onlyIf { isWindowsHost }
     inputs.property("aetherCoreVersion", version)
-    outputs.files(exe, markerFile)
+    outputs.files(exe, markerFile, upxMarkerFile)
     outputs.dirs(ptDir, licensesDir)
     doLast {
         fun verifyVersion() {
@@ -591,6 +656,14 @@ val prepareAetherWindowsRuntime = tasks.register("prepareAetherWindowsRuntime") 
             ptDir.isDirectory && ptDir.walkTopDown().any { it.isFile }
         if (current) {
             verifyVersion()
+            if (upxMarkerFile.isFile) {
+                val packedHash = Regex("""UPX 5\.3\.1 sha256:([0-9a-f]{64})""").matchEntire(upxMarkerFile.readText().trim())?.groupValues?.getOrNull(1)
+                if (packedHash != null) {
+                    val actualSha = MessageDigest.getInstance("SHA-256").digest(exe.readBytes())
+                        .joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
+                    if (actualSha != packedHash) throw IOException("Packed aether.exe SHA-256 mismatch against aether-upx.version")
+                }
+            }
             println("Aether Core " + version + " Windows x64 runtime verified")
         } else {
             binDir.mkdirs()
@@ -711,8 +784,66 @@ val prepareDesktopAppResources = tasks.register<Sync>("prepareDesktopAppResource
 
 tasks.named<ProcessResources>("desktopProcessResources") {
     dependsOn(buildCloakWindows, prepareSingBoxWindows, prepareHevWindowsRuntime, preparePsiphonWindowsRuntime, prepareAetherWindowsRuntime)
-    // Avoid duplicate bundling in JAR; appResourcesRootDir provides binaries externally in the distribution
-    exclude("bin/**")
+    // Avoid duplicate bundling in JAR; appResourcesRootDir provides binaries and .srs files externally in the distribution.
+    exclude("bin/**", "routing/**")
+}
+
+// Slim JNA JAR in packaged release by stripping non-win32-x86-64 native dispatch libraries (~1.5 MB saved)
+// and drop runtime/lib/jvm.lib (~0.9 MB MSVC import library unused at JVM runtime).
+tasks.withType<org.jetbrains.compose.desktop.application.tasks.AbstractProguardTask>().configureEach {
+    doLast {
+        if (!isWindowsHost) return@doLast
+        val outDir = destinationDir.asFile.orNull ?: return@doLast
+        val jnaJars = outDir.listFiles()?.filter { it.isFile && it.name.startsWith("jna-") && it.extension == "jar" }.orEmpty()
+        for (jar in jnaJars) {
+            val tmp = File(jar.parentFile, jar.name + ".slim.tmp")
+            var strippedCount = 0
+            ZipOutputStream(tmp.outputStream()).use { zout ->
+                ZipFile(jar).use { zin ->
+                    val entries = zin.entries()
+                    while (entries.hasMoreElements()) {
+                        val entry = entries.nextElement()
+                        val name = entry.name
+                        val isForeignNative = name.startsWith("com/sun/jna/") &&
+                            !name.startsWith("com/sun/jna/win32-x86-64/") &&
+                            (name.endsWith(".dll") || name.endsWith(".so") || name.endsWith(".dylib") || name.endsWith(".jnilib") || name.endsWith(".a"))
+                        if (isForeignNative) {
+                            strippedCount++
+                            continue
+                        }
+                        val copyEntry = ZipEntry(name)
+                        if (entry.time > 0L) copyEntry.time = entry.time
+                        zout.putNextEntry(copyEntry)
+                        if (!entry.isDirectory) {
+                            zin.getInputStream(entry).use { it.copyTo(zout) }
+                        }
+                        zout.closeEntry()
+                    }
+                }
+            }
+            if (strippedCount > 0 && tmp.length() > 50_000L && jar.delete() && tmp.renameTo(jar)) {
+                println("Slimmed ${jar.name}: removed $strippedCount non-win32-x64 native libraries (now ${jar.length() / 1024} KB)")
+            } else {
+                tmp.delete()
+            }
+        }
+    }
+}
+
+tasks.withType<org.jetbrains.compose.desktop.application.tasks.AbstractJPackageTask>().configureEach {
+    doFirst {
+        if (!isWindowsHost) return@doFirst
+        val rtDir = runtimeImage.asFile.orNull
+        if (rtDir != null && rtDir.isDirectory) {
+            val jvmLib = File(rtDir, "lib/jvm.lib")
+            if (jvmLib.isFile && jvmLib.delete()) {
+                println("Trimmed unused runtime/lib/jvm.lib from Windows runtime image")
+            }
+            rtDir.walkTopDown()
+                .filter { it.isFile && it.extension.equals("pdb", ignoreCase = true) }
+                .forEach { it.delete() }
+        }
+    }
 }
 
 tasks.matching { it.name == "desktopTest" || it.name == "desktopTestProcessResources" }.configureEach {
@@ -749,7 +880,7 @@ compose.desktop {
         nativeDistributions {
             targetFormats(org.jetbrains.compose.desktop.application.dsl.TargetFormat.Msi, org.jetbrains.compose.desktop.application.dsl.TargetFormat.Exe)
             packageName = "AetherST-Tunnel"
-            packageVersion = "2.5.8"
+            packageVersion = "2.5.9"
             vendor = "AetherST"
             description = "AetherST secure proxy and VPN client"
 

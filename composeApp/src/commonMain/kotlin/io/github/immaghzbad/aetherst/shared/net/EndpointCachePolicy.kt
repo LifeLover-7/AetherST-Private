@@ -162,3 +162,31 @@ object DirectProbeClassifier {
         }
     }
 }
+
+/**
+ * Bounded wall-clock startup deadlines and wedged-SOCKS fast-fail policy for Desktop Layer-1
+ * so stale `.lastconn` caches or unvalidated `--no-data-check` sockets never leave the UI hung
+ * in `Connecting...`.
+ */
+object Layer1StartupPolicy {
+    fun startupBudgetMs(hasCachedLastconn: Boolean, isNestedHop: Boolean): Long {
+        return when {
+            hasCachedLastconn && isNestedHop -> 28_000L
+            hasCachedLastconn -> 20_000L
+            isNestedHop -> 65_000L
+            else -> 45_000L
+        }
+    }
+
+    fun noProgressBudgetMs(isNestedHop: Boolean): Long =
+        if (isNestedHop) 25_000L else 16_000L
+
+    fun shouldAbortOpenSocksWithoutEgress(
+        socksPortOpenElapsedMs: Long,
+        consecutiveEgressFailures: Int,
+        isNestedHop: Boolean
+    ): Boolean {
+        val minElapsedMs = if (isNestedHop) 12_000L else 8_000L
+        return consecutiveEgressFailures >= 4 && socksPortOpenElapsedMs >= minElapsedMs
+    }
+}

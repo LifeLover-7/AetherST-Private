@@ -1254,6 +1254,41 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
         LogRepository.i("[Controller] Full VPN tunnel (Layer-1 + Layer-2 + TUN) is now RUNNING")
     }
 
+    suspend fun restartLayer1ForActiveSession(attemptId: Long, reason: String): Int? {
+        val cfg = layer1ConfigForSession ?: return null
+        if (activeAttemptId.get() != attemptId || attemptId == 0L) return null
+        val bindPort = cfg.socksPort.toIntOrNull()?.takeIf { it in 1024..65535 }
+            ?: ActiveProxyProvider.layer1SocksPort
+            ?: return null
+        val bindHost = if (!layer1IsolatedForSession && cfg.shareHotspot) "0.0.0.0" else "127.0.0.1"
+        val bindAddress = "$bindHost:$bindPort"
+        return mutex.withLock {
+            if (activeAttemptId.get() != attemptId) return@withLock null
+            LogRepository.w("[Controller] Recovering dead Layer-1 core on $bindAddress ($reason)")
+            internalRunnerRestarting = true
+            try {
+                runner.quarantineActiveEndpoint()
+                runner.stop(caller = "layer1_recovery", reason = reason)
+                SocksGate.setReady(SocksReadiness.NOT_READY)
+                delay(350.milliseconds)
+                if (activeAttemptId.get() != attemptId) return@withLock null
+                val ok = runCatching {
+                    startAetherValidated(cfg.copy(quickReconnect = false), bindAddress, attemptId)
+                }.getOrDefault(false)
+                if (ok && verifyPortListening("127.0.0.1", bindPort)) {
+                    SocksGate.setReady(SocksReadiness.PROBED_OK)
+                    ActiveProxyProvider.layer1SocksPort = bindPort
+                    LogRepository.i("[Controller] Layer-1 core recovered seamlessly on 127.0.0.1:$bindPort")
+                    bindPort
+                } else {
+                    null
+                }
+            } finally {
+                internalRunnerRestarting = false
+            }
+        }
+    }
+
     private suspend fun finishCoreStart(config: AetherConfig, attemptId: Long): Boolean {
         if (torChaining) return true
         val userCfg = userConfigForSession ?: config

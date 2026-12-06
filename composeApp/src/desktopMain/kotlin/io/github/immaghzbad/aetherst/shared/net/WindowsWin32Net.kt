@@ -112,6 +112,12 @@ internal interface IpHlpApiNet : StdCallLibrary {
     fun GetIfTable2(Table: PointerByReference): Int
     fun FreeMibTable(Memory: Pointer)
     fun SetTcpEntry(pTcpRow: Pointer): Int
+    fun GetBestRoute(dwDestAddr: Int, dwSourceAddr: Int, pBestRoute: Pointer): Int
+    fun CreateIpForwardEntry(pRoute: Pointer): Int
+    fun DeleteIpForwardEntry(pRoute: Pointer): Int
+    fun ConvertInterfaceIndexToLuid(InterfaceIndex: Int, InterfaceLuid: Pointer): Int
+    fun ConvertInterfaceLuidToAlias(InterfaceLuid: Pointer, InterfaceAlias: CharArray, Length: Int): Int
+    fun GetPerAdapterInfo(IfIndex: Int, pPerAdapterInfo: Pointer?, pOutBufLen: IntByReference): Int
 
     companion object {
         val INSTANCE: IpHlpApiNet? by lazy {
@@ -588,6 +594,165 @@ internal object WindowsWin32Net {
         System.arraycopy(raw, 8, winBytes, 8, 8)
         mem.write(0L, winBytes, 0, 16)
         return mem
+    }
+
+    data class NativeDefaultRouteInfo(
+        val interfaceIndex: Int,
+        val interfaceAlias: String,
+        val gatewayIp: String,
+        val primaryDns: String
+    )
+
+    private fun ipv4StringToNativeInt(ip: String): Int? {
+        val parts = ip.trim().split('.')
+        if (parts.size != 4) return null
+        val bytes = ByteArray(4)
+        for (i in 0 until 4) {
+            val v = parts[i].toIntOrNull() ?: return null
+            if (v !in 0..255) return null
+            bytes[i] = v.toByte()
+        }
+        return (bytes[0].toInt() and 0xFF) or
+            ((bytes[1].toInt() and 0xFF) shl 8) or
+            ((bytes[2].toInt() and 0xFF) shl 16) or
+            ((bytes[3].toInt() and 0xFF) shl 24)
+    }
+
+    private fun prefixLengthToNativeMask(prefix: Int): Int {
+        if (prefix <= 0) return 0
+        val hostMask = if (prefix >= 32) -1 else (-1 shl (32 - prefix))
+        return ((hostMask ushr 24) and 0xFF) or
+            (((hostMask ushr 16) and 0xFF) shl 8) or
+            (((hostMask ushr 8) and 0xFF) shl 16) or
+            ((hostMask and 0xFF) shl 24)
+    }
+
+    private fun parseIpv4RouteEntry(entry: String): Pair<Int, Int>? {
+        val trimmed = entry.trim()
+        if (trimmed.isEmpty()) return null
+        return if (trimmed.contains('/')) {
+            val ip = ipv4StringToNativeInt(trimmed.substringBefore('/')) ?: return null
+            val prefix = trimmed.substringAfter('/').toIntOrNull()?.takeIf { it in 0..32 } ?: return null
+            (ip and prefixLengthToNativeMask(prefix)) to prefixLengthToNativeMask(prefix)
+        } else {
+            val ip = ipv4StringToNativeInt(trimmed) ?: return null
+            ip to -1
+        }
+    }
+
+    fun detectPhysicalDefaultRoute(): NativeDefaultRouteInfo? {
+        val iph = IpHlpApiNet.INSTANCE ?: return null
+        val probeDest = ipv4StringToNativeInt("1.1.1.1") ?: return null
+        val row = Memory(56L).also { it.clear() }
+        if (iph.GetBestRoute(probeDest, 0, row) != 0) return null
+        val ifIndex = row.getInt(16L)
+        val gwIp = ipv4IntToString(row.getInt(12L))
+        if (ifIndex <= 0 || gwIp == "0.0.0.0" || gwIp.startsWith("198.18.")) return null
+
+        val luid = Memory(8L).also { it.clear() }
+        if (iph.ConvertInterfaceIndexToLuid(ifIndex, luid) != 0) return null
+        val aliasChars = CharArray(257)
+        if (iph.ConvertInterfaceLuidToAlias(luid, aliasChars, aliasChars.size) != 0) return null
+        val nulIdx = aliasChars.indexOf('\u0000')
+        val alias = (if (nulIdx >= 0) String(aliasChars, 0, nulIdx) else String(aliasChars)).trim()
+        if (alias.isBlank() || alias.equals("AetherST", ignoreCase = true) ||
+            alias.contains("Loopback", ignoreCase = true) ||
+            alias.contains("vEthernet", ignoreCase = true) ||
+            alias.contains("WSL", ignoreCase = true)
+        ) {
+            return null
+        }
+
+        var primaryDns = ""
+        val sizeRef = IntByReference(0)
+        val first = iph.GetPerAdapterInfo(ifIndex, null, sizeRef)
+        if ((first == ERROR_INSUFFICIENT_BUFFER || first == 0) && sizeRef.value in 64..65536) {
+            val buf = Memory(sizeRef.value.toLong()).also { it.clear() }
+            if (iph.GetPerAdapterInfo(ifIndex, buf, sizeRef) == 0 && sizeRef.value >= 40) {
+                val offset = if (Native.POINTER_SIZE == 8) 24L else 16L
+                val candidateDns = buf.getString(offset).trim()
+                if (candidateDns.isNotEmpty() && candidateDns != "0.0.0.0" &&
+                    candidateDns != "198.18.0.2" && !candidateDns.startsWith("127.") &&
+                    ipv4StringToNativeInt(candidateDns) != null
+                ) {
+                    primaryDns = candidateDns
+                }
+            }
+        }
+        return NativeDefaultRouteInfo(
+            interfaceIndex = ifIndex,
+            interfaceAlias = alias,
+            gatewayIp = gwIp,
+            primaryDns = primaryDns
+        )
+    }
+
+    fun applyIpv4BypassRoutes(entries: List<String>, gatewayIp: String? = null): String? {
+        if (entries.isEmpty()) return null
+        val iph = IpHlpApiNet.INSTANCE ?: return null
+        val probeDest = ipv4StringToNativeInt("1.1.1.1") ?: return null
+        val baseRow = Memory(56L).also { it.clear() }
+        if (iph.GetBestRoute(probeDest, 0, baseRow) != 0) return null
+        val detectedGwRaw = baseRow.getInt(12L)
+        val gwRaw = gatewayIp?.let(::ipv4StringToNativeInt) ?: detectedGwRaw
+        val gwStr = ipv4IntToString(gwRaw)
+        if (gwRaw == 0 || gwStr == "0.0.0.0" || gwStr.startsWith("198.18.")) return null
+        val ifIndex = baseRow.getInt(16L)
+        if (ifIndex <= 0) return null
+        val metric1 = baseRow.getInt(36L).coerceAtLeast(1)
+
+        val row = Memory(56L)
+        for (entry in entries) {
+            val (destRaw, maskRaw) = parseIpv4RouteEntry(entry) ?: continue
+            row.clear()
+            row.setInt(0L, destRaw)
+            row.setInt(4L, maskRaw)
+            row.setInt(8L, 0) // dwForwardPolicy
+            row.setInt(12L, gwRaw)
+            row.setInt(16L, ifIndex)
+            row.setInt(20L, 4) // MIB_IPROUTE_TYPE_INDIRECT
+            row.setInt(24L, 3) // MIB_IPPROTO_NETMGMT
+            row.setInt(28L, 0) // dwForwardAge
+            row.setInt(32L, 0) // dwForwardNextHopAS
+            row.setInt(36L, metric1)
+            row.setInt(40L, -1)
+            row.setInt(44L, -1)
+            row.setInt(48L, -1)
+            row.setInt(52L, -1)
+            val rc = iph.CreateIpForwardEntry(row)
+            // 0 = NO_ERROR, 5010 = ERROR_OBJECT_ALREADY_EXISTS
+            if (rc != 0 && rc != 5010) {
+                return null
+            }
+        }
+        return gwStr
+    }
+
+    fun deleteIpv4BypassRoutes(entries: List<String>, gatewayIp: String): Boolean {
+        if (entries.isEmpty()) return true
+        val iph = IpHlpApiNet.INSTANCE ?: return false
+        val gwRaw = ipv4StringToNativeInt(gatewayIp) ?: return false
+        val baseRow = Memory(56L).also { it.clear() }
+        val probeDest = ipv4StringToNativeInt("1.1.1.1") ?: return false
+        val ifIndex = if (iph.GetBestRoute(probeDest, 0, baseRow) == 0) baseRow.getInt(16L) else 0
+        val row = Memory(56L)
+        var allOk = true
+        for (entry in entries) {
+            val (destRaw, maskRaw) = parseIpv4RouteEntry(entry) ?: continue
+            row.clear()
+            row.setInt(0L, destRaw)
+            row.setInt(4L, maskRaw)
+            row.setInt(12L, gwRaw)
+            if (ifIndex > 0) row.setInt(16L, ifIndex)
+            row.setInt(20L, 4)
+            row.setInt(24L, 3)
+            val rc = iph.DeleteIpForwardEntry(row)
+            // 0 = NO_ERROR, 1168 = ERROR_NOT_FOUND
+            if (rc != 0 && rc != 1168) {
+                allOk = false
+            }
+        }
+        return allOk
     }
 }
 

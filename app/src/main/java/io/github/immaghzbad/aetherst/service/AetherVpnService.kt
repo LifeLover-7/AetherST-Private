@@ -206,6 +206,7 @@ class AetherVpnService : VpnService() {
         val doze = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) pm.isDeviceIdleMode else false
         val interactive = pm.isInteractive
         val idle = doze || !interactive
+        val wasIdle = isDeviceIdleOrScreenOff
         isDeviceIdleOrScreenOff = idle
         runCatching { getController().setScreenInteractive(!idle) }
         runCatching { hevEngine?.setStatsIdlePaused(idle) }
@@ -217,7 +218,7 @@ class AetherVpnService : VpnService() {
                 runCatching { wakeLock?.release() }
             }
         } else if (running && wasEverRunning) {
-            startStatsJob()
+            startStatsJob(immediateHealthCheck = wasIdle)
         }
     }
 
@@ -467,11 +468,11 @@ class AetherVpnService : VpnService() {
         val shouldRefresh = force || lastIpInfoFetchAtMs == 0L || (nowElapsed - lastIpInfoFetchAtMs >= 5 * 60_000L)
         if (!shouldRefresh) return
         lastIpInfoFetchAtMs = nowElapsed
-        if (cfg.exitNodeMode == ExitNodeMode.CUSTOM_WG) {
+        if (cfg.exitNodeMode == ExitNodeMode.CUSTOM_WG || cfg.exitNodeMode == ExitNodeMode.FIREFOX_VPN) {
             val verifiedExitIp = exitCoordinator.activeHandle()?.verifiedExitIp?.trim().orEmpty()
             if (verifiedExitIp.isNotEmpty()) {
                 LogRepository.i(
-                    "[IpWhois] Keeping verified Proton exit IP $verifiedExitIp; skipping a competing provider lookup",
+                    "[IpWhois] Keeping verified ${cfg.exitNodeMode} exit IP $verifiedExitIp; skipping a competing provider lookup",
                     "IpWhois"
                 )
                 return
@@ -1214,13 +1215,13 @@ class AetherVpnService : VpnService() {
         }
     }
 
-    private fun startStatsJob() {
+    private fun startStatsJob(immediateHealthCheck: Boolean = false) {
         // Status callbacks can arrive more than once for the same active session. Do not
         // cancel/recreate the polling coroutine: that adds scheduler churn and can postpone
         // the independent Layer-2 health deadline.
         if (isDeviceIdleOrScreenOff) return
         if (statsJob?.isActive == true) return
-        lastStatsHealthCheckMs = android.os.SystemClock.elapsedRealtime()
+        lastStatsHealthCheckMs = if (immediateHealthCheck) 0L else android.os.SystemClock.elapsedRealtime()
         statsJob = scope.launch {
             var previousCounters: Pair<Long, Long>? = null
             var idleZeroSnapshotPublished = false
@@ -1311,19 +1312,44 @@ class AetherVpnService : VpnService() {
                 val cfg = AetherConfigRepository.getInstance(getSettings(PlatformContext(this@AetherVpnService))).config.value
                 val resolved = tunLifecycleMutex.withLock {
                     if (isUserInitiatedStop || activeAttemptId.get() != attemptId) return@withLock null
-                    val (h, p) = resolveEffectiveSocks(
-                        attemptId = attemptId,
-                        config = cfg,
-                        psiphonUrl = ActiveProxyProvider.psiphonProxyUrl,
-                        forceRefresh = true
-                    )
-                    if (isUserInitiatedStop || activeAttemptId.get() != attemptId) return@withLock null
-                    switchTunUpstreamLocked(attemptId, cfg, h, p, forceRefresh = true)
-                    // Clear exitTunnelNeedsRefresh before promoteToRunning() so handleTunLifecycle(RUNNING)
-                    // does not trigger a second back-to-back forceRefresh on the newly recovered exit.
-                    exitTunnelNeedsRefresh = false
-                    h to p
-                } ?: return@launch
+                    val initialResolve = runCatching {
+                        resolveEffectiveSocks(
+                            attemptId = attemptId,
+                            config = cfg,
+                            psiphonUrl = ActiveProxyProvider.psiphonProxyUrl,
+                            forceRefresh = true
+                        )
+                    }.getOrNull()
+                    if (initialResolve != null && exitCoordinator.activeHandle()?.isHealthy() == true) {
+                        if (isUserInitiatedStop || activeAttemptId.get() != attemptId) return@withLock null
+                        switchTunUpstreamLocked(attemptId, cfg, initialResolve.first, initialResolve.second, forceRefresh = true)
+                        exitTunnelNeedsRefresh = false
+                        initialResolve
+                    } else {
+                        // Layer-2 exit likely failed because the underlying Layer-1 WARP socket stalled silently;
+                        // restart Layer-1 first and then re-establish Layer-2 cleanly over the fresh WARP path.
+                        exitCoordinator.invalidateAndStopNow()
+                        val recoveredPort = getController().restartLayer1ForActiveSession(attemptId, reason)
+                            ?: return@withLock null
+                        if (isUserInitiatedStop || activeAttemptId.get() != attemptId) return@withLock null
+                        val (h, p) = resolveEffectiveSocks(
+                            attemptId = attemptId,
+                            config = cfg,
+                            psiphonUrl = ActiveProxyProvider.psiphonProxyUrl,
+                            forceRefresh = true
+                        )
+                        if (isUserInitiatedStop || activeAttemptId.get() != attemptId) return@withLock null
+                        switchTunUpstreamLocked(attemptId, cfg, h, p, forceRefresh = true)
+                        exitTunnelNeedsRefresh = false
+                        LogRepository.i("[VpnService] Layer-1 ($recoveredPort) + Layer-2 ($h:$p) recovered together")
+                        h to p
+                    }
+                } ?: run {
+                    if (!isUserInitiatedStop && activeAttemptId.get() == attemptId) {
+                        rollback(attemptId, "Layer-1 and Layer-2 recovery failed")
+                    }
+                    return@launch
+                }
 
                 if (exitCoordinator.activeHandle()?.isHealthy() == true &&
                     !isUserInitiatedStop &&

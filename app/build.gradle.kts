@@ -30,8 +30,8 @@ android {
     applicationId = "io.github.immaghzbad.aetherst"
     minSdk = 24
     targetSdk = 35
-    versionCode = 44
-    versionName = "2.5.8"
+    versionCode = 45
+    versionName = "2.5.9"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

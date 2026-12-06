@@ -3,40 +3,28 @@
 -dontoptimize
 -dontnote **
 
-# Compose Core & UI
--keep class androidx.compose.runtime.** { *; }
--keep class androidx.compose.ui.** { *; }
--keep class androidx.compose.animation.** { *; }
--keep class androidx.compose.foundation.** { *; }
--keep class androidx.compose.material3.** { *; }
--keep class androidx.compose.material.ripple.** { *; }
--keep class androidx.compose.material.Colors { *; }
--keep class androidx.compose.material.MaterialTheme* { *; }
--keep class androidx.compose.material.Typography { *; }
--keep class androidx.compose.material.Shapes { *; }
--keep class androidx.compose.material.Icon* { *; }
--keep class androidx.compose.material.icons.Icons* { *; }
-# Allow dead-code elimination on unreferenced Material icons
--dontwarn androidx.compose.material.icons.**
+# Desktop Entry Point & Compose Resources
+-keep public class io.github.immaghzbad.aetherst.MainKt {
+    public static void main(java.lang.String[]);
+}
+-keep class aetherst.composeapp.generated.resources.** { *; }
+-keep class org.jetbrains.compose.resources.** { *; }
 
--keep class org.jetbrains.compose.** { *; }
--keep class org.jetbrains.skiko.** { *; }
--keep class org.jetbrains.skia.** { *; }
--keep class androidx.lifecycle.** { *; }
--keep class androidx.navigation.** { *; }
--keep class androidx.savedstate.** { *; }
+# Compose Runtime & Skiko Native JNI Bridges (allow unused material icons/components to shrink)
+-keep class androidx.compose.runtime.** { *; }
 -keepclassmembers,allowobfuscation class * {
     @androidx.compose.runtime.Composable *;
     @androidx.compose.runtime.ReadOnlyComposable *;
 }
--keep class io.github.immaghzbad.aetherst.MainKt { *; }
--keep class io.github.immaghzbad.aetherst.** { *; }
--keep class io.github.immaghzbad.aetherst.platform.** { *; }
--keep class io.github.immaghzbad.aetherst.shared.desktop.** { *; }
--keep class io.github.immaghzbad.aetherst.shared.core.** { *; }
--keep class io.github.immaghzbad.aetherst.shared.data.** { *; }
--keep class io.github.immaghzbad.aetherst.shared.model.** { *; }
--keep class io.github.immaghzbad.aetherst.shared.ui.** { *; }
+-keepclasseswithmembers class * {
+    native <methods>;
+}
+-keep class org.jetbrains.skiko.** { *; }
+-keep class org.jetbrains.skia.** { *; }
+-keep class androidx.lifecycle.** { *; }
+-dontwarn androidx.compose.material.icons.**
+
+# Kotlinx Serialization & Coroutines ServiceLoader Hooks
 -keep @kotlinx.serialization.Serializable class * { *; }
 -keepclassmembers,allowobfuscation class * {
     @kotlinx.serialization.Serializable *;
@@ -48,20 +36,25 @@
 -keepclassmembers class * {
     kotlinx.serialization.KSerializer serializer(...);
 }
--keep class kotlinx.serialization.** { *; }
--keep class kotlinx.coroutines.** { *; }
--keep class kotlin.** { *; }
+-keep class * implements kotlinx.coroutines.CoroutineExceptionHandler
+-keep class * implements kotlinx.coroutines.internal.MainDispatcherFactory
+-keepclassmembers class kotlinx.coroutines.internal.MainDispatcherFactory { *; }
+-keepclassmembers class * implements kotlinx.coroutines.CoroutineExceptionHandler { *; }
 -dontwarn kotlin.reflect.**
--keep class okhttp3.** { *; }
--keep interface okhttp3.** { *; }
--keep class com.sun.jna.** { *; }
--keepclassmembers class * extends com.sun.jna.Structure {
-    *;
-}
+
+# JNA Win32 Interfaces, Callbacks, & Structures
+-keep class com.sun.jna.Native { *; }
+-keep class com.sun.jna.Callback { *; }
+-keep class com.sun.jna.Structure { *; }
+-keep class com.sun.jna.ptr.** { *; }
+-keep class com.sun.jna.win32.** { *; }
+-keep interface * extends com.sun.jna.Library { *; }
+-keep interface * extends com.sun.jna.win32.StdCallLibrary { *; }
+-keep class * extends com.sun.jna.Structure { *; }
+-keep class * implements com.sun.jna.Callback { *; }
 -dontwarn com.sun.jna.**
--keep class okio.** { *; }
--keep interface okio.** { *; }
--keep class org.jetbrains.compose.resources.** { *; }
+
+# OkHttp / Okio platform reflection warnings
 -dontwarn okio.**
 -dontwarn okhttp3.**
 -dontwarn org.conscrypt.**
@@ -71,3 +64,4 @@
 -dontwarn dalvik.system.**
 -dontwarn com.jetbrains.**
 -dontwarn org.codehaus.mojo.animal_sniffer.**
+-dontwarn java.lang.invoke.**

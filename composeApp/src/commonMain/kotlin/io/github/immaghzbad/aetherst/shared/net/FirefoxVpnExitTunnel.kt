@@ -1,5 +1,6 @@
 package io.github.immaghzbad.aetherst.shared.net
 
+import io.github.immaghzbad.aetherst.shared.data.IpInfoRepository
 import io.github.immaghzbad.aetherst.shared.data.LogRepository
 import kotlinx.coroutines.*
 import kotlinx.serialization.json.Json
@@ -454,7 +455,7 @@ class FirefoxVpnExitTunnel(
             var preVerifiedExitIp: String? = null
             val failureReasons = mutableListOf<String>()
 
-            val boundedCandidates = edgeCandidates.take(6)
+            val boundedCandidates = if (strictExpectedCountryCodeOrNull() != null) edgeCandidates.take(9) else edgeCandidates.take(6)
             for (batch in boundedCandidates.chunked(3)) {
                 if (!isRunning.get()) {
                     lastErrorMessage = "Firefox VPN connection cancelled"
@@ -684,6 +685,21 @@ class FirefoxVpnExitTunnel(
         }
     }
 
+    internal fun strictExpectedCountryCodeOrNull(): String? {
+        if (!strictCountrySelection) return null
+        val trimmed = country.trim()
+        if (trimmed.isEmpty()) return "US"
+        if (trimmed.equals("AUTO", ignoreCase = true) || trimmed.equals("REC", ignoreCase = true)) {
+            return null
+        }
+        if (trimmed.contains(".") && !trimmed.contains("|")) {
+            val prefix = normalizeCountryCode(trimmed.substringBefore("."))
+            return if (prefix.length == 2 && prefix.all(Char::isLetter)) prefix else null
+        }
+        val cc = extractCountryCode(trimmed)
+        return cc.takeIf { it != "AUTO" && it != "REC" && it.length == 2 && it.all(Char::isLetter) }
+    }
+
     @Synchronized
     private fun ensureActiveSession(): H2ConnectSession? {
         val current = activeH2Session
@@ -696,14 +712,21 @@ class FirefoxVpnExitTunnel(
         clearDohKeepAlivePool()
         runCatching { current?.close() }
 
-        val candidatesToTry = buildList {
-            add(EdgeEndpoint(currentEdgeHost, currentEdgePort, country.trim().ifBlank { "US" }))
-            for (alt in cachedEdgeCandidates) {
-                if (!(alt.host.equals(currentEdgeHost, ignoreCase = true) && alt.port == currentEdgePort)) {
-                    add(alt)
-                }
+        val expectedCc = strictExpectedCountryCodeOrNull()
+        val currentCc = expectedCc ?: normalizeEdgeCacheKey(country)
+        val filteredCachedAlts = cachedEdgeCandidates
+            .filter { alt ->
+                val sameCurrent = alt.host.equals(currentEdgeHost, ignoreCase = true) && alt.port == currentEdgePort
+                !sameCurrent && (expectedCc == null || (alt.countryCode.equals(expectedCc, ignoreCase = true) && !alt.host.equals("p.m1.fastly-masque.net", ignoreCase = true)))
             }
-        }.take(4)
+            .sortedBy { if (isGenericAnycastEdgeHost(it.host)) 1 else 0 }
+
+        val candidatesToTry = buildList {
+            if (currentEdgeHost.isNotBlank() && (expectedCc == null || !currentEdgeHost.equals("p.m1.fastly-masque.net", ignoreCase = true))) {
+                add(EdgeEndpoint(currentEdgeHost, currentEdgePort, currentCc))
+            }
+            addAll(filteredCachedAlts)
+        }.take(6)
 
         for (candidate in candidatesToTry) {
             if (!isRunning.get()) return null
@@ -720,13 +743,32 @@ class FirefoxVpnExitTunnel(
             )
             if (session.connect() && isRunning.get()) {
                 val switched = !candidate.host.equals(currentEdgeHost, ignoreCase = true) || candidate.port != currentEdgePort
+                if (expectedCc != null && (switched || isGenericAnycastEdgeHost(candidate.host))) {
+                    val verifyOutcome = verifyEdgeSessionConnectAndExitIp(
+                        session = session,
+                        expectedCountryCode = expectedCc
+                    )
+                    val verifiedIp = verifyOutcome.exitIp
+                    if (verifiedIp.isNullOrBlank()) {
+                        LogRepository.w(
+                            "[FirefoxVpn] Rejecting rotated edge ${candidate.host}:${candidate.port}: ${verifyOutcome.failureReason ?: "country verification failed"}",
+                            "FirefoxVpn"
+                        )
+                        session.close()
+                        continue
+                    }
+                    verifiedExitIp = verifiedIp
+                    verifyOutcome.countryCode?.let { cc ->
+                        IpInfoRepository.updateFromExitLine(verifiedIp, cc, candidate.host.substringBefore('.'))
+                    }
+                }
                 currentEdgeHost = candidate.host
                 currentEdgePort = candidate.port
                 activeH2Session = session
                 h1EdgeConnectVerified = (session.negotiatedProtocol == "http/1.1")
                 if (switched) {
                     warmHttp1Pool.switchEdge("${candidate.host}:${candidate.port}")
-                    LogRepository.i("[FirefoxVpn] Rotated H2 session cleanly to ${candidate.host}:${candidate.port}", "FirefoxVpn")
+                    LogRepository.i("[FirefoxVpn] Rotated H2 session cleanly to ${candidate.host}:${candidate.port} (${candidate.countryCode})", "FirefoxVpn")
                 }
                 rememberSuccessfulEdge(candidate)
                 prewarmDohAsync()
@@ -760,7 +802,11 @@ class FirefoxVpnExitTunnel(
 
     private fun rememberSuccessfulEdge(edge: EdgeEndpoint) {
         // Desktop must not pin a fallback edge from another country under the user's selection.
-        val cacheKey = if (strictCountrySelection) edge.countryCode else country.trim()
+        val expectedCc = strictExpectedCountryCodeOrNull()
+        if (expectedCc != null && !edge.countryCode.equals(expectedCc, ignoreCase = true)) {
+            return
+        }
+        val cacheKey = expectedCc ?: if (strictCountrySelection) edge.countryCode else country.trim()
         rememberWorkingEdge(cacheKey, edge)
     }
 
@@ -885,7 +931,8 @@ class FirefoxVpnExitTunnel(
 
     internal data class EdgeProbeOutcome(
         val exitIp: String? = null,
-        val failureReason: String? = null
+        val failureReason: String? = null,
+        val countryCode: String? = null
     )
 
     private fun describeJwtStructureSafe(jwt: String): String {
@@ -900,7 +947,8 @@ class FirefoxVpnExitTunnel(
 
     internal fun verifyEdgeSessionConnectAndExitIp(
         session: H2ConnectSession,
-        probeTargetsOverride: List<Pair<String, Int>>? = null
+        probeTargetsOverride: List<Pair<String, Int>>? = null,
+        expectedCountryCode: String? = strictExpectedCountryCodeOrNull()
     ): EdgeProbeOutcome {
         val probeTargets = probeTargetsOverride ?: listOf(
             "1.1.1.1" to 443,
@@ -999,14 +1047,21 @@ class FirefoxVpnExitTunnel(
                     val statusLine = text.lineSequence().firstOrNull().orEmpty()
                     val ip = Regex("""(?m)^ip=(.+)$""").find(text)?.groupValues?.get(1)?.trim()
                     val loc = Regex("""(?m)^loc=(.+)$""").find(text)?.groupValues?.get(1)?.trim()?.uppercase()
-                    LogRepository.i("[FirefoxVpn] [5/10] Exit HTTPS trace via $targetHost:$targetPort -> $statusLine, ip=${ip ?: "none"}, loc=${loc ?: "none"}", "FirefoxVpn")
-                    if (!ip.isNullOrBlank() && loc != "IR") {
-                        return EdgeProbeOutcome(ip, null)
+                    val normalizedLoc = loc?.let(::normalizeCountryCode)
+                    val normalizedExpected = expectedCountryCode
+                        ?.let(::normalizeCountryCode)
+                        ?.takeIf { it.isNotBlank() && it != "AUTO" && it != "REC" }
+                    val countryMismatch = normalizedExpected != null &&
+                        !normalizedLoc.isNullOrBlank() &&
+                        !normalizedLoc.equals(normalizedExpected, ignoreCase = true)
+                    LogRepository.i("[FirefoxVpn] [5/10] Exit HTTPS trace via $targetHost:$targetPort -> $statusLine, ip=${ip ?: "none"}, loc=${normalizedLoc ?: "none"}", "FirefoxVpn")
+                    if (!ip.isNullOrBlank() && normalizedLoc != "IR" && !countryMismatch) {
+                        return EdgeProbeOutcome(ip, null, normalizedLoc)
                     }
-                    lastProbeFailure = if (!ip.isNullOrBlank() && loc == "IR") {
-                        "HTTPS trace exit still IR (ip=$ip)"
-                    } else {
-                        "HTTPS trace $targetHost:$targetPort returned '$statusLine' without ip="
+                    lastProbeFailure = when {
+                        !ip.isNullOrBlank() && normalizedLoc == "IR" -> "HTTPS trace exit still IR (ip=$ip)"
+                        !ip.isNullOrBlank() && countryMismatch -> "Exit country mismatch: expected $normalizedExpected but edge exited in $normalizedLoc (ip=$ip)"
+                        else -> "HTTPS trace $targetHost:$targetPort returned '$statusLine' without ip="
                     }
                 }
             } catch (e: Exception) {
@@ -2791,7 +2846,10 @@ class FirefoxVpnExitTunnel(
                                 val text = tlsSock.getInputStream().bufferedReader(Charsets.US_ASCII).readText()
                                 val ip = Regex("""(?m)^ip=(.+)$""").find(text)?.groupValues?.get(1)?.trim()
                                 val loc = Regex("""(?m)^loc=(.+)$""").find(text)?.groupValues?.get(1)?.trim()?.uppercase()
-                                if (!ip.isNullOrBlank() && loc != "IR") {
+                                val normalizedLoc = loc?.let(::normalizeCountryCode)
+                                val expectedCc = strictExpectedCountryCodeOrNull()
+                                val locMatches = expectedCc == null || normalizedLoc.isNullOrBlank() || normalizedLoc.equals(expectedCc, ignoreCase = true)
+                                if (!ip.isNullOrBlank() && normalizedLoc != "IR" && locMatches) {
                                     return ip
                                 }
                             }
@@ -2903,7 +2961,9 @@ class FirefoxVpnExitTunnel(
             val parsed = mutableListOf<ParsedRemoteServer>()
             for (recElem in dataArr) {
                 val rec = recElem.jsonObject
-                val code = (rec["code"]?.jsonPrimitive?.content ?: rec["country"]?.jsonPrimitive?.content ?: "US").uppercase()
+                val rawCode = (rec["code"]?.jsonPrimitive?.content ?: rec["country"]?.jsonPrimitive?.content)?.trim()
+                if (rawCode.isNullOrBlank()) continue
+                val code = normalizeCountryCode(rawCode)
                 val countryName = rec["name"]?.jsonPrimitive?.content ?: code
                 val cities = rec["cities"]?.jsonArray ?: continue
                 for (cityElem in cities) {
@@ -2952,19 +3012,37 @@ class FirefoxVpnExitTunnel(
             return parsed
         }
 
+        internal fun normalizeCountryCode(raw: String): String {
+            val upper = raw.trim().uppercase()
+            return if (upper == "UK") "GB" else upper
+        }
+
+        internal fun isGenericAnycastEdgeHost(host: String): Boolean {
+            val h = host.trim().lowercase()
+            if (h == "p.m1.fastly-masque.net") return true
+            return h.endsWith(".m1.fastly-masque.net") && h.substringBefore('.').length == 2
+        }
+
         fun extractCountryCode(rawSpec: String): String {
             val trimmed = rawSpec.trim()
             if (trimmed.isEmpty()) return "US"
+            if (trimmed.equals("AUTO", ignoreCase = true)) return "AUTO"
+            if (trimmed.equals("REC", ignoreCase = true)) return "REC"
             if (trimmed.contains("|")) {
-                val cc = trimmed.substringBefore("|").trim().uppercase()
-                if (cc.length == 2) return if (cc == "UK") "GB" else cc
+                val cc = trimmed.substringBefore("|").trim()
+                val norm = normalizeCountryCode(cc)
+                if (norm == "AUTO" || norm == "REC" || (norm.length == 2 && norm.all(Char::isLetter))) {
+                    return norm
+                }
             }
             if (trimmed.contains(".")) {
-                val prefix = trimmed.substringBefore(".").trim().uppercase()
-                if (prefix.length == 2) return if (prefix == "UK") "GB" else prefix
+                val prefix = trimmed.substringBefore(".").trim()
+                val norm = normalizeCountryCode(prefix)
+                if (norm.length == 2 && norm.all(Char::isLetter)) return norm
+                return "REC"
             }
-            val code = trimmed.take(2).uppercase()
-            return if (code == "UK") "GB" else code
+            val code = normalizeCountryCode(trimmed.take(2))
+            return if (code.length == 2 && code.all(Char::isLetter)) code else "US"
         }
 
         private const val REMOTE_SETTINGS_CACHE_FILE = "firefox-remote-settings.json"
@@ -3101,7 +3179,7 @@ class FirefoxVpnExitTunnel(
                 socksHost = socksHost,
                 socksPort = socksPort,
                 workingDir = workingDir,
-                timeoutSec = 3L,
+                timeoutSec = 5L,
                 runningCheck = runningCheck,
                 clientSink = clientSink
             )
@@ -3145,26 +3223,35 @@ class FirefoxVpnExitTunnel(
         ): List<EdgeEndpoint> {
             val results = mutableListOf<EdgeEndpoint>()
             val trimmedSpec = countryCode.trim()
-            val isAutoSelection = trimmedSpec.isBlank() || trimmedSpec.equals("AUTO", ignoreCase = true)
+            val explicitAutoSelection = trimmedSpec.equals("AUTO", ignoreCase = true) || trimmedSpec.equals("REC", ignoreCase = true)
+            val isAutoSelection = explicitAutoSelection || (!strictCountrySelection && trimmedSpec.isBlank())
             val allowCrossCountryFallback = !strictCountrySelection || isAutoSelection
             val explicitHostPort = when {
                 trimmedSpec.contains("|") -> trimmedSpec.substringAfter("|").trim()
                 trimmedSpec.contains(".") -> trimmedSpec
                 else -> null
             }
-            val targetCc = if (strictCountrySelection && isAutoSelection) "US" else normalizeEdgeCacheKey(trimmedSpec)
+            val targetCc = if (isAutoSelection || (strictCountrySelection && trimmedSpec.isBlank())) {
+                "US"
+            } else {
+                normalizeEdgeCacheKey(trimmedSpec)
+            }
+            val cachedFastEdge = if (explicitHostPort.isNullOrBlank()) {
+                lastKnownGoodEdgeByCountry[targetCc]?.takeIf {
+                    (allowCrossCountryFallback || it.countryCode.equals(targetCc, ignoreCase = true)) &&
+                        (!strictCountrySelection || isAutoSelection || !it.host.equals("p.m1.fastly-masque.net", ignoreCase = true))
+                }
+            } else {
+                null
+            }
             if (!explicitHostPort.isNullOrBlank()) {
                 val h = explicitHostPort.substringBefore(":").trim()
                 val pt = explicitHostPort.substringAfter(":", "2499").toIntOrNull() ?: 2499
                 if (h.isNotBlank()) {
                     results.add(EdgeEndpoint(h, pt, targetCc))
                 }
-            } else {
-                lastKnownGoodEdgeByCountry[targetCc]?.let { cachedFastEdge ->
-                    if (allowCrossCountryFallback || cachedFastEdge.countryCode.equals(targetCc, ignoreCase = true)) {
-                        results.add(cachedFastEdge)
-                    }
-                }
+            } else if (cachedFastEdge != null && !isGenericAnycastEdgeHost(cachedFastEdge.host)) {
+                results.add(cachedFastEdge)
             }
 
             val fetched = loadRemoteSettingsEntries(
@@ -3184,12 +3271,20 @@ class FirefoxVpnExitTunnel(
                         expanded.add(EdgeEndpoint(entry.host, 443, entry.countryCode))
                     }
                 }
-                results.addAll(expanded.filter { it.countryCode.equals(targetCc, ignoreCase = true) })
+                val matchingCountry = expanded
+                    .filter { it.countryCode.equals(targetCc, ignoreCase = true) }
+                    .sortedBy { if (isGenericAnycastEdgeHost(it.host)) 1 else 0 }
+                results.addAll(matchingCountry)
+                if (cachedFastEdge != null && isGenericAnycastEdgeHost(cachedFastEdge.host)) {
+                    results.add(cachedFastEdge)
+                }
                 if (allowCrossCountryFallback) {
                     results.addAll(expanded.filter { it.countryCode.equals("REC", ignoreCase = true) })
                     results.addAll(expanded.filter { it.countryCode.equals("US", ignoreCase = true) })
                     results.addAll(expanded)
                 }
+            } else if (cachedFastEdge != null && isGenericAnycastEdgeHost(cachedFastEdge.host)) {
+                results.add(cachedFastEdge)
             }
 
             // Mozilla Fastly MASQUE/CONNECT edges serve *.m1.fastly-masque.net exclusively on port 2499;

@@ -546,7 +546,8 @@ class DesktopStabilityAndSecurityTest {
         assertFalse("Manual MIM hops must not be wiped by --mim-scan", mimCmd.contains("--mim-scan"))
         assertFalse("Layer-2 exit mode must not apply DIRECT --exit-loc !IR", mimCmd.contains("--exit-loc"))
         assertEquals("mim", mimEnv["AETHER_PROTOCOL"])
-        assertEquals("45", mimEnv["AETHER_WG_STALE_SECS"])
+        val staleSecs = mimEnv["AETHER_WG_STALE_SECS"]?.toIntOrNull() ?: 0
+        assertTrue("Expected AETHER_WG_STALE_SECS >= 90 for nested Proton/MIM stability, got $staleSecs", staleSecs >= 90)
     }
 
     @Test

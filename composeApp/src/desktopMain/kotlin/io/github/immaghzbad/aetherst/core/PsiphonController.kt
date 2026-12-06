@@ -27,6 +27,7 @@ import java.net.Socket
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.zip.GZIPInputStream
 
 object PsiphonController {
     @Volatile private var psiphonPort: Int = 3080
@@ -284,6 +285,17 @@ object PsiphonController {
         try {
             val resDir = System.getProperty("compose.application.resources.dir")?.takeIf { it.isNotBlank() }
             if (resDir != null) {
+                val packagedGz = listOf(
+                    File(resDir, "server_entries.txt.gz"),
+                    File(resDir, "bin/server_entries.txt.gz"),
+                    File(resDir, "windows/bin/server_entries.txt.gz")
+                ).firstOrNull { it.isFile && it.length() > 10 }
+                if (packagedGz != null) {
+                    GZIPInputStream(packagedGz.inputStream()).use { input ->
+                        target.outputStream().use { output -> input.copyTo(output) }
+                    }
+                    return
+                }
                 val packaged = listOf(
                     File(resDir, "bin/server_entries.txt"),
                     File(resDir, "server_entries.txt"),
@@ -293,6 +305,14 @@ object PsiphonController {
                     packaged.copyTo(target, overwrite = true)
                     return
                 }
+            }
+            val gzStream = javaClass.getResourceAsStream("/server_entries.txt.gz")
+                ?: javaClass.getResourceAsStream("/bin/server_entries.txt.gz")
+                ?: javaClass.classLoader.getResourceAsStream("server_entries.txt.gz")
+                ?: javaClass.classLoader.getResourceAsStream("bin/server_entries.txt.gz")
+            if (gzStream != null) {
+                GZIPInputStream(gzStream).use { input -> target.outputStream().use { output -> input.copyTo(output) } }
+                return
             }
             val stream = javaClass.getResourceAsStream("/server_entries.txt")
                 ?: javaClass.getResourceAsStream("/bin/server_entries.txt")

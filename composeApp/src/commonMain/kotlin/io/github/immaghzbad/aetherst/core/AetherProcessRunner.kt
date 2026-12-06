@@ -13,7 +13,29 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.time.Duration.Companion.milliseconds
 
 private val ExitDetailRegex = Regex("""(?i)\b(?:gool|warp-in-warp|masque-in-masque|masque|wireguard|wg|mim)\s+exit:\s*([0-9a-fA-F.:]+),\s*([A-Za-z]{2})(?:\s+via\s+([A-Za-z0-9]+))?""")
-private val SelectedWgEndpointRegex = Regex("""(?i)(?:selected|endpoint|gateway|validating|establishing|peer|using|candidate\s+ok)[^\n]*?\b((?:162\.159|188\.114|198\.41|172\.64)\.\d{1,3}\.\d{1,3}:\d{2,5})\b""")
+private val SelectedWgEndpointRegex = Regex("""(?i)(?:selected|endpoint|gateway|validating|establishing|peer|using|candidate\s+ok)[^\n]*?\b(\d{1,3}(?:\.\d{1,3}){3}:\d{2,5})\b""")
+private val ActiveCandidateEndpointRegex = Regex("""(?i)(?:selected\s+wireguard\s+endpoint|using\s+cloudflare\s+edge|verifying\s+cached\s+wireguard\s+endpoint|retrying\s+last\s+known-good\s+wireguard\s+endpoint|validating\s+wireguard\s+tunnel\s+with|selected\s+masque\s+gateway)\s+(\d{1,3}(?:\.\d{1,3}){3}:\d{2,5}|\[[0-9a-fA-F:]+]:\d{2,5})""")
+private val FailedEndpointInLineRegex = Regex("""(?i)\b(\d{1,3}(?:\.\d{1,3}){3}:\d{2,5}|\[[0-9a-fA-F:]+]:\d{2,5})\b""")
+
+private fun isRoutablePublicEndpoint(raw: String): Boolean {
+    val clean = raw.trim()
+    if (clean.isEmpty()) return false
+    val host = if (clean.startsWith("[")) {
+        clean.substringAfter("[").substringBefore("]")
+    } else {
+        clean.substringBeforeLast(":")
+    }
+    if (host.startsWith("127.") || host.startsWith("0.") || host.startsWith("198.18.") ||
+        host.startsWith("10.") || host.startsWith("192.168.") || host == "::1"
+    ) {
+        return false
+    }
+    if (host.startsWith("172.")) {
+        val second = host.substringAfter("172.").substringBefore(".").toIntOrNull()
+        if (second != null && second in 16..31) return false
+    }
+    return true
+}
 
 class AetherProcessRunner(private val context: PlatformContext) {
     private val systemUtils = getSystemUtils(context)
@@ -21,10 +43,15 @@ class AetherProcessRunner(private val context: PlatformContext) {
     private var runnerJob: Job? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val currentAttemptId = AtomicLong(0)
+    private val endpointCachePolicy = io.github.immaghzbad.aetherst.shared.net.EndpointCachePolicy()
     @Volatile private var lastOutputAtMs: Long = 0L
     val lastOutputTimestampMs: Long get() = lastOutputAtMs
     @Volatile private var goolOuterValidated = false
     @Volatile private var mimOuterValidated = false
+    @Volatile private var currentCandidateEndpoint: String? = null
+    @Volatile var activeEndpoint: String? = null
+        private set
+    @Volatile private var activeCooldownSecs: Int = 600
     private var lastBindAddress: String = "127.0.0.1:2020"
 
     private val _connectionStatus = MutableStateFlow(ConnectionStatus.STOPPED)
@@ -426,10 +453,25 @@ class AetherProcessRunner(private val context: PlatformContext) {
         try {
             val binaryPath = getBinaryManager(context).prepareBinary("aether")
             val workDir = java.io.File(systemUtils.getFilesDir())
+            currentCandidateEndpoint = null
+            activeEndpoint = null
+            activeCooldownSecs = config.wgEndpointCooldownSecs.coerceAtLeast(60)
             cleanupCustomWireGuardArtifacts(config, workDir)
+            val quarantined = evictCooldownLastconn()
+            if (quarantined.isNotEmpty()) {
+                LogRepository.w(
+                    "[EndpointCache] Quarantined unhealthy cached endpoint(s) ${quarantined.joinToString()}; forcing clean single rescan",
+                    "EndpointCache"
+                )
+            }
+            val effectiveConfig = if (quarantined.isNotEmpty() && config.quickReconnect) {
+                config.copy(quickReconnect = false)
+            } else {
+                config
+            }
 
-            val (command, env) = buildCommandAndEnv(config, bindAddress, binaryPath, workDir)
-            val effectiveProtocol = if (config.protocol == AetherProtocol.MIM || config.mimEnabled) AetherProtocol.MIM else config.protocol
+            val (command, env) = buildCommandAndEnv(effectiveConfig, bindAddress, binaryPath, workDir)
+            val effectiveProtocol = if (effectiveConfig.protocol == AetherProtocol.MIM || effectiveConfig.mimEnabled) AetherProtocol.MIM else effectiveConfig.protocol
 
             LogRepository.d("Executing: ${command.joinToString(" ")}")
             if (!proc.start(command, systemUtils.getFilesDir(), env)) {
@@ -496,8 +538,30 @@ class AetherProcessRunner(private val context: PlatformContext) {
 
         SelectedWgEndpointRegex.find(line)?.let { match ->
             val ep = match.groupValues.getOrNull(1)?.trim() ?: ""
-            if (ep.isNotEmpty() && !ep.startsWith("127.") && !ep.startsWith("0.")) {
+            if (isRoutablePublicEndpoint(ep)) {
+                activeEndpoint = ep
+                currentCandidateEndpoint = ep
                 runCatching { java.io.File(systemUtils.getFilesDir(), "aether-active-endpoint.txt").writeText(ep) }
+            }
+        }
+        ActiveCandidateEndpointRegex.find(line)?.groupValues?.getOrNull(1)?.let { ep ->
+            val cleanEp = ep.trim()
+            if (isRoutablePublicEndpoint(cleanEp)) {
+                currentCandidateEndpoint = cleanEp
+                activeEndpoint = cleanEp
+                runCatching { java.io.File(systemUtils.getFilesDir(), "aether-active-endpoint.txt").writeText(cleanEp) }
+            }
+        }
+        if (lower.contains("tunnel failed validation") ||
+            lower.contains("no longer responds") ||
+            lower.contains("wireguard handshake failed") ||
+            lower.contains("all gateways failed")
+        ) {
+            val failedEp = FailedEndpointInLineRegex.find(line)?.groupValues?.getOrNull(1)?.takeIf(::isRoutablePublicEndpoint)
+                ?: currentCandidateEndpoint
+            if (!failedEp.isNullOrBlank()) {
+                endpointCachePolicy.markValidationFailed(failedEp, activeCooldownSecs * 1000L)
+                evictCooldownLastconn()
             }
         }
 
@@ -588,7 +652,57 @@ class AetherProcessRunner(private val context: PlatformContext) {
     }
 
     private fun updateState(state: ConnectionStatus, attemptId: Long) {
-        if (currentAttemptId.get() == attemptId) _connectionStatus.value = state
+        if (currentAttemptId.get() == attemptId) {
+            _connectionStatus.value = state
+        }
+    }
+
+    fun markActiveEndpointVerified() {
+        val ep = activeEndpoint ?: currentCandidateEndpoint ?: return
+        endpointCachePolicy.markHandshakeAndDataPlaneValidated(ep)
+    }
+
+    fun hasCachedLastconnFiles(): Boolean {
+        val workDir = java.io.File(systemUtils.getFilesDir())
+        return runCatching {
+            workDir.listFiles()?.any { f ->
+                f.isFile && f.name.startsWith("aether") && f.name.contains("lastconn") && f.length() > 0L
+            } == true
+        }.getOrDefault(false)
+    }
+
+    fun evictCooldownLastconn(): List<String> {
+        val workDir = java.io.File(systemUtils.getFilesDir())
+        val lastconns = runCatching {
+            workDir.listFiles()?.filter { f ->
+                f.isFile && f.name.startsWith("aether") && f.name.contains("lastconn")
+            }.orEmpty()
+        }.getOrDefault(emptyList())
+        return endpointCachePolicy.quarantinePoisonedLastconnFiles(lastconns)
+    }
+
+    fun quarantineActiveEndpoint(forceDeleteLastconn: Boolean = false): List<String> {
+        val candidate = activeEndpoint ?: currentCandidateEndpoint
+        if (!candidate.isNullOrBlank()) {
+            endpointCachePolicy.markValidationFailed(candidate, activeCooldownSecs * 1000L)
+        }
+        val evicted = evictCooldownLastconn().toMutableList()
+        if (forceDeleteLastconn) {
+            val workDir = java.io.File(systemUtils.getFilesDir())
+            workDir.listFiles()?.forEach { f ->
+                if (f.isFile && (f.name.startsWith(".aether-lastconn") || (f.name.startsWith("aether") && f.name.contains("lastconn")))) {
+                    val content = runCatching { f.readText() }.getOrDefault("")
+                    val parsed = io.github.immaghzbad.aetherst.shared.net.EndpointCachePolicy.parseEndpointFromLastconn(content)
+                    if (!parsed.isNullOrBlank()) {
+                        endpointCachePolicy.markValidationFailed(parsed, activeCooldownSecs * 1000L)
+                    }
+                    if (runCatching { f.delete() }.getOrDefault(false)) {
+                        evicted.add(parsed ?: f.name)
+                    }
+                }
+            }
+        }
+        return evicted.distinct()
     }
 
     private fun writeRoutingFile(config: AetherConfig): java.io.File? {

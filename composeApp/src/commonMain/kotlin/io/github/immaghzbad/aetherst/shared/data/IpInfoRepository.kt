@@ -182,9 +182,9 @@ object IpInfoRepository {
                             if (!useProxy) {
                                 LogRepository.i("Querying public IP (direct)...", "IpWhois")
                                 val rawResult = fetchParallelDirect(provider)
-                                if (fetchResetGeneration.get() != requestGeneration) return@withContext
+                                if (fetchResetGeneration.get() != requestGeneration || verifiedTunnelExitIp != null) return@withContext
                                 val result = enrichCountryIfMissing(rawResult)
-                                if (fetchResetGeneration.get() != requestGeneration) return@withContext
+                                if (fetchResetGeneration.get() != requestGeneration || verifiedTunnelExitIp != null) return@withContext
                                 if (result != null) {
                                     val cleanDirect = result.copy(isLoading = false, error = null)
                                     _directIpInfo.value = cleanDirect

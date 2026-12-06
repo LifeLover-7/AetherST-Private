@@ -71,6 +71,9 @@ object TunHelper {
     private var tailThread: Thread? = null
     @Volatile private var currentHelperProc: Process? = null
     @Volatile private var activeHevPid: Long = 0L
+    @Volatile private var activeHelperPid: Long = 0L
+    @Volatile private var nativePreAppliedGw: String? = null
+    @Volatile private var nativePreAppliedEntries: List<String> = emptyList()
     @Volatile private var currentStage: String = "idle"
     @Volatile private var currentTunStage: TunStage = TunStage.IDLE
     @Volatile private var targetSocksPort = 2020
@@ -118,6 +121,18 @@ object TunHelper {
                 runCatching { File(dataDirFile, STOP_FLAG).delete() }
 
                 File(dataDir, HEV_YAML).writeText(buildHevConfig(socksTargetPort, safeMtu, udpMode), Charsets.UTF_8)
+                val isWin = System.getProperty("os.name").orEmpty().lowercase().contains("win")
+                val resolvedEndpoints = collectEndpointIps(dataDirFile, extraEndpointIps)
+                val allPreApplyRoutes = (resolvedEndpoints + directIps.filter { it.isNotBlank() }).distinct()
+                val preAppliedGw = if (isWin && Elevation.isElevated() && allPreApplyRoutes.isNotEmpty()) {
+                    runCatching {
+                        io.github.immaghzbad.aetherst.shared.net.WindowsWin32Net.applyIpv4BypassRoutes(allPreApplyRoutes)
+                    }.getOrNull()
+                } else {
+                    null
+                }
+                nativePreAppliedGw = preAppliedGw
+                nativePreAppliedEntries = if (preAppliedGw != null) allPreApplyRoutes else emptyList()
                 writeParams(
                     socksTargetPort = socksTargetPort,
                     dataDir = dataDirFile,
@@ -130,13 +145,13 @@ object TunHelper {
                     coreExes = coreExes,
                     tunneledExes = tunneledExes,
                     extraEndpointIps = extraEndpointIps,
-                    blockIpv6 = blockIpv6
+                    blockIpv6 = blockIpv6,
+                    directRoutesPreAppliedGw = preAppliedGw
                 )
                 writeHelperScript(dataDirFile)
 
                 val helperScript = File(dataDirFile, "tun-helper.ps1")
                 val appPid = ProcessHandle.current().pid()
-                val isWin = System.getProperty("os.name").orEmpty().lowercase().contains("win")
                 val command = if (!isWin || Elevation.isElevated()) {
                     arrayOf(
                         "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
@@ -242,17 +257,45 @@ object TunHelper {
         currentTunStage = TunStage.STOPPING
         runCatching { currentHelperProc?.destroyForcibly() }
         currentHelperProc = null
-        activeHevPid = 0L
-        val wasRunning = isRunning.getAndSet(false)
         val context = PlatformContext()
         val dataDir = File(getSystemUtils(context).getFilesDir())
         val stateFile = File(dataDir, STATE_FILE)
+        val stateText = if (stateFile.isFile) runCatching { stateFile.readText(Charsets.UTF_8) }.getOrDefault("") else ""
+        val stateHelperPid = Regex(""""helperPid"\s*:\s*(\d+)""").find(stateText)?.groupValues?.get(1)?.toLongOrNull() ?: activeHelperPid
+        val stateHevPid = Regex(""""hevPid"\s*:\s*(\d+)""").find(stateText)?.groupValues?.get(1)?.toLongOrNull() ?: activeHevPid
+        if (stateHelperPid > 0L) {
+            runCatching { ProcessHandle.of(stateHelperPid).ifPresent { it.destroyForcibly() } }
+        }
+        if (stateHevPid > 0L) {
+            runCatching { ProcessHandle.of(stateHevPid).ifPresent { it.destroyForcibly() } }
+        }
+        activeHevPid = 0L
+        activeHelperPid = 0L
+        val wasRunning = isRunning.getAndSet(false)
         val cleanupNeeded = wasRunning || stateFile.exists()
         if (!cleanupNeeded) {
+            nativePreAppliedGw = null
+            nativePreAppliedEntries = emptyList()
             currentStage = "idle"
             currentTunStage = TunStage.IDLE
             return true
         }
+
+        val isWin = System.getProperty("os.name").orEmpty().lowercase().contains("win")
+        val preCleanedNative = if (isWin && Elevation.isElevated()) {
+            val gw = nativePreAppliedGw ?: Regex(""""gw"\s*:\s*"([^"]+)"""").find(stateText)?.groupValues?.get(1)?.takeIf { it.isNotBlank() }
+            if (gw != null && nativePreAppliedEntries.isNotEmpty()) {
+                runCatching {
+                    io.github.immaghzbad.aetherst.shared.net.WindowsWin32Net.deleteIpv4BypassRoutes(nativePreAppliedEntries, gw)
+                }.getOrDefault(false)
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+        nativePreAppliedGw = null
+        nativePreAppliedEntries = emptyList()
 
         try {
             File(dataDir, STOP_FLAG).writeText("stop")
@@ -261,9 +304,9 @@ object TunHelper {
 
         var cleanupCompletedOk = true
         try {
-            writeCleanupScript(dataDir)
+            writeCleanupScript(dataDir, routesPreCleaned = preCleanedNative)
             val cleanupScript = File(dataDir, "tun-cleanup.ps1")
-            if (cleanupScript.exists() && System.getProperty("os.name").orEmpty().lowercase().contains("win")) {
+            if (cleanupScript.exists() && isWin) {
                 val command = if (Elevation.isElevated()) {
                     arrayOf(
                         "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
@@ -360,7 +403,8 @@ object TunHelper {
         coreExes: Set<String> = emptySet(),
         tunneledExes: Set<String> = emptySet(),
         extraEndpointIps: List<String> = emptyList(),
-        blockIpv6: Boolean = true
+        blockIpv6: Boolean = true,
+        directRoutesPreAppliedGw: String? = null
     ) {
         val endpointIps = collectEndpointIps(dataDir, extraEndpointIps).joinToString(",") { "\"$it\"" }
         val validBypass = bypassExes.filter { it.isNotBlank() && it.endsWith(".exe", ignoreCase = true) }
@@ -373,8 +417,9 @@ object TunHelper {
         val tunneledJson = validTunneled.joinToString(",") { "\"${it.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
         val directIpsJson = directIps.filter { it.isNotBlank() }.joinToString(",") { "\"${it.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
         val hevExeEscaped = hevExePath.replace("\\", "\\\\").replace("\"", "\\\"")
+        val preAppliedGwEsc = (directRoutesPreAppliedGw ?: "").replace("\\", "\\\\").replace("\"", "\\\"")
         val json = """
-        {"tunName":"$TUN_NAME","tunIp":"$TUN_IPV4","dnsFake":"$DNS_FAKE","socksPort":$socksTargetPort,"targetSocksPort":$socksTargetPort,"mtu":$mtu,"blockIpv6":$blockIpv6,"hevExe":"$hevExeEscaped","endpointIps":[$endpointIps],"bypassExes":[$bypassJson],"blockedExes":[$blockedJson],"tunneledExes":[$tunneledJson],"coreExes":[$coreJson],"tunnelAllApps":$tunnelAllApps,"directIps":[$directIpsJson]}
+        {"tunName":"$TUN_NAME","tunIp":"$TUN_IPV4","dnsFake":"$DNS_FAKE","socksPort":$socksTargetPort,"targetSocksPort":$socksTargetPort,"mtu":$mtu,"blockIpv6":$blockIpv6,"hevExe":"$hevExeEscaped","directRoutesPreApplied":${!directRoutesPreAppliedGw.isNullOrBlank()},"preAppliedGw":"$preAppliedGwEsc","endpointIps":[$endpointIps],"bypassExes":[$bypassJson],"blockedExes":[$blockedJson],"tunneledExes":[$tunneledJson],"coreExes":[$coreJson],"tunnelAllApps":$tunnelAllApps,"directIps":[$directIpsJson]}
         """.trimIndent()
         File(dataDir, PARAMS_FILE).writeText(json, Charsets.UTF_8)
     }
@@ -490,7 +535,7 @@ object TunHelper {
         |    }
         |  } catch {}
         |  try {
-        |    Clear-DnsClientCache -ErrorAction SilentlyContinue | Out-Null
+        |    ipconfig /flushdns 2>&1 | Out-Null
         |    foreach (${'$'}ad in ${'$'}upAdapters) {
         |      ${'$'}idx = [int]${'$'}ad.Index
         |      ${'$'}guid = "${'$'}(${'$'}ad.Id)"
@@ -535,7 +580,13 @@ object TunHelper {
         |        if (${'$'}rn) { try { ${'$'}fw.Rules.Remove(${'$'}rn.Trim()) } catch {} }
         |      }
         |    } else {
-        |      Remove-NetFirewallRule -DisplayName 'AetherST_Block_IPv6','AetherST_Split_*','AetherST_CoreBypass_*' -ErrorAction SilentlyContinue | Out-Null
+        |      ${'$'}staleNames = @()
+        |      foreach (${'$'}er in ${'$'}fw.Rules) {
+        |        if (${'$'}er.Name -and (${'$'}er.Name -eq 'AetherST_Block_IPv6' -or ${'$'}er.Name.StartsWith('AetherST_Split_') -or ${'$'}er.Name.StartsWith('AetherST_CoreBypass_'))) {
+        |          ${'$'}staleNames += ${'$'}er.Name
+        |        }
+        |      }
+        |      foreach (${'$'}sn in ${'$'}staleNames) { try { ${'$'}fw.Rules.Remove(${'$'}sn) } catch {} }
         |    }
         |    try { ${'$'}fw.Rules.Remove('AetherST_Block_IPv6') } catch {}
         |    ${'$'}addedRules = New-Object 'System.Collections.Generic.List[string]'
@@ -707,8 +758,10 @@ object TunHelper {
         |L "hev started pid ${'$'}(${'$'}hev.Id) exe=${'$'}exe yml=${'$'}yml"
         |Write-TunState @{ ready = ${'$'}false; stage = "hev_started"; helperPid = ${'$'}PID; tunName = "${'$'}(${'$'}params.tunName)"; tunIp = "${'$'}(${'$'}params.tunIp)"; gw = "${'$'}gw"; hevPid = ${'$'}(${'$'}hev.Id); ifIndex = ""; endpointIps = @(${'$'}params.endpointIps); directRoutes = @(); dnsBackups = @() }
         |${'$'}routeCmds = @()
+        |${'$'}preApplied = (${'$'}params.directRoutesPreApplied -eq ${'$'}true) -and [bool]${'$'}params.preAppliedGw
+        |if (${'$'}preApplied -and -not ${'$'}gw) { ${'$'}gw = "${'$'}(${'$'}params.preAppliedGw)" }
         |foreach (${'$'}ip in ${'$'}params.endpointIps) {
-        |  if (${'$'}ip -and ${'$'}gw) { ${'$'}routeCmds += "route add ${'$'}ip mask 255.255.255.255 ${'$'}gw metric 1" }
+        |  if (${'$'}ip -and ${'$'}gw -and -not ${'$'}preApplied) { ${'$'}routeCmds += "route add ${'$'}ip mask 255.255.255.255 ${'$'}gw metric 1" }
         |}
         |${'$'}appliedDirect = @()
         |foreach (${'$'}entry in ${'$'}params.directIps) {
@@ -716,16 +769,18 @@ object TunHelper {
         |    if (${'$'}entry -match '^(\d+\.\d+\.\d+\.\d+)/(\d+)${'$'}') {
         |      ${'$'}netIp = ${'$'}Matches[1]
         |      ${'$'}mask = Convert-CidrToMask ([int]${'$'}Matches[2])
-        |      ${'$'}routeCmds += "route add ${'$'}netIp mask ${'$'}mask ${'$'}gw metric 1"
+        |      if (-not ${'$'}preApplied) { ${'$'}routeCmds += "route add ${'$'}netIp mask ${'$'}mask ${'$'}gw metric 1" }
         |      ${'$'}appliedDirect += @{ ip = ${'$'}netIp; mask = ${'$'}mask }
         |    } elseif (${'$'}entry -match '^\d+\.\d+\.\d+\.\d+${'$'}') {
-        |      ${'$'}routeCmds += "route add ${'$'}entry mask 255.255.255.255 ${'$'}gw metric 1"
+        |      if (-not ${'$'}preApplied) { ${'$'}routeCmds += "route add ${'$'}entry mask 255.255.255.255 ${'$'}gw metric 1" }
         |      ${'$'}appliedDirect += @{ ip = ${'$'}entry; mask = '255.255.255.255' }
         |    }
         |  }
         |}
-        |Add-BatchRoutes ${'$'}routeCmds
-        |L "Applied direct routes count: ${'$'}(${'$'}appliedDirect.Count)"
+        |if (-not ${'$'}preApplied) {
+        |  Add-BatchRoutes ${'$'}routeCmds
+        |}
+        |L "Applied direct routes count: ${'$'}(${'$'}appliedDirect.Count) (native=${'$'}preApplied)"
         |Write-TunState @{ ready = ${'$'}false; stage = "awaiting_adapter"; helperPid = ${'$'}PID; tunName = "${'$'}(${'$'}params.tunName)"; tunIp = "${'$'}(${'$'}params.tunIp)"; gw = "${'$'}gw"; hevPid = ${'$'}(${'$'}hev.Id); ifIndex = ""; endpointIps = @(${'$'}params.endpointIps); directRoutes = @(${'$'}appliedDirect); dnsBackups = @() }
         |${'$'}ifIndex = ${'$'}null
         |for (${'$'}i = 0; ${'$'}i -lt 160; ${'$'}i++) {
@@ -785,21 +840,42 @@ object TunHelper {
         File(dataDir, "tun-helper.ps1").writeText(script, Charsets.UTF_8)
     }
 
-    fun writeCleanupScript(dataDir: File) {
+    fun writeCleanupScript(dataDir: File, routesPreCleaned: Boolean = false) {
         val dataPath = dataDir.absolutePath
         val escapedData = dataPath.replace("'", "''")
+        val preCleanedLit = if (routesPreCleaned) "\$true" else "\$false"
         val script = """
         |${'$'}ErrorActionPreference = 'SilentlyContinue'
         |${'$'}data = '$escapedData'
         |${'$'}logFile = Join-Path ${'$'}data '$HELPER_LOG'
         |${'$'}utf8NoBom = [System.Text.UTF8Encoding]::new(${'$'}false)
         |function L(${'$'}m) { [System.IO.File]::AppendAllText(${'$'}logFile, "${'$'}(Get-Date -Format 'HH:mm:ss') ${'$'}m" + [Environment]::NewLine, ${'$'}utf8NoBom) }
-        |L "helper cleanup started"
-        |try {
-        |  Get-CimInstance Win32_Process -Filter "Name='pwsh.exe' OR Name='powershell.exe'" -ErrorAction SilentlyContinue |
-        |    Where-Object { ${'$'}_.ProcessId -ne ${'$'}PID -and ${'$'}_.CommandLine -like '*tun-helper.ps1*' } |
-        |    ForEach-Object { Stop-Process -Id ${'$'}_.ProcessId -Force -ErrorAction SilentlyContinue }
-        |} catch {}
+        |function Del-BatchRoutes([string[]]${'$'}cmds) {
+        |  if (-not ${'$'}cmds -or ${'$'}cmds.Count -eq 0) { return }
+        |  ${'$'}procs = @()
+        |  for (${'$'}idx = 0; ${'$'}idx -lt ${'$'}cmds.Count; ${'$'}idx += 16) {
+        |    ${'$'}end = [Math]::Min(${'$'}idx + 15, ${'$'}cmds.Count - 1)
+        |    ${'$'}chunk = (${'$'}cmds[${'$'}idx..${'$'}end]) -join ' & '
+        |    try {
+        |      ${'$'}p = Start-Process -FilePath 'cmd.exe' -ArgumentList @('/c', ${'$'}chunk) -WindowStyle Hidden -PassThru -ErrorAction SilentlyContinue
+        |      if (${'$'}p) { ${'$'}procs += ${'$'}p }
+        |    } catch {}
+        |  }
+        |  foreach (${'$'}p in ${'$'}procs) { try { [void]${'$'}p.WaitForExit(2000) } catch {} }
+        |}
+        |L "helper cleanup started (preCleaned=$preCleanedLit)"
+        |${'$'}stateFile = Join-Path ${'$'}data '$STATE_FILE'
+        |${'$'}state = ${'$'}null
+        |if (Test-Path ${'$'}stateFile) {
+        |  try { ${'$'}state = Get-Content ${'$'}stateFile -Raw -Encoding UTF8 | ConvertFrom-Json } catch {}
+        |}
+        |if (${'$'}state -and ${'$'}state.helperPid -and ([int]${'$'}state.helperPid -ne ${'$'}PID)) {
+        |  try { Stop-Process -Id ([int]${'$'}state.helperPid) -Force -ErrorAction SilentlyContinue } catch {}
+        |}
+        |if (${'$'}state -and ${'$'}state.hevPid) {
+        |  try { Stop-Process -Id ([int]${'$'}state.hevPid) -Force -ErrorAction SilentlyContinue } catch {}
+        |}
+        |Get-Process -Name 'hev-socks5-tunnel' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
         |try {
         |  ${'$'}comCleaned = ${'$'}false
         |  ${'$'}fwManifest = Join-Path ${'$'}data 'aetherst-fw-rules.txt'
@@ -811,85 +887,79 @@ object TunHelper {
         |        if (${'$'}rn) { try { ${'$'}fw.Rules.Remove(${'$'}rn.Trim()) } catch {} }
         |      }
         |      try { Remove-Item ${'$'}fwManifest -Force -ErrorAction SilentlyContinue } catch {}
-        |      ${'$'}comCleaned = ${'$'}true
         |    } else {
-        |      try { ${'$'}fw.Rules.Remove('AetherST_Block_IPv6') } catch {}
+        |      ${'$'}toDel = @()
+        |      foreach (${'$'}er in ${'$'}fw.Rules) {
+        |        if (${'$'}er.Name -and (${'$'}er.Name -eq 'AetherST_Block_IPv6' -or ${'$'}er.Name.StartsWith('AetherST_Split_') -or ${'$'}er.Name.StartsWith('AetherST_CoreBypass_'))) {
+        |          ${'$'}toDel += ${'$'}er.Name
+        |        }
+        |      }
+        |      foreach (${'$'}dn in ${'$'}toDel) { try { ${'$'}fw.Rules.Remove(${'$'}dn) } catch {} }
         |    }
+        |    try { ${'$'}fw.Rules.Remove('AetherST_Block_IPv6') } catch {}
+        |    ${'$'}comCleaned = ${'$'}true
         |  } catch {}
         |  if (-not ${'$'}comCleaned) {
         |    Remove-NetFirewallRule -DisplayName 'AetherST_Block_IPv6','AetherST_Split_*','AetherST_CoreBypass_*' -ErrorAction SilentlyContinue | Out-Null
         |  }
         |} catch {}
-        |try { Clear-DnsClientCache -ErrorAction SilentlyContinue | Out-Null } catch {}
-        |${'$'}stateFile = Join-Path ${'$'}data '$STATE_FILE'
-        |if (Test-Path ${'$'}stateFile) {
-        |  try {
-        |    ${'$'}state = Get-Content ${'$'}stateFile -Raw -Encoding UTF8 | ConvertFrom-Json
-        |    if (${'$'}state.ifIndex -and ${'$'}state.tunIp) {
-        |      route delete 0.0.0.0 mask 128.0.0.0 ${'$'}state.tunIp metric 1 if ${'$'}state.ifIndex 2>&1 | Out-Null
-        |      route delete 128.0.0.0 mask 128.0.0.0 ${'$'}state.tunIp metric 1 if ${'$'}state.ifIndex 2>&1 | Out-Null
+        |${'$'}delCmds = @()
+        |if (${'$'}state) {
+        |  if (${'$'}state.ifIndex -and ${'$'}state.tunIp) {
+        |    ${'$'}delCmds += "route delete 0.0.0.0 mask 128.0.0.0 ${'$'}(${'$'}state.tunIp) metric 1 if ${'$'}(${'$'}state.ifIndex)"
+        |    ${'$'}delCmds += "route delete 128.0.0.0 mask 128.0.0.0 ${'$'}(${'$'}state.tunIp) metric 1 if ${'$'}(${'$'}state.ifIndex)"
+        |  }
+        |  if (-not $preCleanedLit -and ${'$'}state.gw) {
+        |    foreach (${'$'}ip in ${'$'}state.endpointIps) {
+        |      if (${'$'}ip) { ${'$'}delCmds += "route delete ${'$'}ip mask 255.255.255.255 ${'$'}(${'$'}state.gw)" }
         |    }
-        |    if (${'$'}state.endpointIps -and ${'$'}state.gw) {
-        |      foreach (${'$'}ip in ${'$'}state.endpointIps) {
-        |        if (${'$'}ip) { route delete ${'$'}ip mask 255.255.255.255 ${'$'}state.gw 2>&1 | Out-Null }
-        |      }
+        |    foreach (${'$'}dr in ${'$'}state.directRoutes) {
+        |      if (${'$'}dr.ip -and ${'$'}dr.mask) { ${'$'}delCmds += "route delete ${'$'}(${'$'}dr.ip) mask ${'$'}(${'$'}dr.mask) ${'$'}(${'$'}state.gw)" }
         |    }
-        |    if (${'$'}state.directRoutes -and ${'$'}state.gw) {
-        |      foreach (${'$'}dr in ${'$'}state.directRoutes) {
-        |        if (${'$'}dr.ip -and ${'$'}dr.mask) { route delete ${'$'}dr.ip mask ${'$'}dr.mask ${'$'}state.gw 2>&1 | Out-Null }
-        |      }
-        |    }
-        |    if (${'$'}state.dnsBackups) {
-        |      foreach (${'$'}bk in ${'$'}state.dnsBackups) {
-        |        if (${'$'}bk.ifIndex) {
-        |          ${'$'}bkIdx = [int]${'$'}bk.ifIndex
-        |          if (${'$'}bk.isDhcpV4 -eq ${'$'}true) {
+        |  }
+        |  if (${'$'}state.dnsBackups) {
+        |    foreach (${'$'}bk in ${'$'}state.dnsBackups) {
+        |      if (${'$'}bk.ifIndex) {
+        |        ${'$'}bkIdx = [int]${'$'}bk.ifIndex
+        |        if (${'$'}bk.isDhcpV4 -eq ${'$'}true -or -not ${'$'}bk.v4 -or (${'$'}(@(${'$'}bk.v4)).Count -eq 0)) {
+        |          netsh interface ipv4 set dnsservers ${'$'}bkIdx dhcp 2>&1 | Out-Null
+        |          if (${'$'}LASTEXITCODE -ne 0) {
         |            Set-DnsClientServerAddress -InterfaceIndex ${'$'}bkIdx -ResetServerAddresses -ErrorAction SilentlyContinue
-        |            netsh interface ipv4 set dnsservers ${'$'}bkIdx dhcp 2>&1 | Out-Null
-        |          } elseif (${'$'}bk.v4 -and (${'$'}(@(${'$'}bk.v4)).Count -gt 0)) {
+        |          }
+        |        } else {
+        |          ${'$'}primaryDns4 = "${'$'}(@(${'$'}bk.v4)[0])"
+        |          netsh interface ipv4 set dnsservers name=${'$'}bkIdx static ${'$'}primaryDns4 primary validate=no 2>&1 | Out-Null
+        |          if (${'$'}LASTEXITCODE -ne 0) {
         |            Set-DnsClientServerAddress -InterfaceIndex ${'$'}bkIdx -ServerAddresses @(${'$'}bk.v4) -ErrorAction SilentlyContinue
-        |          } else {
-        |            Set-DnsClientServerAddress -InterfaceIndex ${'$'}bkIdx -ResetServerAddresses -ErrorAction SilentlyContinue
-        |            netsh interface ipv4 set dnsservers ${'$'}bkIdx dhcp 2>&1 | Out-Null
         |          }
-        |          if (${'$'}bk.isDhcpV6 -eq ${'$'}true) {
-        |            netsh interface ipv6 set dnsservers ${'$'}bkIdx dhcp 2>&1 | Out-Null
-        |          } elseif (${'$'}bk.v6 -and (${'$'}(@(${'$'}bk.v6)).Count -gt 0)) {
-        |            Set-DnsClientServerAddress -InterfaceIndex ${'$'}bkIdx -ServerAddresses @(${'$'}bk.v6) -ErrorAction SilentlyContinue
-        |          }
+        |        }
+        |        if (${'$'}bk.isDhcpV6 -eq ${'$'}true) {
+        |          netsh interface ipv6 set dnsservers ${'$'}bkIdx dhcp 2>&1 | Out-Null
+        |        } elseif (${'$'}bk.v6 -and (${'$'}(@(${'$'}bk.v6)).Count -gt 0)) {
+        |          ${'$'}primaryDns6 = "${'$'}(@(${'$'}bk.v6)[0])"
+        |          netsh interface ipv6 set dnsservers name=${'$'}bkIdx static ${'$'}primaryDns6 primary validate=no 2>&1 | Out-Null
         |        }
         |      }
         |    }
-        |    if (${'$'}state.hevPid) {
-        |      Stop-Process -Id ${'$'}state.hevPid -Force -ErrorAction SilentlyContinue
+        |  }
+        |}
+        |if (-not ${'$'}state -or -not ${'$'}state.dnsBackups -or (${'$'}(@(${'$'}state.dnsBackups)).Count -eq 0)) {
+        |  try {
+        |    foreach (${'$'}ni in [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+        |      if (${'$'}ni.OperationalStatus -ne [System.Net.NetworkInformation.OperationalStatus]::Up -or ${'$'}ni.NetworkInterfaceType -eq [System.Net.NetworkInformation.NetworkInterfaceType]::Loopback) { continue }
+        |      ${'$'}ipProps = ${'$'}ni.GetIPProperties()
+        |      ${'$'}hasFake = @(${'$'}ipProps.DnsAddresses | Where-Object { ${'$'}_.ToString() -eq '$DNS_FAKE' }).Count -gt 0
+        |      if (${'$'}hasFake) {
+        |        ${'$'}v4p = try { ${'$'}ipProps.GetIPv4Properties() } catch { ${'$'}null }
+        |        if (${'$'}v4p) { netsh interface ipv4 set dnsservers ${'$'}(${'$'}v4p.Index) dhcp 2>&1 | Out-Null }
+        |      }
         |    }
         |  } catch {}
         |}
-        |try {
-        |  Get-NetAdapter | Where-Object { ${'$'}_.Status -eq 'Up' } | ForEach-Object {
-        |    ${'$'}cur = @((Get-DnsClientServerAddress -InterfaceIndex ${'$'}_.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses)
-        |    if (${'$'}cur -contains '$DNS_FAKE') {
-        |      Set-DnsClientServerAddress -InterfaceIndex ${'$'}_.InterfaceIndex -ResetServerAddresses -ErrorAction SilentlyContinue
-        |    }
-        |  }
-        |} catch {}
-        |${'$'}staleCf = @(
-        |  @{ ip = '162.159.192.0'; mask = '255.255.255.0' },
-        |  @{ ip = '162.159.193.0'; mask = '255.255.255.0' },
-        |  @{ ip = '162.159.195.0'; mask = '255.255.255.0' },
-        |  @{ ip = '188.114.96.0'; mask = '255.255.255.0' },
-        |  @{ ip = '188.114.97.0'; mask = '255.255.255.0' },
-        |  @{ ip = '188.114.98.0'; mask = '255.255.255.0' },
-        |  @{ ip = '188.114.99.0'; mask = '255.255.255.0' },
-        |  @{ ip = '172.64.0.0'; mask = '255.248.0.0' }
-        |)
-        |foreach (${'$'}r in ${'$'}staleCf) {
-        |  route delete ${'$'}r.ip mask ${'$'}r.mask 2>&1 | Out-Null
-        |}
-        |route delete 0.0.0.0 mask 128.0.0.0 $TUN_IPV4 2>&1 | Out-Null
-        |route delete 128.0.0.0 mask 128.0.0.0 $TUN_IPV4 2>&1 | Out-Null
-        |Get-Process -Name 'hev-socks5-tunnel' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-        |try { Clear-DnsClientCache -ErrorAction SilentlyContinue | Out-Null } catch {}
+        |${'$'}delCmds += "route delete 0.0.0.0 mask 128.0.0.0 $TUN_IPV4"
+        |${'$'}delCmds += "route delete 128.0.0.0 mask 128.0.0.0 $TUN_IPV4"
+        |Del-BatchRoutes ${'$'}delCmds
+        |ipconfig /flushdns 2>&1 | Out-Null
         |Remove-Item ${'$'}stateFile -ErrorAction SilentlyContinue
         |Remove-Item (Join-Path ${'$'}data '$STOP_FLAG') -ErrorAction SilentlyContinue
         |L "helper cleanup done"

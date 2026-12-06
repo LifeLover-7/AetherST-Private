@@ -785,11 +785,13 @@ private fun hasActiveNetworkInterface(): Boolean {
 
     private var ipRetryJob: Job? = null
     private var runningProbeJob: Job? = null
+    private var directIpLookupJob: Job? = null
     private fun observeConnectionStatus() {
         viewModelScope.launch {
             connectionStatus.collect { state ->
                 when (state) {
                     ConnectionStatus.RUNNING -> {
+                        directIpLookupJob?.cancel()
                         val cfg = config.value
                         if (cfg.isTorActive() && ActiveProxyProvider.torProxyUrl.isNullOrEmpty()) {
                             ipRetryJob?.cancel()
@@ -832,7 +834,10 @@ private fun hasActiveNetworkInterface(): Boolean {
                                 return@launch
                             }
                             val snap = IpInfoRepository.ipInfo.value
-                            if (!isDesktop || snap.ip.isEmpty() || snap.countryCode.isEmpty()) {
+                            val verifiedLayer2AlreadyPresent =
+                                (cfg.exitNodeMode == ExitNodeMode.CUSTOM_WG || cfg.exitNodeMode == ExitNodeMode.FIREFOX_VPN) &&
+                                    snap.ip.isNotBlank() && snap.countryCode.isNotBlank() && !snap.isLoading
+                            if (!verifiedLayer2AlreadyPresent && (!isDesktop || snap.ip.isEmpty() || snap.countryCode.isEmpty())) {
                                 fetchPublicIp()
                             }
                         }
@@ -845,7 +850,8 @@ private fun hasActiveNetworkInterface(): Boolean {
                                 delay(retryDelayMs.milliseconds)
                                 if (connectionStatus.value != ConnectionStatus.RUNNING) break
                                 val current = IpInfoRepository.ipInfo.value
-                                val androidExitRefetch = !isDesktop && cfg.exitNodeMode != ExitNodeMode.DIRECT && attempts == 0
+                                val hasVerifiedExit = current.ip.isNotBlank() && current.countryCode.isNotBlank() && !current.isLoading
+                                val androidExitRefetch = !isDesktop && cfg.exitNodeMode != ExitNodeMode.DIRECT && !hasVerifiedExit && attempts == 0
                                 if (current.ip.isEmpty() || current.isLoading || androidExitRefetch) {
                                     fetchPublicIp()
                                     attempts++
@@ -856,16 +862,26 @@ private fun hasActiveNetworkInterface(): Boolean {
                         }
                     }
                     ConnectionStatus.TUN_ACTIVE, ConnectionStatus.SOCKS_READY, ConnectionStatus.RECONNECTING, ConnectionStatus.DATAPLANE_VALIDATED, ConnectionStatus.VALIDATING, ConnectionStatus.STARTING -> {
+                        directIpLookupJob?.cancel()
                         runningProbeJob?.cancel()
                         ipRetryJob?.cancel()
                     }
                     ConnectionStatus.STOPPED, ConnectionStatus.FAILED, ConnectionStatus.ERROR -> {
                         runningProbeJob?.cancel()
                         ipRetryJob?.cancel()
-                        viewModelScope.launch { IpInfoRepository.fetchIpInfo(useProxy = false, provider = config.value.ipInfoProvider) }
+                        directIpLookupJob?.cancel()
+                        directIpLookupJob = viewModelScope.launch {
+                            delay(250.milliseconds)
+                            val st = connectionStatus.value
+                            if (st != ConnectionStatus.STOPPED && st != ConnectionStatus.FAILED && st != ConnectionStatus.ERROR) {
+                                return@launch
+                            }
+                            IpInfoRepository.fetchIpInfo(useProxy = false, provider = config.value.ipInfoProvider)
+                        }
                         PingRepository.reset()
                     }
                     else -> {
+                        directIpLookupJob?.cancel()
                         runningProbeJob?.cancel()
                         ipRetryJob?.cancel()
                     }

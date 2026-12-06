@@ -40,9 +40,23 @@ object LastMimHops {
 private val MimOuterRegex = Regex("""selected\s+MASQUE\s+gateway\s+(\S+)""", RegexOption.IGNORE_CASE)
 private val MimReadyRegex = Regex("""masque-in-masque\s+ready:?\s*(\S+)\s*\(outer\)\s+and\s+(\S+)\s*\(inner\)""", RegexOption.IGNORE_CASE)
 private val ExitDetailRegex = Regex("""(?i)\b(?:gool|warp-in-warp|masque-in-masque|masque|wireguard|wg|mim)\s+exit:\s*([0-9a-fA-F.:]+),\s*([A-Za-z]{2})(?:\s+via\s+([A-Za-z0-9]+))?""")
-private val SelectedWgEndpointRegex = Regex("""(?i)(?:selected|endpoint|gateway|validating|establishing|peer|using|candidate\s+ok)[^\n]*?\b((?:162\.159|188\.114|198\.41|172\.64)\.\d{1,3}\.\d{1,3}:\d{2,5})\b""")
+private val SelectedWgEndpointRegex = Regex("""(?i)(?:selected|endpoint|gateway|validating|establishing|peer|using|candidate\s+ok)[^\n]*?\b(\d{1,3}(?:\.\d{1,3}){3}:\d{2,5})\b""")
 private val ActiveCandidateEndpointRegex = Regex("""(?i)(?:selected\s+wireguard\s+endpoint|using\s+cloudflare\s+edge|verifying\s+cached\s+wireguard\s+endpoint|retrying\s+last\s+known-good\s+wireguard\s+endpoint|validating\s+wireguard\s+tunnel\s+with)\s+(\d{1,3}(?:\.\d{1,3}){3}:\d{2,5}|\[[0-9a-fA-F:]+]:\d{2,5})""")
 private val FailedEndpointInLineRegex = Regex("""(?i)\b(\d{1,3}(?:\.\d{1,3}){3}:\d{2,5}|\[[0-9a-fA-F:]+]:\d{2,5})\b""")
+
+private fun isRoutablePublicEndpoint(raw: String): Boolean {
+    val clean = raw.trim()
+    if (clean.isEmpty()) return false
+    val host = if (clean.startsWith("[")) clean.substringAfter("[").substringBefore("]") else clean.substringBeforeLast(":")
+    if (host.startsWith("127.") || host.startsWith("0.") || host.startsWith("198.18.") ||
+        host.startsWith("10.") || host.startsWith("192.168.") || host == "::1"
+    ) return false
+    if (host.startsWith("172.")) {
+        val second = host.substringAfter("172.").substringBefore(".").toIntOrNull()
+        if (second != null && second in 16..31) return false
+    }
+    return true
+}
 
 class AetherProcessRunner(private val context: Context) {
 
@@ -101,7 +115,7 @@ class AetherProcessRunner(private val context: Context) {
                         updateState(ConnectionStatus.RECONNECTING, attemptId)
                         delay(waitTime.milliseconds)
                     } else {
-                        LogRepository.i("=== AetherST Engine v2.5.8 (libaether + HEV 2.20.0-snap + Sing-box 1.14.4) ===")
+                        LogRepository.i("=== AetherST Engine v2.5.9 (libaether + HEV 2.20.0-snap + Sing-box 1.14.4) ===")
                         LogRepository.i("Starting Layer-1 Aether anti-DPI core...")
                         runCatching {
                             val staleSingBoxCfg = java.io.File(context.filesDir, "config.json")
@@ -675,12 +689,17 @@ class AetherProcessRunner(private val context: Context) {
 
         SelectedWgEndpointRegex.find(line)?.let { match ->
             val ep = match.groupValues.getOrNull(1)?.trim() ?: ""
-            if (ep.isNotEmpty() && !ep.startsWith("127.") && !ep.startsWith("0.")) {
+            if (isRoutablePublicEndpoint(ep)) {
+                currentCandidateEndpoint = ep
                 runCatching { java.io.File(context.filesDir, "aether-active-endpoint.txt").writeText(ep) }
             }
         }
         ActiveCandidateEndpointRegex.find(line)?.groupValues?.getOrNull(1)?.let { ep ->
-            currentCandidateEndpoint = ep.trim()
+            val clean = ep.trim()
+            if (isRoutablePublicEndpoint(clean)) {
+                currentCandidateEndpoint = clean
+                runCatching { java.io.File(context.filesDir, "aether-active-endpoint.txt").writeText(clean) }
+            }
         }
         if (lower.contains("tunnel failed validation") ||
             lower.contains("no longer responds") ||
@@ -893,6 +912,13 @@ class AetherProcessRunner(private val context: Context) {
             }.orEmpty()
         }.getOrDefault(emptyList())
         return endpointCachePolicy.quarantinePoisonedLastconnFiles(lastconns)
+    }
+
+    fun quarantineActiveEndpoint(): List<String> {
+        currentCandidateEndpoint?.let { ep ->
+            endpointCachePolicy.markValidationFailed(ep, activeCooldownSecs * 1000L)
+        }
+        return evictCooldownLastconn()
     }
 
     private fun writeRoutingFile(config: AetherConfig): java.io.File? {
