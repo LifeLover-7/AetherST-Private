@@ -23,6 +23,7 @@ import io.github.immaghzbad.aetherst.shared.net.Layer2ExitCoordinator
 import io.github.immaghzbad.aetherst.shared.net.Layer2ExitCoordinator.ManagedExitTunnel
 import io.github.immaghzbad.aetherst.shared.net.MobileResourceBudget
 import io.github.immaghzbad.aetherst.shared.net.Socks5RemoteDnsClient
+import io.github.immaghzbad.aetherst.shared.net.isSupportedWireGuardSingBoxVersion
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
@@ -40,6 +41,14 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 class FinalStabilityRepairTest {
+
+    @Test
+    fun supportsKnownGoodAndCurrentSingBoxRuntimesOnly() {
+        assertTrue(isSupportedWireGuardSingBoxVersion("1.14.4"))
+        assertTrue(isSupportedWireGuardSingBoxVersion(" 1.14.7 "))
+        assertFalse(isSupportedWireGuardSingBoxVersion("1.14.8"))
+        assertFalse(isSupportedWireGuardSingBoxVersion("1.14.3"))
+    }
 
     private class MemorySettings : Settings {
         private val map = linkedMapOf<String, Any>()

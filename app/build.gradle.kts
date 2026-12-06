@@ -147,13 +147,13 @@ android {
 val prepareSingBoxAndroid by tasks.registering {
   notCompatibleWithConfigurationCache("Downloads, verifies, and stages external Sing-box Android executables")
   group = "build setup"
-  description = "Fetch and verify official Sing-box 1.14.7 executables for all supported Android ABIs"
-  val singBoxVersion = "1.14.7"
+  description = "Fetch and verify official Sing-box 1.14.4 executables for all supported Android ABIs"
+  val singBoxVersion = "1.14.4"
   val outRoot = generatedSingBoxJniDir
   val specs = listOf(
-    listOf("arm64-v8a", "android-arm64", "183", "e0d981727db9714441caab2e4d08e70a00a98184bd7b75701270a0b85b34b2e3"),
-    listOf("armeabi-v7a", "android-arm", "40", "fd0e7cbdd4a03f0be3719cdb2894506c6a86a34ee4065aed9d24f97e1c5fd925"),
-    listOf("x86_64", "android-amd64", "62", "5a52cc25b0968699f4af73a0f9cd0f3a3f75de3c158df3ecda33bfdf9a44b990")
+    listOf("arm64-v8a", "android-arm64", "183", "fb3a6c5197f4044f82c8fd75e01ce14c28b6abdd4c3df84bb987d41a962a320f"),
+    listOf("armeabi-v7a", "android-arm", "40", "a89f48c4f2691bf37476308212175ba7b7315db5ca03c0bf9b20d15f26bc70e9"),
+    listOf("x86_64", "android-amd64", "62", "e72a8eead1ace9ce84a4ed07dfbf364e87562b736463fc00967b845cf9b3b8ac")
   )
   inputs.property("singBoxVersion", singBoxVersion)
   outputs.dir(outRoot)

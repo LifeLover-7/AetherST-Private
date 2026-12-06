@@ -149,7 +149,8 @@ object Layer2ExitResolver {
                             workingDir = workingDir,
                             primarySocksHost = "127.0.0.1",
                             primarySocksPort = primarySocksPort,
-                            localListenPort = listenPort
+                            localListenPort = listenPort,
+                            strictCountrySelection = true
                         )
                         val handle = object : Layer2ExitCoordinator.ManagedExitTunnel {
                             override val configKey: String = configKey

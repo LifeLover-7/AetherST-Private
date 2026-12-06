@@ -325,6 +325,7 @@ val prepareSingBoxWindows = tasks.register("prepareSingBoxWindows") {
     val binDir = project.file("src/desktopMain/resources/bin")
     val targetExe = File(binDir, "sing-box.exe")
     val markerFile = File(binDir, "sing-box.version")
+    val upxMarkerFile = layout.buildDirectory.file("sing-box-upx.version").get().asFile
     val version = "1.14.7"
     val archiveSha256 = "61b1041bf371c8c275fca15987419110a1a4f4fae3221d89b40c6b4b84cb9924"
     val exeSha256 = "314ef85ceff7a847c8c44d99cbfabfb906b1c00e227655ad38b1dbbb2aa563a3"
@@ -334,7 +335,8 @@ val prepareSingBoxWindows = tasks.register("prepareSingBoxWindows") {
     onlyIf { isWindowsHost }
     inputs.property("singBoxVersion", version)
     inputs.property("singBoxArchiveSha256", archiveSha256)
-    outputs.files(targetExe, markerFile)
+    inputs.property("upxVersion", System.getenv("UPX_VERSION")?.trim().takeUnless { it.isNullOrEmpty() } ?: "uncompressed")
+    outputs.files(targetExe, markerFile, upxMarkerFile)
     doLast {
         fun sha256(file: File): String {
             val digest = MessageDigest.getInstance("SHA-256")
@@ -359,16 +361,35 @@ val prepareSingBoxWindows = tasks.register("prepareSingBoxWindows") {
                 throw IOException("Sing-box version probe mismatch (exit=" + process.exitValue() + "): " + output)
             }
         }
-        val current = targetExe.isFile && targetExe.length() > 10_000_000L &&
+        fun verifyPackedWithUpx(exeFile: File) {
+            val upxPath = System.getenv("UPX_PATH")?.trim().orEmpty()
+            if (upxPath.isEmpty()) return
+            val process = ProcessBuilder(upxPath, "-t", exeFile.absolutePath).redirectErrorStream(true).start()
+            val output = process.inputStream.bufferedReader().use { it.readText() }
+            if (!process.waitFor(20, TimeUnit.SECONDS)) {
+                process.destroyForcibly()
+                throw IOException("UPX integrity probe timed out")
+            }
+            if (process.exitValue() != 0) {
+                throw IOException("UPX integrity probe failed (exit=" + process.exitValue() + "): " + output)
+            }
+        }
+        val markerText = if (upxMarkerFile.isFile) upxMarkerFile.readText().trim() else ""
+        val packedHash = Regex("""UPX 5\.3\.1 sha256:([0-9a-f]{64})""").matchEntire(markerText)?.groupValues?.getOrNull(1)
+        val isVerifiedUncompressed = targetExe.isFile && markerText == "uncompressed" && sha256(targetExe) == exeSha256
+        val isVerifiedPacked = targetExe.isFile && packedHash != null && sha256(targetExe) == packedHash
+        val current = targetExe.isFile && targetExe.length() > 1_000_000L &&
             markerFile.isFile && markerFile.readText().trim() == version &&
-            sha256(targetExe) == exeSha256
+            (isVerifiedUncompressed || isVerifiedPacked)
         if (current) {
             verifyRuntimeVersion(targetExe)
-            println("Sing-box " + version + " Windows amd64 runtime verified")
+            if (isVerifiedPacked) verifyPackedWithUpx(targetExe)
+            println("Sing-box " + version + " Windows amd64 runtime verified" + if (isVerifiedPacked) " with UPX 5.3.1" else "")
         } else {
             binDir.mkdirs()
             targetExe.delete()
             markerFile.delete()
+            upxMarkerFile.delete()
             tempExe.delete()
             archiveFile.parentFile.mkdirs()
             archiveFile.delete()
@@ -448,12 +469,14 @@ val prepareSingBoxWindows = tasks.register("prepareSingBoxWindows") {
                 }
                 if (!tempExe.renameTo(targetExe)) throw IOException("Could not install verified sing-box.exe")
                 markerFile.writeText(version)
+                upxMarkerFile.writeText("uncompressed")
                 verifyRuntimeVersion(targetExe)
                 println("Installed and verified Sing-box " + version + " Windows amd64")
             } catch (e: Exception) {
                 tempExe.delete()
                 targetExe.delete()
                 markerFile.delete()
+                upxMarkerFile.delete()
                 throw GradleException("Sing-box Windows runtime update failed: " + e.message, e)
             } finally {
                 archiveFile.delete()

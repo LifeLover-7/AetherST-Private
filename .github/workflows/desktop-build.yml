@@ -45,13 +45,79 @@ jobs:
             cp app/src/main/assets/server_entries.txt composeApp/src/desktopMain/resources/bin/server_entries.txt
           fi
 
-          # Keep verified upstream binaries byte-for-byte; avoid repacking signed/runtime executables.
+          # Upstream archives are checksum-verified; sing-box is UPX-packed in a dedicated Windows step.
           echo "=== Check verified runtime binaries before packaging ==="
           ls -la composeApp/src/desktopMain/resources/bin
 
       - name: Run Desktop Test Suite
         run: |
           ./gradlew :composeApp:desktopTest -PskipAndroid=true --no-daemon --no-configuration-cache --console=plain
+
+      - name: Install checksum-pinned UPX
+        shell: pwsh
+        run: |
+          $upxVersion = "5.3.1"
+          $upxUrl = "https://github.com/upx/upx/releases/download/v$upxVersion/upx-$upxVersion-win64.zip"
+          $archive = Join-Path $env:RUNNER_TEMP "upx-$upxVersion-win64.zip"
+          $extract = Join-Path $env:RUNNER_TEMP "upx-$upxVersion"
+          Invoke-WebRequest -Uri $upxUrl -OutFile $archive
+          $expectedSha256 = "9ff51d1646153b33e8c595b02a4f042fe76be6e7f0abcb752918373ac1f9af04"
+          $actualSha256 = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualSha256 -ne $expectedSha256) { throw "UPX archive SHA-256 mismatch: $actualSha256" }
+          Expand-Archive -LiteralPath $archive -DestinationPath $extract -Force
+          $upx = Get-ChildItem -LiteralPath $extract -Filter "upx.exe" -Recurse | Select-Object -First 1
+          if (!$upx) { throw "UPX executable missing from checksum-verified archive" }
+          $upxVersionOutput = (& $upx.FullName --version 2>&1 | Out-String)
+          if ($LASTEXITCODE -ne 0 -or $upxVersionOutput -notmatch "UPX $upxVersion") { throw "Unexpected UPX runtime: $upxVersionOutput" }
+          [IO.File]::AppendAllText($env:GITHUB_ENV, "UPX_PATH=$($upx.FullName)`nUPX_VERSION=$upxVersion`n", [Text.UTF8Encoding]::new($false))
+          Write-Output "Installed and verified UPX $upxVersion"
+
+      - name: Compress verified sing-box with UPX
+        shell: pwsh
+        run: |
+          ./gradlew.bat :composeApp:prepareSingBoxWindows -PskipAndroid=true --no-daemon --no-configuration-cache --console=plain
+          $singBox = "composeApp/src/desktopMain/resources/bin/sing-box.exe"
+          $upxMarker = "composeApp/build/sing-box-upx.version"
+          $baseline = "composeApp/build/diagnostics/sing-box-1.14.7-uncompressed.exe"
+          New-Item -ItemType Directory -Force -Path (Split-Path $baseline) | Out-Null
+          if (!(Test-Path $singBox)) { throw "Verified sing-box.exe missing before UPX compression" }
+          $signature = Get-AuthenticodeSignature -FilePath $singBox
+          if ($signature.Status -eq "Valid") { throw "Refusing to invalidate an Authenticode-signed sing-box.exe" }
+          $baselineHash = (Get-FileHash -LiteralPath $singBox -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($baselineHash -ne "314ef85ceff7a847c8c44d99cbfabfb906b1c00e227655ad38b1dbbb2aa563a3") { throw "UPX input is not the checksum-verified Sing-box 1.14.7 executable" }
+          Copy-Item -LiteralPath $singBox -Destination $baseline -Force
+          function Get-MedianVersionStartupMs([string]$path) {
+            $samples = @()
+            for ($i = 0; $i -lt 2; $i++) { $null = & $path version 2>&1; if ($LASTEXITCODE -ne 0) { throw "Sing-box version probe failed: $path" } }
+            for ($i = 0; $i -lt 7; $i++) {
+              $timer = [Diagnostics.Stopwatch]::StartNew()
+              $null = & $path version 2>&1
+              $exitCode = $LASTEXITCODE
+              $timer.Stop()
+              if ($exitCode -ne 0) { throw "Sing-box version probe failed: $path" }
+              $samples += $timer.Elapsed.TotalMilliseconds
+            }
+            return [math]::Round(($samples | Sort-Object)[3], 2)
+          }
+          $beforeBytes = (Get-Item -LiteralPath $singBox).Length
+          $beforeMedianMs = Get-MedianVersionStartupMs $baseline
+          & $env:UPX_PATH --best $singBox
+          if ($LASTEXITCODE -ne 0) { throw "UPX compression failed with exit code $LASTEXITCODE" }
+          $packedBytes = (Get-Item -LiteralPath $singBox).Length
+          if ($packedBytes -ge $beforeBytes) { throw "UPX did not reduce sing-box.exe size ($beforeBytes -> $packedBytes bytes)" }
+          $testOutput = (& $env:UPX_PATH -t $singBox 2>&1 | Out-String)
+          if ($LASTEXITCODE -ne 0) { throw "UPX integrity test failed: $testOutput" }
+          $versionOutput = (& $singBox version 2>&1 | Out-String)
+          if ($LASTEXITCODE -ne 0 -or $versionOutput -notmatch "sing-box version 1\.14\.7") { throw "Packed sing-box runtime failed: $versionOutput" }
+          $afterMedianMs = Get-MedianVersionStartupMs $singBox
+          $packedHash = (Get-FileHash -LiteralPath $singBox -Algorithm SHA256).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText($upxMarker, "UPX 5.3.1 sha256:$packedHash`n", [Text.UTF8Encoding]::new($false))
+          $savedBytes = $beforeBytes - $packedBytes
+          $savedPercent = [math]::Round(($savedBytes * 100.0) / $beforeBytes, 2)
+          $startupDeltaMs = [math]::Round($afterMedianMs - $beforeMedianMs, 2)
+          Write-Output "Sing-box size: $beforeBytes -> $packedBytes bytes (saved $savedBytes bytes / $savedPercent%)."
+          Write-Output "Sing-box version-command median startup (7 runs): $beforeMedianMs ms -> $afterMedianMs ms (delta $startupDeltaMs ms)."
+          Write-Output "UPX integrity and sing-box runtime checks passed."
 
       - name: Build EXE and MSI
         run: |
@@ -78,6 +144,15 @@ jobs:
           $sbVer = (& $singBox version 2>&1 | Out-String)
           Write-Output $sbVer
           if ($LASTEXITCODE -ne 0 -or $sbVer -notmatch "sing-box version 1\.14\.7") { throw "Sing-box runtime version mismatch ($LASTEXITCODE)" }
+          $upxMarker = "composeApp/build/sing-box-upx.version"
+          if (!(Test-Path $upxMarker)) { throw "UPX provenance marker missing" }
+          $upxMarkerText = (Get-Content $upxMarker -Raw).Trim()
+          if ($upxMarkerText -notmatch "^UPX 5\.3\.1 sha256:([0-9a-f]{64})$") { throw "Unexpected UPX marker: $upxMarkerText" }
+          $packedSha256 = (Get-FileHash -LiteralPath $singBox -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($packedSha256 -ne $Matches[1]) { throw "Packed sing-box SHA-256 does not match UPX marker" }
+          $upxTest = (& $env:UPX_PATH -t $singBox 2>&1 | Out-String)
+          if ($LASTEXITCODE -ne 0) { throw "Final UPX integrity test failed: $upxTest" }
+          Write-Output "Final UPX verification passed: $((Get-Item $singBox).Length) bytes."
           if (!(Test-Path "composeApp/src/desktopMain/resources/bin/pt/lyrebird.exe") -or !(Test-Path "composeApp/src/desktopMain/resources/bin/pt/psiphon-tunnel-core.exe")) {
             throw "Aether Core 2.4.0 pluggable transports missing"
           }

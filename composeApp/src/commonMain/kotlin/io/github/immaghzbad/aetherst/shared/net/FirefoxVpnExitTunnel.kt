@@ -146,7 +146,7 @@ class FirefoxVpnExitTunnel(
     private val primarySocksPort: Int = 2020,
     val localListenPort: Int = 10810,
     private val keepWinningEdgeActiveAfterRace: Boolean = false,
-    private val strictCountrySelection: Boolean = false
+    private val strictCountrySelection: Boolean = true
 ) {
     private val isRunning = AtomicBoolean(false)
     @Volatile private var socksServerSocket: ServerSocket? = null
@@ -1597,7 +1597,7 @@ class FirefoxVpnExitTunnel(
                             if (isWarmAttempt) continue else break
                         }
                     }
-                    if (sawFastlyAuthFailure && !passRefreshedOnce) break
+                    // Try the next supported auth scheme before refreshing a rejected pass.
                 }
 
                 if (sawFastlyAuthFailure && !passRefreshedOnce && onPassRefused != null) {
@@ -3141,7 +3141,7 @@ class FirefoxVpnExitTunnel(
             workingDir: String? = null,
             runningCheck: () -> Boolean = { true },
             clientSink: ((OkHttpClient) -> Unit)? = null,
-            strictCountrySelection: Boolean = false
+            strictCountrySelection: Boolean = true
         ): List<EdgeEndpoint> {
             val results = mutableListOf<EdgeEndpoint>()
             val trimmedSpec = countryCode.trim()

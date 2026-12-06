@@ -29,21 +29,24 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
+internal fun isSupportedWireGuardSingBoxVersion(version: String): Boolean =
+    version.trim() == "1.14.4" || version.trim() == "1.14.7"
+
 /**
  * Multi-Engine Layer-2 WireGuard Exit Tunnel Manager (ProtonVPN / Custom WireGuard over Layer-1 Aether).
  *
- * Upgraded in v2.4.4 to full `sing-box 1.14.7` specification compliance & zero-ANR cancellation:
- *  1. Sing-box v1.14.7 Schema Compliance:
+ * Upgraded in v2.4.4 to full `sing-box 1.14.x` specification compliance & zero-ANR cancellation:
+ *  1. Sing-box 1.14.x Schema Compliance:
  *     - Uses top-level `"endpoints": [{ "type": "wireguard", "tag": "proton-out", "system": false, ... }]`
  *       instead of the legacy `"outbounds": [{ "type": "wireguard" }]` removed in sing-box 1.13+.
  *     - Uses sing-box 1.14.0+ typed DNS server objects (including Proton internal DNS + CF/Google fallback)
  *       with `"route": { "default_domain_resolver": ..., "final": "proton-out" }` and bounded `connect_timeout`.
  *     - Propagates `pre_shared_key`, IPv4 + IPv6 interface `address` list, `allowed_ips` (IPv4 + IPv6), and `persistent_keepalive_interval`.
  *  2. Chaining Methods over Layer-1 (`libaether.so`):
- *     - Method 1A (Sing-box 1.14.7 WireGuard Endpoint + `LocalSocks5UdpBridge` with `0.0.0.0:0` SOCKS5 `UDP ASSOCIATE`):
+ *     - Method 1A (Sing-box WireGuard Endpoint + `LocalSocks5UdpBridge` with `0.0.0.0:0` SOCKS5 `UDP ASSOCIATE`):
  *       Establishes a RFC 1928 `0.0.0.0:0` `UDP ASSOCIATE` session on `libaether.so` (`127.0.0.1:2020`) so `libaether.so` latches
  *       onto the local UDP bridge socket, monitors control-socket EOF for automatic re-association, while Sing-box's `proton-out` dials `127.0.0.1:<bridgePort>`.
- *     - Method 1B (Sing-box 1.14.7 WireGuard Endpoint with `"detour": "aether-socks-out"` via `LocalSocks5UdpAssociateNormalizer`):
+ *     - Method 1B (Sing-box WireGuard Endpoint with `"detour": "aether-socks-out"` via `LocalSocks5UdpAssociateNormalizer`):
  *       Normalizes Sing-box's SOCKS5 `UDP ASSOCIATE` target address to `0.0.0.0:0` before forwarding to `libaether.so`.
  *     - Method 2 (Native Dual-Aether Engine via `libaether.so --wg --noize off --upstream socks5://127.0.0.1:2020`):
  *       Runs a second isolated `libaether.so` instance in `proton_wg/` using `src\upstream.rs`.
@@ -667,9 +670,9 @@ class WireGuardExitTunnel(
             // Keep the raw binary path for locating sibling libaether.so, but only run sing-box
             // when its own executable reports the exact schema version required by these configs.
             val rawSingBoxBin = binaryPath?.takeIf { File(it).exists() } ?: findSingBoxBinary()
-            val singBoxBin = rawSingBoxBin?.takeIf { isSingBoxV147(it) }
+            val singBoxBin = rawSingBoxBin?.takeIf { isSupportedSingBoxRuntime(it) }
             if (rawSingBoxBin != null && singBoxBin == null) {
-                LogRepository.w("[WgExit] sing-box binary is missing, unexecutable, or not v1.14.7; disabling Sing-box methods and retaining native Aether fallback", "WgExit")
+                LogRepository.w("[WgExit] sing-box binary is missing, unexecutable, or not a supported pinned runtime (1.14.4/1.14.7); disabling Sing-box methods and retaining native Aether fallback", "WgExit")
             }
             val aetherBin = findAetherBinary(rawSingBoxBin, workDir)
 
@@ -711,7 +714,7 @@ class WireGuardExitTunnel(
             }
 
             // =========================================================================
-            // METHOD 1A: Sing-box v1.14.7 Endpoints + LocalSocks5UdpBridge (0.0.0.0:0 UDP ASSOCIATE)
+            // METHOD 1A: Sing-box 1.14.x Endpoints + LocalSocks5UdpBridge (0.0.0.0:0 UDP ASSOCIATE)
             // =========================================================================
             if (isRunning.get() && layer1Ready && singBoxBin != null) {
                 val m1Ports = if (forceIpv4ExitDns) listOf(configuredPort) else candidatePorts.take(2)
@@ -727,7 +730,7 @@ class WireGuardExitTunnel(
                     if (bridge.start()) {
                         socksUdpBridge = bridge
                         LogRepository.i(
-                            "[WgExit] Method 1A: Chaining Sing-box 1.14.7 WireGuard endpoint ($endpointHost:$tryPort via UDP bridge 127.0.0.1:${bridge.listenPort}, MTU=$INNER_WG_SAFE_MTU) over Layer-1 SOCKS5 ($primarySocksHost:$primarySocksPort)...",
+                            "[WgExit] Method 1A: Chaining Sing-box WireGuard endpoint ($endpointHost:$tryPort via UDP bridge 127.0.0.1:${bridge.listenPort}, MTU=$INNER_WG_SAFE_MTU) over Layer-1 SOCKS5 ($primarySocksHost:$primarySocksPort)...",
                             "WgExit"
                         )
                         val bridgeJson = buildSingBoxBridgedProtonConfig(
@@ -751,7 +754,7 @@ class WireGuardExitTunnel(
 
                         if (launchAndVerifyProcess(listOf(singBoxBin, "run", "-c", m1File.absolutePath), workDir, waitMs = 13_000L)) {
                             LogRepository.i(
-                                "[WgExit] Method 1A connected! ProtonVPN exit verified via Sing-box 1.14.7 Endpoint + 0.0.0.0:0 SOCKS5 UDP bridge ($endpointHost:$tryPort -> Exit IP: $verifiedExitIp)",
+                                "[WgExit] Method 1A connected! ProtonVPN exit verified via Sing-box Endpoint + 0.0.0.0:0 SOCKS5 UDP bridge ($endpointHost:$tryPort -> Exit IP: $verifiedExitIp)",
                                 "WgExit"
                             )
                             LogRepository.i("[WgExit] Layer-2 startup completed via Method 1A in ${elapsedMs(startupStartedNs)}ms", "WgExit")
@@ -766,7 +769,7 @@ class WireGuardExitTunnel(
             if (!isRunning.get()) return false
 
             // =========================================================================
-            // METHOD 1B: Sing-box v1.14.7 Endpoints + buildSingBoxSocksDetourConfig via LocalSocks5UdpAssociateNormalizer
+            // METHOD 1B: Sing-box 1.14.x Endpoints + buildSingBoxSocksDetourConfig via LocalSocks5UdpAssociateNormalizer
             // =========================================================================
             if (isRunning.get() && layer1Ready && singBoxBin != null) {
                 runCatching { socksNormalizer?.close() }
@@ -776,7 +779,7 @@ class WireGuardExitTunnel(
                 }
                 val tryPort = configuredPort
                 LogRepository.i(
-                    "[WgExit] Method 1B: Chaining Sing-box 1.14.7 WireGuard endpoint ($endpointHost:$tryPort, detour=aether-socks-out via normalizer 127.0.0.1:${normalizer.listenPort})...",
+                    "[WgExit] Method 1B: Chaining Sing-box WireGuard endpoint ($endpointHost:$tryPort, detour=aether-socks-out via normalizer 127.0.0.1:${normalizer.listenPort})...",
                     "WgExit"
                 )
                 val detourJson = buildSingBoxSocksDetourConfig(
@@ -802,7 +805,7 @@ class WireGuardExitTunnel(
 
                 if (launchAndVerifyProcess(listOf(singBoxBin, "run", "-c", m1bFile.absolutePath), workDir, waitMs = 12_000L)) {
                     LogRepository.i(
-                        "[WgExit] Method 1B connected! ProtonVPN exit verified via Sing-box 1.14.7 Endpoint detour ($endpointHost:$tryPort -> Exit IP: $verifiedExitIp)",
+                        "[WgExit] Method 1B connected! ProtonVPN exit verified via Sing-box Endpoint detour ($endpointHost:$tryPort -> Exit IP: $verifiedExitIp)",
                         "WgExit"
                     )
                     LogRepository.i("[WgExit] Layer-2 startup completed via Method 1B in ${elapsedMs(startupStartedNs)}ms", "WgExit")
@@ -886,7 +889,7 @@ class WireGuardExitTunnel(
             if (!isRunning.get()) return false
 
             // =========================================================================
-            // METHOD 3: Sing-box v1.14.7 Dual-Endpoint Wire-to-Wire (ONLY when explicit allowDirectWarpFallback=true)
+            // METHOD 3: Sing-box 1.14.x Dual-Endpoint Wire-to-Wire (ONLY when explicit allowDirectWarpFallback=true)
             // Never run silently in chained mode because Layer-1 Aether hops are mandatory.
             // =========================================================================
             if (allowDirectWarpFallback && isRunning.get() && singBoxBin != null) {
@@ -908,7 +911,7 @@ class WireGuardExitTunnel(
                 for (tryPort in (if (forceIpv4ExitDns) listOf(configuredPort) else candidatePorts.take(2))) {
                     if (!isRunning.get()) return false
                     LogRepository.i(
-                        "[WgExit] Method 3: Chaining Sing-box 1.14.7 Dual Endpoints warp-out (${warpIdentity.endpoint}:${warpIdentity.port} via relay:${relay.listenPort}, MTU=1280) -> proton-out ($endpointHost:$tryPort, MTU=$INNER_WG_SAFE_MTU)...",
+                        "[WgExit] Method 3: Chaining Sing-box Dual Endpoints warp-out (${warpIdentity.endpoint}:${warpIdentity.port} via relay:${relay.listenPort}, MTU=1280) -> proton-out ($endpointHost:$tryPort, MTU=$INNER_WG_SAFE_MTU)...",
                         "WgExit"
                     )
                     val w2wJson = buildSingBoxConfig(
@@ -934,7 +937,7 @@ class WireGuardExitTunnel(
 
                     if (launchAndVerifyProcess(listOf(singBoxBin, "run", "-c", stage3File.absolutePath), workDir, waitMs = 6_500L)) {
                         LogRepository.i(
-                            "[WgExit] Method 3 connected! ProtonVPN exit verified via Sing-box 1.14.7 Dual-Endpoint Wire-to-Wire chain ($endpointHost:$tryPort -> Exit IP: $verifiedExitIp)",
+                            "[WgExit] Method 3 connected! ProtonVPN exit verified via Sing-box Dual-Endpoint Wire-to-Wire chain ($endpointHost:$tryPort -> Exit IP: $verifiedExitIp)",
                             "WgExit"
                         )
                         LogRepository.i("[WgExit] Layer-2 startup completed via Method 3 in ${elapsedMs(startupStartedNs)}ms", "WgExit")
@@ -1097,7 +1100,7 @@ class WireGuardExitTunnel(
     }
 
     /**
-     * Generates Sing-box v1.14.7 compliant configuration for Method 1A:
+     * Generates Sing-box 1.14.x compliant configuration for Method 1A:
      * Uses top-level `"endpoints": [{ "type": "wireguard", ... }]` and typed `"dns"` servers (`"type": "tcp"`).
      */
     private data class SingBoxWgSpec(
@@ -1294,7 +1297,7 @@ ${spec.dnsServersJson}
     }
 
     /**
-     * Generates Sing-box v1.14.7 compliant configuration for Method 1B:
+     * Generates Sing-box 1.14.x compliant configuration for Method 1B:
      * Uses top-level `"endpoints"` with `"detour": "aether-socks-out"` and typed `"dns"` servers.
      */
     fun buildSingBoxSocksDetourConfig(
@@ -1388,7 +1391,7 @@ ${spec.dnsServersJson}
     }
 
     /**
-     * Generates Sing-box v1.14.7 compliant Dual-Endpoint Wire-to-Wire configuration for Method 3:
+     * Generates Sing-box 1.14.x compliant Dual-Endpoint Wire-to-Wire configuration for Method 3:
      * Both `warp-out` and `proton-out` (with `"detour": "warp-out"`) are defined under top-level `"endpoints"`.
      */
     fun buildSingBoxConfig(
@@ -1829,7 +1832,7 @@ ${spec.dnsServersJson}
         }.getOrDefault(host)
     }
 
-    private fun isSingBoxV147(path: String): Boolean {
+    private fun isSupportedSingBoxRuntime(path: String): Boolean {
         val file = File(path)
         if (!file.isFile || !file.canExecute()) {
             LogRepository.w("[WgExit] sing-box candidate is not an executable file: $path", "WgExit")
@@ -1848,8 +1851,8 @@ ${spec.dnsServersJson}
             val output = process.inputStream.bufferedReader().use { it.readText() }.trim()
             val version = Regex("""(?i)sing-box\s+version\s+([0-9]+\.[0-9]+\.[0-9]+)""")
                 .find(output)?.groupValues?.getOrNull(1)
-            LogRepository.i("[WgExit] Runtime sing-box version=${version ?: "unrecognized"}; required=1.14.7; path=$path", "WgExit")
-            val valid = process.exitValue() == 0 && version == "1.14.7"
+            LogRepository.i("[WgExit] Runtime sing-box version=${version ?: "unrecognized"}; required=1.14.4 or 1.14.7; path=$path", "WgExit")
+            val valid = process.exitValue() == 0 && isSupportedWireGuardSingBoxVersion(version.orEmpty())
             if (valid) singBoxVersionCache[cacheKey] = true
             valid
         } catch (e: Exception) {

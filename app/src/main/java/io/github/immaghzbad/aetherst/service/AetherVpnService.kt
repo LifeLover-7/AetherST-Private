@@ -467,6 +467,16 @@ class AetherVpnService : VpnService() {
         val shouldRefresh = force || lastIpInfoFetchAtMs == 0L || (nowElapsed - lastIpInfoFetchAtMs >= 5 * 60_000L)
         if (!shouldRefresh) return
         lastIpInfoFetchAtMs = nowElapsed
+        if (cfg.exitNodeMode == ExitNodeMode.CUSTOM_WG) {
+            val verifiedExitIp = exitCoordinator.activeHandle()?.verifiedExitIp?.trim().orEmpty()
+            if (verifiedExitIp.isNotEmpty()) {
+                LogRepository.i(
+                    "[IpWhois] Keeping verified Proton exit IP $verifiedExitIp; skipping a competing provider lookup",
+                    "IpWhois"
+                )
+                return
+            }
+        }
         ipInfoJob?.cancel()
         ipInfoJob = scope.launch {
             IpInfoRepository.fetchIpInfo(

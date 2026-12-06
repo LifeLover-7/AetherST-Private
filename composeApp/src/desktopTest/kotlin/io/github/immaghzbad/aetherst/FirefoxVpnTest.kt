@@ -991,12 +991,18 @@ class FirefoxVpnTest {
                 countryCode = "US",
                 socksHost = "127.0.0.1",
                 socksPort = deadSocksPort,
-                workingDir = tempDir.absolutePath,
-                strictCountrySelection = true
+                workingDir = tempDir.absolutePath
             )
             assertTrue(strictUsCandidates.isNotEmpty())
             assertTrue(strictUsCandidates.all { it.countryCode.equals("US", ignoreCase = true) })
             assertFalse(strictUsCandidates.any { it.host == "cached-gh.m1.fastly-masque.net" })
+            val automaticCandidates = FirefoxVpnExitTunnel.resolveCountryExitCandidates(
+                countryCode = "AUTO",
+                socksHost = "127.0.0.1",
+                socksPort = deadSocksPort,
+                workingDir = tempDir.absolutePath
+            )
+            assertTrue("AUTO may use cross-country fallbacks", automaticCandidates.any { it.countryCode == "DE" })
 
             FirefoxVpnExitTunnel.rememberWorkingEdge(
                 "DE",
