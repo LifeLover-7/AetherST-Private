@@ -137,6 +137,20 @@ internal fun edgeRaceSessionIsActive(
     keepWinnerActive: Boolean
 ): Boolean = tunnelRunning && (!raceCancelled || (keepWinnerActive && isWinner))
 
+/**
+ * Explicit Firefox VPN country selections are a contract, not an edge preference.
+ * AUTO may use any non-Iran exit; an explicit ISO country must match the observed
+ * Cloudflare trace location before the exit is exposed to the rest of the app.
+ */
+internal fun firefoxExitCountryMatchesSelection(selectedCountry: String, actualCountry: String?): Boolean {
+    val actual = actualCountry?.trim()?.uppercase().orEmpty()
+    if (actual.length != 2 || actual == "IR") return false
+    val selected = selectedCountry.trim().uppercase()
+    if (selected.isBlank() || selected == "AUTO") return true
+    val expected = if (selected == "UK") "GB" else selected
+    return expected.length == 2 && actual == expected
+}
+
 class FirefoxVpnExitTunnel(
     private val token: String = "",
     private val country: String = "",
@@ -719,6 +733,17 @@ class FirefoxVpnExitTunnel(
                 parallelDialRoutes = if (candidate.host == "127.0.0.1" || candidate.host.equals("localhost", ignoreCase = true)) 1 else 2
             )
             if (session.connect() && isRunning.get()) {
+                // A reconnect is a new egress decision. Do not let a regional anycast edge
+                // silently move an explicitly selected country during session recovery.
+                val exitProbe = verifyEdgeSessionConnectAndExitIp(session)
+                if (exitProbe.exitIp.isNullOrBlank()) {
+                    LogRepository.w(
+                        "[FirefoxVpn] Reconnected edge ${candidate.host}:${candidate.port} rejected by exit-country/data probe: ${exitProbe.failureReason ?: "no valid exit"}",
+                        "FirefoxVpn"
+                    )
+                    session.close()
+                    continue
+                }
                 val switched = !candidate.host.equals(currentEdgeHost, ignoreCase = true) || candidate.port != currentEdgePort
                 currentEdgeHost = candidate.host
                 currentEdgePort = candidate.port
@@ -1000,14 +1025,21 @@ class FirefoxVpnExitTunnel(
                     val ip = Regex("""(?m)^ip=(.+)$""").find(text)?.groupValues?.get(1)?.trim()
                     val loc = Regex("""(?m)^loc=(.+)$""").find(text)?.groupValues?.get(1)?.trim()?.uppercase()
                     LogRepository.i("[FirefoxVpn] [5/10] Exit HTTPS trace via $targetHost:$targetPort -> $statusLine, ip=${ip ?: "none"}, loc=${loc ?: "none"}", "FirefoxVpn")
-                    if (!ip.isNullOrBlank() && loc != "IR") {
-                        return EdgeProbeOutcome(ip, null)
+                    if (!ip.isNullOrBlank()) {
+                        if (firefoxExitCountryMatchesSelection(country, loc)) {
+                            return EdgeProbeOutcome(ip, null)
+                        }
+                        val countryFailure = when {
+                            loc == "IR" -> "HTTPS trace exit still IR (ip=$ip)"
+                            country.isNotBlank() && !country.trim().equals("AUTO", ignoreCase = true) && loc != null ->
+                                "Selected Firefox VPN exit is ${FirefoxVpnExitTunnel.normalizeEdgeCacheKey(country)} but trace returned $loc (ip=$ip)"
+                            country.isNotBlank() && !country.trim().equals("AUTO", ignoreCase = true) ->
+                                "Selected Firefox VPN exit is ${FirefoxVpnExitTunnel.normalizeEdgeCacheKey(country)} but trace returned no country (ip=$ip)"
+                            else -> "HTTPS trace returned invalid country '${loc ?: "none"}' (ip=$ip)"
+                        }
+                        return EdgeProbeOutcome(null, countryFailure)
                     }
-                    lastProbeFailure = if (!ip.isNullOrBlank() && loc == "IR") {
-                        "HTTPS trace exit still IR (ip=$ip)"
-                    } else {
-                        "HTTPS trace $targetHost:$targetPort returned '$statusLine' without ip="
-                    }
+                    lastProbeFailure = "HTTPS trace $targetHost:$targetPort returned '$statusLine' without ip="
                 }
             } catch (e: Exception) {
                 lastProbeFailure = "HTTPS trace via $targetHost:$targetPort failed: ${e.javaClass.simpleName}: ${e.message}"

@@ -4,6 +4,7 @@ import io.github.immaghzbad.aetherst.shared.data.LogRepository
 import io.github.immaghzbad.aetherst.shared.model.AetherLogLevel
 import io.github.immaghzbad.aetherst.shared.net.FirefoxVpnExitTunnel
 import io.github.immaghzbad.aetherst.shared.net.edgeRaceSessionIsActive
+import io.github.immaghzbad.aetherst.shared.net.firefoxExitCountryMatchesSelection
 import io.github.immaghzbad.aetherst.shared.net.firefoxHttp1ConnectAuthSchemes
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -43,6 +44,17 @@ class FirefoxVpnTest {
         assertFalse(edgeRaceSessionIsActive(tunnelRunning = true, raceCancelled = true, isWinner = false, keepWinnerActive = true))
         assertFalse(edgeRaceSessionIsActive(tunnelRunning = false, raceCancelled = true, isWinner = true, keepWinnerActive = true))
         assertFalse(edgeRaceSessionIsActive(tunnelRunning = true, raceCancelled = true, isWinner = true, keepWinnerActive = false))
+    }
+
+    @Test
+    fun explicitFirefoxCountryMustMatchTraceAndAutoRejectsIran() {
+        assertTrue(firefoxExitCountryMatchesSelection("DE", "de"))
+        assertTrue(firefoxExitCountryMatchesSelection("UK", "GB"))
+        assertFalse(firefoxExitCountryMatchesSelection("DE", "NL"))
+        assertFalse(firefoxExitCountryMatchesSelection("DE", null))
+        assertFalse(firefoxExitCountryMatchesSelection("AUTO", "IR"))
+        assertTrue(firefoxExitCountryMatchesSelection("AUTO", "US"))
+        assertTrue(firefoxExitCountryMatchesSelection("", "NL"))
     }
 
     @Test
