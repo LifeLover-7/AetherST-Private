@@ -421,7 +421,7 @@ val prepareSingBoxWindows = tasks.register("prepareSingBoxWindows") {
             if (!upxExe.isFile) throw IOException("UPX executable not found: " + upxExe.absolutePath)
             val p = ProcessBuilder(upxExe.absolutePath, "--version").redirectErrorStream(true).start()
             val output = p.inputStream.bufferedReader().use { it.readText() }
-            if (!p.waitFor(20, TimeUnit.SECONDS) || p.exitValue() != 0 || !output.contains("UPX 5.3.1")) {
+            if (!p.waitFor(20, TimeUnit.SECONDS) || p.exitValue() != 0 || !output.lowercase().contains("upx 5.3.1")) {
                 p.destroyForcibly()
                 throw IOException("Unexpected UPX version: " + output)
             }
