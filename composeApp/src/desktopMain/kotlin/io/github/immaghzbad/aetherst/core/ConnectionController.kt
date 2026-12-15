@@ -1214,12 +1214,22 @@ actual object ConnectionController {
                         if (io.github.immaghzbad.aetherst.shared.net.Layer1StartupPolicy.shouldAbortOpenSocksWithoutEgress(
                                 socksPortOpenElapsedMs = openElapsedMs,
                                 consecutiveEgressFailures = consecutiveEgressFailures,
-                                isNestedHop = isNestedHop
+                                isNestedHop = isNestedHop,
+                                coreValidatedDataPlane = runnerReportsReady
                             )
                         ) {
-                            val evicted = runner.quarantineActiveEndpoint(forceDeleteLastconn = hasCachedLastconn)
+                            // Only evict the endpoint when the core never validated it.
+                            // Quarantining an endpoint the core already proved healthy forces
+                            // a full 10-15s endpoint rescan on the next attempt.
+                            val evicted = if (runnerReportsReady) {
+                                emptyList()
+                            } else {
+                                runner.quarantineActiveEndpoint(forceDeleteLastconn = hasCachedLastconn)
+                            }
                             LogRepository.w(
-                                "[Controller] Layer-1 SOCKS5 failed $consecutiveEgressFailures consecutive egress probes over ${openElapsedMs}ms; quarantining endpoint (${evicted.joinToString().ifEmpty { "active" }}) and aborting stalled attempt",
+                                "[Controller] Layer-1 SOCKS5 failed $consecutiveEgressFailures consecutive egress probes over ${openElapsedMs}ms (coreValidated=$runnerReportsReady); " +
+                                    (if (runnerReportsReady) "retrying without evicting the endpoint" else "quarantining endpoint (${evicted.joinToString().ifEmpty { "active" }})") +
+                                    " and aborting stalled attempt",
                                 "Controller"
                             )
                             runner.stop()
@@ -1854,12 +1864,21 @@ actual object ConnectionController {
             socksPort: Int,
             timeoutMs: Long = 1800L
         ): Boolean = withContext(Dispatchers.IO) {
-            val targets = listOf(
-                "cp.cloudflare.com" to "/generate_204",
-                "www.gstatic.com" to "/generate_204"
+            // Probe order matters: plain HTTP:80 first (cheapest), then TLS:443 on an
+            // IP literal (no DNS dependency), then TLS by name. Iranian ISPs frequently
+            // intercept/drop port 80 while the tunnel itself is perfectly healthy, and
+            // that single-target probe used to abort a validated WireGuard session.
+            val deadline = System.currentTimeMillis() + timeoutMs
+            val probes = listOf(
+                Triple("cp.cloudflare.com", 80, false),
+                Triple("1.1.1.1", 443, true),
+                Triple("cp.cloudflare.com", 443, true)
             )
-            for ((host, path) in targets) {
-                if (probeHttpViaSocks5(socksHost, socksPort, host, 80, path, timeoutMs.toInt().coerceIn(1000, 2500))) {
+            for ((host, port, tls) in probes) {
+                val left = (deadline - System.currentTimeMillis()).toInt()
+                if (left < 350) break
+                val path = if (host == "1.1.1.1") "/" else "/generate_204"
+                if (probeHttpViaSocks5(socksHost, socksPort, host, port, path, left.coerceIn(600, 1600), useTls = tls)) {
                     return@withContext true
                 }
             }
@@ -1875,8 +1894,9 @@ actual object ConnectionController {
                 return@withContext false
             }
             val targets = listOf(
-                "cp.cloudflare.com" to "/generate_204",
-                "www.gstatic.com" to "/generate_204"
+                Triple("cp.cloudflare.com", 80, false),
+                Triple("www.gstatic.com", 80, false),
+                Triple("1.1.1.1", 443, true)
             )
             repeat(2) { probeAttempt ->
                 if (!DesktopRoutingManager.isActive() || !probePort(socksHost, socksPort)) {
@@ -1885,8 +1905,10 @@ actual object ConnectionController {
                 // Probe sequentially: cancelling the losing parallel request closes its
                 // socket mid-flight and creates misleading upstream "closed connection" errors.
                 var passed = false
-                for ((host, path) in targets) {
-                    if (probeHttpViaSocks5(socksHost, socksPort, host, 80, path, timeoutMs.toInt())) {
+                val perProbeMs = timeoutMs.toInt().coerceIn(1500, 4000)
+                for ((host, port, tls) in targets) {
+                    val path = if (host == "1.1.1.1") "/" else "/generate_204"
+                    if (probeHttpViaSocks5(socksHost, socksPort, host, port, path, perProbeMs, useTls = tls)) {
                         passed = true
                         break
                     }
@@ -1903,8 +1925,12 @@ actual object ConnectionController {
             // need a short convergence interval after the helper reports READY.
             // A successful probe remains mandatory before RUNNING is published.
             val targets = listOf(
-                "https://www.gstatic.com/generate_204",
-                "https://cp.cloudflare.com/generate_204"
+                // IP literal first: proves OS routing through the TUN without depending on
+                // DNS. DNS resolution can lag behind route convergence by a second or two,
+                // and a DNS-only failure must not tear down an otherwise healthy tunnel.
+                "https://1.1.1.1/cdn-cgi/trace",
+                "https://cp.cloudflare.com/generate_204",
+                "https://www.gstatic.com/generate_204"
             )
             val requestTimeoutMs = timeoutMs.toInt().coerceIn(2_400, 3_500)
             var lastFailure = "no HTTP response"
@@ -1946,20 +1972,33 @@ actual object ConnectionController {
             false
         }
 
+        private fun parseIpv4Literal(host: String): ByteArray? {
+            val parts = host.trim().split('.')
+            if (parts.size != 4) return null
+            val out = ByteArray(4)
+            for (i in 0..3) {
+                val n = parts[i].toIntOrNull() ?: return null
+                if (n !in 0..255) return null
+                out[i] = n.toByte()
+            }
+            return out
+        }
+
         private fun probeHttpViaSocks5(
             socksHost: String,
             socksPort: Int,
             targetHost: String,
             targetPort: Int,
             path: String,
-            timeoutMs: Int
+            timeoutMs: Int,
+            useTls: Boolean = false
         ): Boolean {
             return runCatching {
                 Socket().use { sock ->
                     sock.soTimeout = timeoutMs
                     sock.connect(InetSocketAddress(socksHost, socksPort), timeoutMs.coerceAtMost(2500))
-                    val out = sock.getOutputStream()
-                    val ins = sock.getInputStream()
+                    var out = sock.getOutputStream()
+                    var ins = sock.getInputStream()
 
                     // SOCKS5 No-Auth
                     out.write(byteArrayOf(0x05, 0x01, 0x00))
@@ -1973,17 +2012,33 @@ actual object ConnectionController {
                     }
                     if (greet[0] != 0x05.toByte() || greet[1] != 0x00.toByte()) return@runCatching false
 
-                    // SOCKS5 CONNECT domain
+                    // SOCKS5 CONNECT: use ATYP=IPv4 for literal addresses so the proxy
+                    // never has to resolve them (and so a broken resolver cannot mask a
+                    // healthy tunnel during startup probing).
+                    val ipv4Literal = parseIpv4Literal(targetHost)
                     val hostBytes = targetHost.toByteArray(Charsets.US_ASCII)
-                    val req = ByteArray(7 + hostBytes.size)
-                    req[0] = 0x05
-                    req[1] = 0x01
-                    req[2] = 0x00
-                    req[3] = 0x03
-                    req[4] = hostBytes.size.toByte()
-                    System.arraycopy(hostBytes, 0, req, 5, hostBytes.size)
-                    req[5 + hostBytes.size] = ((targetPort ushr 8) and 0xFF).toByte()
-                    req[6 + hostBytes.size] = (targetPort and 0xFF).toByte()
+                    val req = if (ipv4Literal != null) {
+                        ByteArray(10).also { r ->
+                            r[0] = 0x05
+                            r[1] = 0x01
+                            r[2] = 0x00
+                            r[3] = 0x01
+                            System.arraycopy(ipv4Literal, 0, r, 4, 4)
+                            r[8] = ((targetPort ushr 8) and 0xFF).toByte()
+                            r[9] = (targetPort and 0xFF).toByte()
+                        }
+                    } else {
+                        ByteArray(7 + hostBytes.size).also { r ->
+                            r[0] = 0x05
+                            r[1] = 0x01
+                            r[2] = 0x00
+                            r[3] = 0x03
+                            r[4] = hostBytes.size.toByte()
+                            System.arraycopy(hostBytes, 0, r, 5, hostBytes.size)
+                            r[5 + hostBytes.size] = ((targetPort ushr 8) and 0xFF).toByte()
+                            r[6 + hostBytes.size] = (targetPort and 0xFF).toByte()
+                        }
+                    }
                     out.write(req)
                     out.flush()
 
@@ -2005,6 +2060,20 @@ actual object ConnectionController {
                     }
 
                     val httpReq = "HEAD $path HTTP/1.1\r\nHost: $targetHost\r\nConnection: close\r\n\r\n"
+                    if (useTls) {
+                        val ctx = javax.net.ssl.SSLContext.getInstance("TLS")
+                        ctx.init(null, null, null)
+                        val ssl = (ctx.socketFactory.createSocket(sock, targetHost, targetPort, true) as javax.net.ssl.SSLSocket).apply {
+                            soTimeout = timeoutMs
+                            val params = sslParameters
+                            runCatching { params.serverNames = listOf(javax.net.ssl.SNIHostName(targetHost)) }
+                            runCatching { params.endpointIdentificationAlgorithm = "HTTPS" }
+                            sslParameters = params
+                        }
+                        ssl.startHandshake()
+                        ins = ssl.inputStream
+                        out = ssl.outputStream
+                    }
                     out.write(httpReq.toByteArray(Charsets.US_ASCII))
                     out.flush()
 

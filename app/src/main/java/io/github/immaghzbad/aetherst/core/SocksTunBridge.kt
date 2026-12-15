@@ -92,7 +92,11 @@ class SocksTunBridge(
     private val routingEngine: RoutingEngine,
     private val onUpstreamUnhealthy: ((String) -> Unit)? = null,
     private val dnsOverHttpsOnly: Boolean = false,
-    private val firefoxExitMode: Boolean = false
+    private val firefoxExitMode: Boolean = false,
+    // True when the active exit node / IP mode has no IPv6 path (IPv4-only exit or
+    // IPv6 leak protection). IPv6 flows are then rejected immediately instead of
+    // hanging on a SOCKS CONNECT the exit can never complete.
+    private val ipv6Blocked: Boolean = false
 ) : TunBridgeControl {
     @Volatile private var upstreamTarget: Pair<String, Int> = socksHost to socksPort
     data class Stats(val txBytes: Long = 0, val rxBytes: Long = 0, val txDropped: Long = 0, val rxDropped: Long = 0, val tcpActive: Int = 0, val udpActive: Int = 0, val rejected: Long = 0)
@@ -158,6 +162,7 @@ class SocksTunBridge(
     private val sessDropCount = AtomicLong(0)
     private val tunnelFlowCount = AtomicLong(0)
     private val directFlowCount = AtomicLong(0)
+    private val ipv6FastRejectCount = AtomicLong(0)
     private val lastSummaryAt = AtomicLong(0)
     private val lastUidWarnAt = AtomicLong(0)
     private val blockCache = ConcurrentHashMap<String, Long>()
@@ -1329,6 +1334,16 @@ class SocksTunBridge(
         fun run(markHandshakeDone: () -> Unit = {}) {
             state.set(TcpState.POLICY)
             try {
+                if (version == 6 && ipv6Blocked) {
+                    // Happy-Eyeballs falls back to IPv4 instantly on RST; waiting for the
+                    // SOCKS layer to time out leaves apps stalled for seconds.
+                    val n = ipv6FastRejectCount.incrementAndGet()
+                    if (n == 1L || n % 500L == 0L) {
+                        LogRepository.i("[TunBridge] IPv6 fast-reject active (count=$n): exit has no IPv6 path, replying RST so apps fall back to IPv4")
+                    }
+                    sendRstOnce()
+                    return
+                }
                 val targetIpStr: String = InetAddress.getByAddress(serverIp).hostAddress ?: ""
                 if (!gateReady()) {
                     sendRstOnce()
@@ -1667,6 +1682,10 @@ class SocksTunBridge(
 
         fun run(markHandshakeDone: () -> Unit = {}) {
             try {
+                if (version == 6 && ipv6Blocked) {
+                    ipv6FastRejectCount.incrementAndGet()
+                    return
+                }
                 val targetIpStr: String = InetAddress.getByAddress(serverIp).hostAddress ?: ""
                 val targetDomain = DnsMap.get(targetIpStr)
                 

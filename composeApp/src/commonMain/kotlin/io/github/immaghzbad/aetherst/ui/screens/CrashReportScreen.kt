@@ -20,6 +20,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.immaghzbad.aetherst.shared.i18n.LocalAppStrings
+import io.github.immaghzbad.aetherst.shared.ui.components.statusBarTopPadding
 
 private val IosCardBg = AppPalette.surfaceRaised
 private val IosGroupBg = AppPalette.divider
@@ -67,7 +68,7 @@ fun CrashReportScreen(
             .fillMaxSize()
             .background(Color.Black)
             .padding(20.dp)
-            .padding(top = if (platformName == "Windows") 12.dp else 36.dp)
+            .padding(top = statusBarTopPadding())
     ) {
         Column(
             modifier = Modifier.fillMaxWidth(),

@@ -143,6 +143,7 @@ import io.github.immaghzbad.aetherst.shared.ui.components.IosSwitchRow
 import io.github.immaghzbad.aetherst.shared.ui.components.PlatformBackHandler
 import io.github.immaghzbad.aetherst.shared.i18n.LocalAppStrings
 import io.github.immaghzbad.aetherst.shared.ui.theme.AppPalette
+import io.github.immaghzbad.aetherst.shared.ui.components.statusBarTopPadding
 
 private val IosCardBg get() = AppPalette.surfaceRaised
 private val IosGroupBg get() = AppPalette.divider
@@ -242,7 +243,7 @@ fun SettingsScreen(
     LazyColumn(
         state = mainListState,
         modifier = Modifier.fillMaxSize().background(AppPalette.surfaceSunken),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = bottomContentPadding + 12.dp, top = if (isDesktop) 12.dp else 36.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = bottomContentPadding + 12.dp, top = statusBarTopPadding()),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item(key = "header") {
@@ -349,7 +350,7 @@ private fun SettingsSubPage(
 
     Column(modifier = Modifier.fillMaxSize().background(AppPalette.surfaceSunken).clickable(interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }, indication = null) { focusManager.clearFocus() }) {
         val strings = LocalAppStrings.current
-        Row(modifier = Modifier.fillMaxWidth().padding(start = 4.dp, end = 16.dp, top = if (isDesktop) 12.dp else 36.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(modifier = Modifier.fillMaxWidth().padding(start = 4.dp, end = 16.dp, top = statusBarTopPadding(), bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onBack, modifier = Modifier.size(40.dp)) { Icon(Icons.AutoMirrored.Filled.ArrowBack, null, tint = Color.White, modifier = Modifier.size(24.dp)) }
             Text(
                 when (page) {

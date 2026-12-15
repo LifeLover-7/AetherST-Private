@@ -184,9 +184,15 @@ object Layer1StartupPolicy {
     fun shouldAbortOpenSocksWithoutEgress(
         socksPortOpenElapsedMs: Long,
         consecutiveEgressFailures: Int,
-        isNestedHop: Boolean
+        isNestedHop: Boolean,
+        coreValidatedDataPlane: Boolean = false
     ): Boolean {
         val minElapsedMs = if (isNestedHop) 12_000L else 8_000L
-        return consecutiveEgressFailures >= 4 && socksPortOpenElapsedMs >= minElapsedMs
+        // When the core itself already reported an end-to-end validated tunnel
+        // ("wireguard tunnel validated"), a failing probe is far more likely to be a
+        // probe-side false negative (blocked port 80, DNS interception) than a dead
+        // tunnel. Give it more chances before tearing the attempt down.
+        val requiredFailures = if (coreValidatedDataPlane) 6 else 4
+        return consecutiveEgressFailures >= requiredFailures && socksPortOpenElapsedMs >= minElapsedMs
     }
 }

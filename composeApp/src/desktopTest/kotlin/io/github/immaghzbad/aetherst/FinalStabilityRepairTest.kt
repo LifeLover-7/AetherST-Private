@@ -718,6 +718,25 @@ class FinalStabilityRepairTest {
         assertTrue(Layer1StartupPolicy.shouldAbortOpenSocksWithoutEgress(8_000L, consecutiveEgressFailures = 4, isNestedHop = false))
         assertFalse(Layer1StartupPolicy.shouldAbortOpenSocksWithoutEgress(9_000L, consecutiveEgressFailures = 4, isNestedHop = true))
         assertTrue(Layer1StartupPolicy.shouldAbortOpenSocksWithoutEgress(12_000L, consecutiveEgressFailures = 4, isNestedHop = true))
+
+        // A core that already validated the tunnel end-to-end gets extra probe retries
+        // before the attempt is torn down, so a probe-side false negative (blocked port 80,
+        // intercepted DNS) cannot abort a healthy WireGuard session.
+        assertFalse(
+            Layer1StartupPolicy.shouldAbortOpenSocksWithoutEgress(
+                8_000L, consecutiveEgressFailures = 4, isNestedHop = false, coreValidatedDataPlane = true
+            )
+        )
+        assertFalse(
+            Layer1StartupPolicy.shouldAbortOpenSocksWithoutEgress(
+                12_000L, consecutiveEgressFailures = 5, isNestedHop = false, coreValidatedDataPlane = true
+            )
+        )
+        assertTrue(
+            Layer1StartupPolicy.shouldAbortOpenSocksWithoutEgress(
+                12_000L, consecutiveEgressFailures = 6, isNestedHop = false, coreValidatedDataPlane = true
+            )
+        )
     }
 
     @Test

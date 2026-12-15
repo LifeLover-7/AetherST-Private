@@ -873,6 +873,19 @@ class FirefoxVpnExitTunnel(
         // A remote GOAWAY/EOF can leave SSLSocket.isConnected=true. In that case the
         // previous code kept reusing a dead H2 transport and every SOCKS CONNECT failed.
         // Try a fresh HTTP/1.1 CONNECT, then rotate the H2 session once and retry.
+        val failureSummary = session.lastFailureSummary().orEmpty().lowercase()
+        if (failureSummary.contains("goaway") || failureSummary.contains("closed stream id")) {
+            // Fastly's MASQUE edge retires the whole H2 connection (GOAWAY err=5
+            // "closed stream id in HEADERS frame") when CONNECT streams are opened in a
+            // burst - exactly what a whole-device Android TUN produces the moment the
+            // tunnel goes active. One CONNECT per TLS connection (HTTP/1.1) does not hit
+            // that accounting path, so prefer it for the rest of this session.
+            h1EdgeConnectVerified = true
+            LogRepository.w(
+                "[FirefoxVpn] H2 edge retired mid-flight (${failureSummary.take(140)}); switching the data plane to HTTP/1.1 CONNECT",
+                "FirefoxVpn"
+            )
+        }
         if (!isRunning.get() || !isRetryableH2TransportFailure(session)) return null
         val replacement = refreshFailedH2Session(session) ?: return null
         if (replacement === session) return null

@@ -632,7 +632,13 @@ class AetherVpnService : VpnService() {
                         // it through its own DoH-over-443 relay inside the tunnel. Keep the TUN
                         // resolver on SOCKS DNS so we do not add a second, competing DoH hop.
                         dnsOverHttpsOnly = false,
-                        firefoxExitMode = config.exitNodeMode == ExitNodeMode.FIREFOX_VPN
+                        firefoxExitMode = config.exitNodeMode == ExitNodeMode.FIREFOX_VPN,
+                        // The TUN captures IPv6 even in IPv4-only / leak-protection mode, but the
+                        // exit behind it has no IPv6 path. Reject IPv6 flows immediately so apps
+                        // fall back to IPv4 instead of stalling on SOCKS CONNECT timeouts.
+                        ipv6Blocked = config.effectiveIpMode() == AetherIpMode.IPV4 ||
+                            config.ipv6Leak ||
+                            config.exitNodeMode == ExitNodeMode.FIREFOX_VPN
                     ).apply { start() }
                     io.github.immaghzbad.aetherst.shared.platform.Bridge.getTunPerUidTraffic = {
                         socksBridge?.snapshotPerUidTraffic().orEmpty()

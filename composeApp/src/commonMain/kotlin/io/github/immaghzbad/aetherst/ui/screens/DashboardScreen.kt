@@ -41,6 +41,7 @@ import io.github.immaghzbad.aetherst.shared.model.*
 import io.github.immaghzbad.aetherst.shared.ui.components.CountryFlag
 import io.github.immaghzbad.aetherst.shared.util.CountryNames
 import kotlinx.coroutines.launch
+import io.github.immaghzbad.aetherst.shared.ui.components.statusBarTopPadding
 
 private val IosCardBg get() = AppPalette.surfaceRaised
 private val IosGroupBg get() = AppPalette.divider
@@ -153,7 +154,7 @@ fun DashboardScreen(
             verticalArrangement = Arrangement.spacedBy(if (isDesktop) (12 * scaleFactor).dp else (16 * scaleFactor).dp)
         ) {
             Column(
-                modifier = Modifier.padding(top = if (isDesktop) 8.dp else 36.dp),
+                modifier = Modifier.padding(top = statusBarTopPadding(desktopDp = 8.dp)),
                 verticalArrangement = Arrangement.spacedBy(if (isDesktop) (10 * scaleFactor).dp else (14 * scaleFactor).dp)
             ) {
                 Row(

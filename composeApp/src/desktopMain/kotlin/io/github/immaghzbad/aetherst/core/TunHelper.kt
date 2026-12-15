@@ -322,7 +322,10 @@ object TunHelper {
                     )
                 }
                 val proc = ProcessBuilder(*command).redirectErrorStream(true).start()
-                val boundedWait = waitMs.coerceAtLeast(1_500L)
+                // Elevated cleanup runs synchronously and deleting routes/adapter can take
+                // several seconds on a loaded machine; killing it mid-flight leaves stale
+                // routes behind, which then breaks the *next* connect. Give it more room.
+                val boundedWait = if (Elevation.isElevated()) maxOf(waitMs, 12_000L) else waitMs.coerceAtLeast(1_500L)
                 if (!proc.waitFor(boundedWait, java.util.concurrent.TimeUnit.MILLISECONDS)) {
                     cleanupCompletedOk = false
                     LogRepository.w("[Tun] Wintun cleanup helper timed out after ${boundedWait}ms")

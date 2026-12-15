@@ -106,6 +106,7 @@ import io.github.immaghzbad.aetherst.shared.model.SpeedTestState
 import io.github.immaghzbad.aetherst.shared.ui.theme.AppPalette
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import io.github.immaghzbad.aetherst.shared.ui.components.statusBarTopPadding
 
 private val IosCardBg = AppPalette.surfaceRaised
 private val IosGroupBg = AppPalette.divider
@@ -153,7 +154,7 @@ fun SpeedTestScreen(
                 .padding(
                     start = (8 * 1f).dp,
                     end = (12 * 1f).dp,
-                    top = if (isDesktop) 12.dp else 36.dp,
+                    top = statusBarTopPadding(),
                     bottom = 8.dp
                 ),
             verticalAlignment = Alignment.CenterVertically

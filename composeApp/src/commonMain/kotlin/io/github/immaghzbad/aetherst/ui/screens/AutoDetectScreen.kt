@@ -89,6 +89,7 @@ import io.github.immaghzbad.aetherst.shared.model.ProtocolProbeResult
 import io.github.immaghzbad.aetherst.shared.model.ProtocolProbeStage
 import io.github.immaghzbad.aetherst.shared.model.ScanModeProbeResult
 import io.github.immaghzbad.aetherst.shared.ui.theme.AppPalette
+import io.github.immaghzbad.aetherst.shared.ui.components.statusBarTopPadding
 
 private val IosCardBg = AppPalette.surfaceRaised
 private val IosGroupBg = AppPalette.divider
@@ -147,7 +148,7 @@ fun AutoDetectScreen(
                 .padding(
                     start = (8 * scaleFactor).dp,
                     end = (12 * scaleFactor).dp,
-                    top = if (isDesktop) 12.dp else 36.dp,
+                    top = statusBarTopPadding(),
                     bottom = 8.dp
                 ),
             verticalAlignment = Alignment.CenterVertically

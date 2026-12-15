@@ -78,6 +78,7 @@ import io.github.immaghzbad.aetherst.shared.ui.AetherViewModel
 import io.github.immaghzbad.aetherst.shared.i18n.LocalAppStrings
 import io.github.immaghzbad.aetherst.shared.ui.components.LogsVerticalScrollbar
 import kotlinx.coroutines.launch
+import io.github.immaghzbad.aetherst.shared.ui.components.statusBarTopPadding
 
 private val IosCardBg = AppPalette.surfaceRaised
 private val IosSecondaryLabel = AppPalette.textSecondary
@@ -136,7 +137,7 @@ fun LogsScreen(
                 .fillMaxSize()
                 .padding(
                     start = horizontalPadding,
-                    top = if (isDesktop) 12.dp else 36.dp,
+                    top = statusBarTopPadding(),
                     end = horizontalPadding,
                     bottom = bottomContentPadding + 10.dp
                 )
