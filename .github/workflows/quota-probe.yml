@@ -1,5 +1,8 @@
 name: Quota Probe
 on:
+  push:
+    branches:
+      - fix/audit-desktop-firefox-ui
   workflow_dispatch:
 jobs:
   probe:
