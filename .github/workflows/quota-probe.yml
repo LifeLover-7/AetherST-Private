@@ -1,0 +1,13 @@
+name: Quota Probe
+on:
+  workflow_dispatch:
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Upload tiny artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: quota-probe
+          path: README.md
+          retention-days: 1
