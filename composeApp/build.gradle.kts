@@ -350,7 +350,7 @@ val prepareSingBoxWindows = tasks.register("prepareSingBoxWindows") {
     onlyIf { isWindowsHost }
     inputs.property("singBoxVersion", version)
     inputs.property("singBoxArchiveSha256", archiveSha256)
-    inputs.property("upxVersion", System.getenv("UPX_VERSION")?.trim().takeUnless { it.isNullOrEmpty() } ?: "uncompressed")
+    inputs.property("upxVersion", System.getenv("UPX_VERSION")?.trim().takeUnless { it.isNullOrEmpty() } ?: "5.3.1")
     outputs.files(targetExe, markerFile, upxMarkerFile)
     doLast {
         fun sha256(file: File): String {
@@ -376,18 +376,80 @@ val prepareSingBoxWindows = tasks.register("prepareSingBoxWindows") {
                 throw IOException("Sing-box version probe mismatch (exit=" + process.exitValue() + "): " + output)
             }
         }
-        fun verifyPackedWithUpx(exeFile: File) {
-            val upxPath = System.getenv("UPX_PATH")?.trim().orEmpty()
-            if (upxPath.isEmpty()) return
-            val process = ProcessBuilder(upxPath, "-t", exeFile.absolutePath).redirectErrorStream(true).start()
-            val output = process.inputStream.bufferedReader().use { it.readText() }
-            if (!process.waitFor(20, TimeUnit.SECONDS)) {
-                process.destroyForcibly()
-                throw IOException("UPX integrity probe timed out")
+        fun resolveUpx(): File {
+            val configured = System.getenv("UPX_PATH")?.trim().orEmpty()
+            val upxExe = if (configured.isNotEmpty()) File(configured) else {
+                val toolsDir = layout.buildDirectory.dir("tools/upx-5.3.1").get().asFile
+                val installed = File(toolsDir, "upx.exe")
+                if (!installed.isFile || installed.length() < 500_000L) {
+                    toolsDir.mkdirs()
+                    val archive = File(toolsDir, "upx-5.3.1-win64.zip")
+                    val url = URI("https://github.com/upx/upx/releases/download/v5.3.1/upx-5.3.1-win64.zip").toURL()
+                    val conn = (url.openConnection() as HttpURLConnection).apply {
+                        connectTimeout = 20000
+                        readTimeout = 120000
+                        instanceFollowRedirects = true
+                    }
+                    try { conn.inputStream.use { input -> archive.outputStream().use { output -> input.copyTo(output) } } }
+                    finally { conn.disconnect() }
+                    val archiveHash = sha256(archive)
+                    val expectedHash = "9ff51d1646153b33e8c595b02a4f042fe76be6e7f0abcb752918373ac1f9af04"
+                    if (archiveHash != expectedHash) {
+                        archive.delete()
+                        throw IOException("UPX 5.3.1 archive SHA-256 mismatch: " + archiveHash)
+                    }
+                    var found = false
+                    ZipInputStream(archive.inputStream()).use { zip ->
+                        var entry = zip.nextEntry
+                        while (entry != null) {
+                            if (!entry.isDirectory && entry.name.substringAfterLast('/').equals("upx.exe", true)) {
+                                installed.outputStream().use { output -> zip.copyTo(output) }
+                                found = true
+                                break
+                            }
+                            zip.closeEntry()
+                            entry = zip.nextEntry
+                        }
+                    }
+                    archive.delete()
+                    if (!found || installed.length() < 500_000L) {
+                        installed.delete()
+                        throw IOException("UPX executable missing from verified archive")
+                    }
+                }
+                installed
             }
-            if (process.exitValue() != 0) {
-                throw IOException("UPX integrity probe failed (exit=" + process.exitValue() + "): " + output)
+            if (!upxExe.isFile) throw IOException("UPX executable not found: " + upxExe.absolutePath)
+            val p = ProcessBuilder(upxExe.absolutePath, "--version").redirectErrorStream(true).start()
+            val output = p.inputStream.bufferedReader().use { it.readText() }
+            if (!p.waitFor(20, TimeUnit.SECONDS) || p.exitValue() != 0 || !output.contains("UPX 5.3.1")) {
+                p.destroyForcibly()
+                throw IOException("Unexpected UPX version: " + output)
             }
+            return upxExe
+        }
+        fun runUpx(upxExe: File, vararg args: String): String {
+            val p = ProcessBuilder(listOf(upxExe.absolutePath) + args).redirectErrorStream(true).start()
+            val output = p.inputStream.bufferedReader().use { it.readText() }
+            if (!p.waitFor(120, TimeUnit.SECONDS)) {
+                p.destroyForcibly()
+                throw IOException("UPX command timed out: " + args.joinToString(" "))
+            }
+            if (p.exitValue() != 0) throw IOException("UPX command failed (exit=" + p.exitValue() + "): " + output)
+            return output
+        }
+        fun verifyPackedWithUpx(exeFile: File) { runUpx(resolveUpx(), "-t", exeFile.absolutePath) }
+        fun compressWithUpx(exeFile: File) {
+            val before = exeFile.length()
+            runUpx(resolveUpx(), "--best", exeFile.absolutePath)
+            val after = exeFile.length()
+            if (after <= 0L || after >= before) throw IOException("UPX did not reduce Sing-box size: " + before + " -> " + after)
+            runUpx(resolveUpx(), "-t", exeFile.absolutePath)
+            verifyRuntimeVersion(exeFile)
+            val percent = ((before - after) * 100.0 / before).toInt()
+            println("UPX 5.3.1 compressed sing-box.exe: " + before + " -> " + after + " bytes (-" + percent + "%)")
+            upxMarkerFile.parentFile.mkdirs()
+            upxMarkerFile.writeText("UPX 5.3.1 sha256:" + sha256(exeFile))
         }
         val markerText = if (upxMarkerFile.isFile) upxMarkerFile.readText().trim() else ""
         val packedHash = Regex("""UPX 5\.3\.1 sha256:([0-9a-f]{64})""").matchEntire(markerText)?.groupValues?.getOrNull(1)
@@ -399,7 +461,11 @@ val prepareSingBoxWindows = tasks.register("prepareSingBoxWindows") {
         if (current) {
             verifyRuntimeVersion(targetExe)
             if (isVerifiedPacked) verifyPackedWithUpx(targetExe)
-            println("Sing-box " + version + " Windows amd64 runtime verified" + if (isVerifiedPacked) " with UPX 5.3.1" else "")
+            else {
+                compressWithUpx(targetExe)
+                println("Sing-box " + version + " Windows amd64 runtime verified and UPX-packed")
+            }
+            if (isVerifiedPacked) println("Sing-box " + version + " Windows amd64 runtime verified with UPX 5.3.1")
         } else {
             binDir.mkdirs()
             targetExe.delete()
@@ -484,9 +550,9 @@ val prepareSingBoxWindows = tasks.register("prepareSingBoxWindows") {
                 }
                 if (!tempExe.renameTo(targetExe)) throw IOException("Could not install verified sing-box.exe")
                 markerFile.writeText(version)
-                upxMarkerFile.writeText("uncompressed")
                 verifyRuntimeVersion(targetExe)
-                println("Installed and verified Sing-box " + version + " Windows amd64")
+                compressWithUpx(targetExe)
+                println("Installed, verified, and UPX-packed Sing-box " + version + " Windows amd64")
             } catch (e: Exception) {
                 tempExe.delete()
                 targetExe.delete()
