@@ -76,13 +76,6 @@ jobs:
         shell: pwsh
         run: |
           ./gradlew.bat :composeApp:prepareSingBoxWindows :composeApp:preparePsiphonWindowsRuntime :composeApp:prepareAetherWindowsRuntime :composeApp:prepareHevWindowsRuntime :composeApp:buildCloakWindows -PskipAndroid=true --no-daemon --no-configuration-cache --console=plain
-          $singBox = "composeApp/src/desktopMain/resources/bin/sing-box.exe"
-          $baseline = "composeApp/build/diagnostics/sing-box-1.14.7-uncompressed.exe"
-          New-Item -ItemType Directory -Force -Path (Split-Path $baseline) | Out-Null
-          $baselineHash = (Get-FileHash -LiteralPath $singBox -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($baselineHash -ne "314ef85ceff7a847c8c44d99cbfabfb906b1c00e227655ad38b1dbbb2aa563a3") { throw "UPX input is not the checksum-verified Sing-box 1.14.7 executable" }
-          Copy-Item -LiteralPath $singBox -Destination $baseline -Force
-
           function Pack-VerifiedExecutable([string]$path, [string]$markerPath, [string[]]$probeArgs, [string]$expectedPattern) {
             if (!(Test-Path $path)) { return }
             $sig = Get-AuthenticodeSignature -FilePath $path
@@ -108,8 +101,7 @@ jobs:
             $savedPct = [math]::Round((($before - $after) * 100.0) / $before, 1)
             Write-Output "UPX packed $(Split-Path -Leaf $path): $before -> $after bytes (-$savedPct%)"
           }
-
-          Pack-VerifiedExecutable $singBox "composeApp/build/sing-box-upx.version" @("version") "sing-box version 1\.14\.7"
+          # Sing-box is packed and verified inside prepareSingBoxWindows.
           Pack-VerifiedExecutable "composeApp/src/desktopMain/resources/bin/psiphon-tunnel-core.exe" "composeApp/build/psiphon-upx.version" @("-h") "psiphon|Usage|config"
           Pack-VerifiedExecutable "composeApp/src/desktopMain/resources/bin/aether.exe" "composeApp/build/aether-upx.version" @("--version") "2\.4\.0"
           Pack-VerifiedExecutable "composeApp/src/desktopMain/resources/bin/hev-socks5-tunnel.exe" "composeApp/build/hev-upx.version" @("--version") "Version:\s+2\.20\.0"
