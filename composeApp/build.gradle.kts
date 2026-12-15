@@ -167,10 +167,9 @@ val prepareHevWindowsRuntime = tasks.register("prepareHevWindowsRuntime") {
     val wintunDll = File(binDir, "wintun.dll")
     val versionMarker = File(binDir, "hev-socks5-tunnel.version")
     val upxMarkerFile = layout.buildDirectory.file("hev-upx.version").get().asFile
-    val version = "2.20.0-snap+ee95947"
+    val version = "2.21.0-snap+74a76b9"
     val allowedArchiveSha256s = setOf(
-        "5ada085f53899f6e7e6751cbc515ec129ffcf92925badb532237245444c1e8f0",
-        "efe0be554dd68f848103f4aa77f2ede5bb8aa9e210ea859cca732f08205a3c7c"
+        "8ae7fc55fda243b8a2458fb457180e0cc662b377f4a98e21142642a78554bd79"
     )
     val archiveFile = layout.buildDirectory.file("hev-socks5-tunnel-win-x64-snapshot.zip").get().asFile
     val tempExe = File(binDir, "hev-socks5-tunnel.exe.tmp")
@@ -218,7 +217,7 @@ val prepareHevWindowsRuntime = tasks.register("prepareHevWindowsRuntime") {
         val probedExisting = if (hevExe.isFile && hevExe.length() > 80_000L &&
             wintunDll.isFile && wintunDll.length() > 100_000L
         ) probeHevVersion(hevExe) else null
-        val current = probedExisting != null && probedExisting.first.startsWith("2.20.0")
+        val current = probedExisting != null && probedExisting.first.startsWith("2.21.0")
         if (current) {
             val expectedMarker = "${probedExisting!!.first}-snap+${probedExisting.second}"
             if (!versionMarker.isFile || versionMarker.readText().trim() != expectedMarker) {
@@ -261,7 +260,7 @@ val prepareHevWindowsRuntime = tasks.register("prepareHevWindowsRuntime") {
                     .digest(archiveFile.readBytes())
                     .joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
                 if (actualSha256 !in allowedArchiveSha256s) {
-                    println("Notice: HEV rolling snapshot archive SHA-256 is " + actualSha256 + "; verifying PE64 headers directly")
+                    throw IOException("HEV 2.21.0 snapshot archive SHA-256 mismatch: " + actualSha256)
                 }
                 var foundExe = false
                 var foundWintun = false
@@ -314,7 +313,7 @@ val prepareHevWindowsRuntime = tasks.register("prepareHevWindowsRuntime") {
                 replaceFileWithRetry(tempExe, hevExe, "HEV snapshot executable")
                 replaceFileWithRetry(tempWintun, wintunDll, "matching Wintun DLL")
                 val installed = probeHevVersion(hevExe)
-                if (installed == null || !installed.first.startsWith("2.20.0")) {
+                if (installed == null || !installed.first.startsWith("2.21.0")) {
                     throw IOException("Downloaded HEV binary version mismatch: ${installed?.let { "${it.first} ${it.second}" } ?: "unreadable"}")
                 }
                 val installedMarker = "${installed.first}-snap+${installed.second}"
