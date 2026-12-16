@@ -34,4 +34,10 @@ object Bridge : BridgeContract {
     var dropTunUidConnections: ((Int) -> Int)? = null
     @Volatile var stopFirefoxVpnExitOnly: (() -> Unit)? = null
     @Volatile var clearFirefoxWebViewSession: (() -> Unit)? = null
+    /**
+     * Platform hook that excludes a datagram socket from the active VPN TUN (Android
+     * `VpnService.protect`). Used by WireGuard profile ping so the probe reaches the
+     * endpoint directly instead of looping back into the tunnel.
+     */
+    @Volatile var protectDatagramSocket: ((java.net.DatagramSocket) -> Boolean)? = null
 }

@@ -7,6 +7,7 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.nio.ByteBuffer
 import java.security.SecureRandom
+import io.github.immaghzbad.aetherst.shared.platform.Bridge
 
 /**
  * Real WireGuard handshake probe.
@@ -214,13 +215,20 @@ object WireGuardHandshakeProbe {
 
     private fun measureDirect(peerIp: ByteArray, port: Int, initiation: ByteArray, timeoutMs: Int): Long {
         DatagramSocket().use { ds ->
-            ds.soTimeout = timeoutMs
+            // On Android an unprotected UDP socket is captured by the TUN device and its
+            // packets are looped back into our own tunnel, so the probe would never reach
+            // the WireGuard peer. VpnService.protect() keeps the probe on the real network.
+            Bridge.protectDatagramSocket?.invoke(ds)
             val peer = InetSocketAddress(InetAddress.getByAddress(peerIp), port)
             val started = System.nanoTime()
+            val deadlineNs = started + timeoutMs.toLong() * 1_000_000L
             ds.send(DatagramPacket(initiation, initiation.size, peer))
             val rx = ByteArray(512)
             val pkt = DatagramPacket(rx, rx.size)
             while (true) {
+                val remainingMs = ((deadlineNs - System.nanoTime()) / 1_000_000L).toInt()
+                if (remainingMs <= 0) return -1L
+                ds.soTimeout = remainingMs
                 ds.receive(pkt)
                 if (pkt.length >= 92 && rx[0].toInt() == TYPE_RESPONSE) {
                     return ((System.nanoTime() - started) / 1_000_000L).coerceAtLeast(1L)
@@ -290,10 +298,14 @@ object WireGuardHandshakeProbe {
             System.arraycopy(initiation, 0, packet, 10, initiation.size)
 
             val started = System.nanoTime()
+            val deadlineNs = started + timeoutMs.toLong() * 1_000_000L
             ds.send(DatagramPacket(packet, packet.size, InetSocketAddress("127.0.0.1", relayPort)))
             val rx = ByteArray(512)
             val pkt = DatagramPacket(rx, rx.size)
             while (true) {
+                val remainingMs = ((deadlineNs - System.nanoTime()) / 1_000_000L).toInt()
+                if (remainingMs <= 0) return -1L
+                ds.soTimeout = remainingMs
                 ds.receive(pkt)
                 val offset = if (pkt.length > 10 && rx[0].toInt() == 0 && rx[1].toInt() == 0 && rx[2].toInt() == 0) 10 else 0
                 if (pkt.length >= offset + 92 && rx[offset].toInt() == TYPE_RESPONSE) {

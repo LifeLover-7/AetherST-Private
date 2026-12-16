@@ -1087,14 +1087,14 @@ class SocksTunBridge(
     private fun logDnsQuery(domain: String?, serverIp: String) {
         val n = dnsQueryCounter.incrementAndGet()
         if (n <= 5 || n % 25 == 0L) {
-            LogRepository.i("[DnsGuard] DNS query #$n domain=${domain ?: "?"} server=$serverIp")
+            LogRepository.d("[DnsGuard] DNS query #$n domain=${domain ?: "?"} server=$serverIp")
         }
     }
 
     private fun logDnsResponse() {
         val n = dnsResponseCounter.incrementAndGet()
         if (n <= 5 || n % 25 == 0L) {
-            LogRepository.i("[DnsGuard] DNS response #$n written to TUN")
+            LogRepository.d("[DnsGuard] DNS response #$n written to TUN")
         }
     }
 
@@ -1390,10 +1390,10 @@ class SocksTunBridge(
                 val directNetwork = if (requestedDirect) underlyingNetwork() else null
                 var useDirect = requestedDirect && directNetwork != null && ((version == 4 && supportsIpv4(directNetwork)) || (version == 6 && supportsIpv6(directNetwork)))
                 if (decision.matchedRule != null) {
-                    LogRepository.i("[Routing] ${decision.mode.name} domain=${decision.resolvedDomain ?: "unknown"} ip=$targetIpStr protocol=TCP")
+                    LogRepository.d("[Routing] ${decision.mode.name} domain=${decision.resolvedDomain ?: "unknown"} ip=$targetIpStr protocol=TCP")
                 }
                 if (requestedDirect && !useDirect) {
-                    LogRepository.i("[Routing] DIRECT_FALLBACK domain=${decision.resolvedDomain ?: "unknown"} ip=$targetIpStr protocol=TCP reason=no_underlying_route")
+                    LogRepository.d("[Routing] DIRECT_FALLBACK domain=${decision.resolvedDomain ?: "unknown"} ip=$targetIpStr protocol=TCP reason=no_underlying_route")
                     useDirect = false
                 }
                 if (useDirect) directFlowCount.incrementAndGet() else tunnelFlowCount.incrementAndGet()
@@ -1409,8 +1409,8 @@ class SocksTunBridge(
                 sock = s
                 s.tcpNoDelay = true
                 s.keepAlive = true
-                s.receiveBufferSize = 262144
-                s.sendBufferSize = 262144
+                s.receiveBufferSize = 131072
+                s.sendBufferSize = 131072
                 val ins: InputStream
                 val out: OutputStream
                 if (useDirect && directNetwork != null) {
@@ -1424,9 +1424,9 @@ class SocksTunBridge(
                     }
                     s.soTimeout = TCP_READ_SO_TIMEOUT_MS
                     ins = s.getInputStream()
-                    out = BufferedOutputStream(s.getOutputStream(), 131072)
+                    out = BufferedOutputStream(s.getOutputStream(), 32768)
                     val directNetworkType = networkLabel(network)
-                    LogRepository.i("[Routing] DIRECT_CONNECTED domain=${decision.resolvedDomain ?: "unknown"} ip=$targetIpStr via=$directNetworkType local=${s.localAddress.hostAddress}")
+                    LogRepository.d("[Routing] DIRECT_CONNECTED domain=${decision.resolvedDomain ?: "unknown"} ip=$targetIpStr via=$directNetworkType local=${s.localAddress.hostAddress}")
                     DirectRouteVerifier.verify(decision.resolvedDomain ?: targetIpStr, network, directNetworkType)
                 } else {
                     if (!protectIfRemote(s)) {
@@ -1449,7 +1449,7 @@ class SocksTunBridge(
                         return
                     }
                     ins = s.getInputStream()
-                    out = BufferedOutputStream(s.getOutputStream(), 131072)
+                    out = BufferedOutputStream(s.getOutputStream(), 32768)
                     if (!socksHandshake(ins, out)) {
                         val closed = isClosed.get()
                         if (!closed) {
@@ -1584,7 +1584,7 @@ class SocksTunBridge(
 
         private fun readFromSocks(ins: InputStream) {
             try {
-                val buffer = ByteArray(131072)
+                val buffer = ByteArray(32768)
                 val maxPayload = if (version == 4) (mtu - 40).coerceAtLeast(20) else (mtu - 60).coerceAtLeast(20)
 
                 while (!isClosed.get() && isRunning.get()) {
@@ -1702,11 +1702,11 @@ class SocksTunBridge(
                 }
 
                 if (decision.matchedRule != null) {
-                    LogRepository.i("[Routing] ${decision.mode.name} domain=${decision.resolvedDomain ?: "unknown"} ip=$targetIpStr protocol=UDP")
+                    LogRepository.d("[Routing] ${decision.mode.name} domain=${decision.resolvedDomain ?: "unknown"} ip=$targetIpStr protocol=UDP")
                 }
 
                 if (requestedDirect && !isDirect) {
-                    LogRepository.i("[Routing] DIRECT_FALLBACK domain=${decision.resolvedDomain ?: "unknown"} ip=$targetIpStr protocol=UDP reason=no_underlying_route")
+                    LogRepository.d("[Routing] DIRECT_FALLBACK domain=${decision.resolvedDomain ?: "unknown"} ip=$targetIpStr protocol=UDP reason=no_underlying_route")
                     isDirect = false
                 }
                 
@@ -1789,7 +1789,7 @@ class SocksTunBridge(
                     val network = directNetwork
                     network.bindSocket(relaySocket)
                     val directNetworkType = networkLabel(network)
-                    LogRepository.i("[Routing] DIRECT_UDP_BOUND domain=${decision.resolvedDomain ?: "unknown"} ip=$targetIpStr via=$directNetworkType")
+                    LogRepository.d("[Routing] DIRECT_UDP_BOUND domain=${decision.resolvedDomain ?: "unknown"} ip=$targetIpStr via=$directNetworkType")
                     DirectRouteVerifier.verify(decision.resolvedDomain ?: targetIpStr, network, directNetworkType)
                 } else {
                     if (!protectUdpIfRemote(relaySocket)) {

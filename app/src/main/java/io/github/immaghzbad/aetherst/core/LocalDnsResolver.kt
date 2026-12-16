@@ -85,21 +85,43 @@ class LocalDnsResolver(
             }
             return null
         }
-        val tcpAttemptTimeoutMs = minOf(socksReadTimeoutMs, 2_800).coerceAtLeast(1_500)
+        // Battery: a failed DNS lookup used to open up to 5 sockets (4x TCP/53 + DoH) with
+        // multi-second timeouts each, blocking a tunnel thread for ~15s per query. Try the
+        // requested resolver, then one alternate, then a single DoH fallback with short timeouts.
+        val tcpAttemptTimeoutMs = minOf(socksReadTimeoutMs, 1_800).coerceAtLeast(1_200)
+        val sticky = lastWorkingTcpServer
         val tcpCandidates = buildList {
+            if (sticky != null) add(sticky)
             if (serverIp.isNotBlank()) add(serverIp.trim())
-            add("1.1.1.1")
-            add("8.8.8.8")
-            add("1.0.0.1")
-        }.distinct()
+            if (sticky == null) {
+                add("1.1.1.1")
+                add("8.8.8.8")
+            }
+        }.distinct().take(2)
         for (candidate in tcpCandidates) {
             if (closed.get()) return null
-            resolveViaSocksTcp(query, candidate, readTimeoutOverrideMs = tcpAttemptTimeoutMs)?.let { return it }
+            val resolved = resolveViaSocksTcp(query, candidate, readTimeoutOverrideMs = tcpAttemptTimeoutMs)
+            if (resolved != null) {
+                lastWorkingTcpServer = candidate
+                return resolved
+            }
+            // Do not keep a dead resolver sticky, otherwise every query pays its timeout first.
+            if (candidate == lastWorkingTcpServer) lastWorkingTcpServer = null
         }
         if (closed.get()) return null
         // Fall back to DoH over TCP/443 if TCP/53 stalls or is filtered upstream.
         resolveViaSocksDoh(query, DohResolver("8.8.8.8", "dns.google"))?.let { return it }
         return null
+    }
+
+    @Volatile private var lastWorkingTcpServer: String? = null
+    @Volatile private var lastFailureLogAtMs: Long = 0L
+
+    private fun logResolverFailure(message: String) {
+        val now = System.currentTimeMillis()
+        if (now - lastFailureLogAtMs < 5_000L) return
+        lastFailureLogAtMs = now
+        LogRepository.w(message)
     }
 
     private fun dohResolverFor(serverIp: String): DohResolver {
@@ -204,7 +226,7 @@ class LocalDnsResolver(
             ) return null
             body
         } catch (e: Exception) {
-            LogRepository.w("[DnsResolver] SOCKS DoH failed via ${resolver.host}: ${e.localizedMessage}")
+            logResolverFailure("[DnsResolver] SOCKS DoH failed via ${resolver.host}: ${e.localizedMessage}")
             null
         } finally {
             runCatching { tlsSocket?.close() }
@@ -245,7 +267,7 @@ class LocalDnsResolver(
             if (len !in 12..65_535) return null
             ByteArray(len).also { if (!readExact(ins, it)) return null }
         } catch (e: Exception) {
-            LogRepository.w("[DnsResolver] SOCKS DNS/TCP failed server=$serverIp: ${e.localizedMessage}")
+            logResolverFailure("[DnsResolver] SOCKS DNS/TCP failed server=$serverIp: ${e.localizedMessage}")
             null
         } finally {
             runCatching { socket.close() }

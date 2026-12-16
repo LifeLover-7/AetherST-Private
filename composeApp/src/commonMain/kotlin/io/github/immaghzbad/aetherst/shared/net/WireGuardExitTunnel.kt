@@ -2088,111 +2088,24 @@ ${spec.dnsServersJson}
                         timeoutMs = timeoutMs.coerceAtLeast(800),
                         socksPort = activeSocksPort
                     )
-                    val ping = if (handshake > 0) {
-                        handshake
-                    } else if (activeSocksPort != null) {
-                        probeWgEndpointOverSocks5Udp("127.0.0.1", activeSocksPort, host, port, timeoutMs)
-                    } else {
-                        probeWgEndpointDirectUdp(host, port, timeoutMs)
-                    }
-                    updated[cfg.id] = ping
+                    // A failed handshake means the peer did not complete Noise_IK within the
+                    // timeout. The old code retried with a random 148-byte datagram, which can
+                    // never be accepted by a WireGuard peer (mac1 is keyed), so it only added
+                    // another full timeout of latency before reporting -1 anyway.
+                    updated[cfg.id] = if (handshake > 0) handshake else -1L
                 }
             }
 
             for (f in futures) {
-                runCatching { f.get(timeoutMs.toLong() + 300, TimeUnit.MILLISECONDS) }
+                // measure() waits up to timeoutMs on its own; give the future a margin so a
+                // slow-but-valid response is not discarded as a timeout.
+                runCatching { f.get(timeoutMs.toLong() + 1500, TimeUnit.MILLISECONDS) }
             }
             executor.shutdownNow()
 
             return profiles.map { p ->
                 val newPing = updated[p.id]
                 if (newPing != null) p.copy(lastPingMs = newPing) else p
-            }
-        }
-
-        private fun probeWgEndpointOverSocks5Udp(
-            socksHost: String,
-            socksPort: Int,
-            targetHost: String,
-            targetPort: Int,
-            timeoutMs: Int
-        ): Long {
-            var ctrl: Socket? = null
-            var udp: DatagramSocket? = null
-            return try {
-                val ipBytes = InetAddress.getByName(targetHost).address
-                if (ipBytes.size != 4) return -1L
-
-                val s = Socket()
-                s.soTimeout = timeoutMs
-                s.connect(InetSocketAddress(socksHost, socksPort), minOf(500, timeoutMs))
-                ctrl = s
-                val out = s.getOutputStream()
-                val ins = DataInputStream(s.getInputStream())
-                out.write(byteArrayOf(0x05, 0x01, 0x00))
-                out.flush()
-                if (ins.read() != 0x05 || ins.read() != 0x00) return -1L
-
-                out.write(byteArrayOf(0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
-                out.flush()
-                if (ins.read() != 0x05 || ins.read() != 0x00) return -1L
-                ins.read()
-                when (ins.read()) {
-                    0x01 -> ins.readFully(ByteArray(4))
-                    0x03 -> ins.readFully(ByteArray(ins.readUnsignedByte()))
-                    0x04 -> ins.readFully(ByteArray(16))
-                    else -> return -1L
-                }
-                val relayPort = ins.readUnsignedShort()
-                if (relayPort <= 0) return -1L
-
-                val ds = DatagramSocket(InetSocketAddress("127.0.0.1", 0))
-                ds.soTimeout = timeoutMs
-                udp = ds
-
-                // Send a 148-byte WireGuard Type-1 Initiation probe wrapped in 10-byte SOCKS5 UDP header
-                val pktBytes = ByteArray(10 + 148)
-                pktBytes[3] = 0x01
-                System.arraycopy(ipBytes, 0, pktBytes, 4, 4)
-                pktBytes[8] = ((targetPort ushr 8) and 0xFF).toByte()
-                pktBytes[9] = (targetPort and 0xFF).toByte()
-                SecureRandom().nextBytes(pktBytes.sliceArray(14 until 158))
-                pktBytes[10] = 0x01 // WG Type 1
-
-                val start = System.currentTimeMillis()
-                ds.send(DatagramPacket(pktBytes, pktBytes.size, InetSocketAddress(socksHost, relayPort)))
-                val rxBuf = ByteArray(512)
-                val rxPkt = DatagramPacket(rxBuf, rxBuf.size)
-                ds.receive(rxPkt)
-                val elapsed = System.currentTimeMillis() - start
-                if (rxPkt.length > 10 && elapsed > 0) elapsed else -1L
-            } catch (_: Exception) {
-                -1L
-            } finally {
-                runCatching { udp?.close() }
-                runCatching { ctrl?.close() }
-            }
-        }
-
-        private fun probeWgEndpointDirectUdp(targetHost: String, targetPort: Int, timeoutMs: Int): Long {
-            return try {
-                val targetAddr = InetSocketAddress(InetAddress.getByName(targetHost), targetPort)
-                DatagramSocket().use { ds ->
-                    ds.soTimeout = timeoutMs
-                    val wgProbe = ByteArray(148)
-                    SecureRandom().nextBytes(wgProbe)
-                    wgProbe[0] = 0x01; wgProbe[1] = 0x00; wgProbe[2] = 0x00; wgProbe[3] = 0x00
-                    val start = System.currentTimeMillis()
-                    ds.send(DatagramPacket(wgProbe, wgProbe.size, targetAddr))
-                    val rx = ByteArray(256)
-                    val rxPkt = DatagramPacket(rx, rx.size)
-                    ds.receive(rxPkt)
-                    val elapsed = System.currentTimeMillis() - start
-                    if (rxPkt.length > 0 && elapsed > 0) elapsed else -1L
-                }
-            } catch (_: Exception) {
-                // Do NOT record timeout as a valid ping!
-                -1L
             }
         }
 

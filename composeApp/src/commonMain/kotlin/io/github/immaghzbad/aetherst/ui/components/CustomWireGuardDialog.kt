@@ -41,7 +41,9 @@ import io.github.immaghzbad.aetherst.shared.net.ProfileMergeResult
 import io.github.immaghzbad.aetherst.shared.net.ProtonConfigImportPolicy
 import io.github.immaghzbad.aetherst.shared.net.WireGuardExitTunnel
 import io.github.immaghzbad.aetherst.shared.platform.Bridge
+import io.github.immaghzbad.aetherst.shared.ui.components.CountryFlag
 import io.github.immaghzbad.aetherst.shared.ui.theme.AppPalette
+import io.github.immaghzbad.aetherst.shared.util.CountryNames
 import io.github.immaghzbad.aetherst.shared.util.WireGuardConfigParser
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -159,14 +161,26 @@ fun CustomWireGuardDialog(
         if (isProbingPing || profileList.isEmpty()) return
         isProbingPing = true
         coroutineScope.launch {
-            val probed = withContext(Dispatchers.Default) {
-                WireGuardExitTunnel.probeProfilesFast(profileList, timeoutMs = 1200, preferredSocksPort = preferredSocksPort)
+            try {
+                val probed = withContext(Dispatchers.Default) {
+                    WireGuardExitTunnel.probeProfilesFast(profileList, timeoutMs = 2000, preferredSocksPort = preferredSocksPort)
+                }
+                profileList = probed
+                val activeKey = ProtonConfigImportPolicy.identityKey(activeConfig)
+                val updatedActive = probed.firstOrNull { ProtonConfigImportPolicy.identityKey(it) == activeKey } ?: activeConfig
+                activeConfig = updatedActive
+                // Ping results must survive closing the dialog, otherwise every profile shows "—"
+                // again the next time it is opened and "select fastest" has nothing to sort by.
+                persistState(updatedActive, probed)
+                val okCount = probed.count { it.lastPingMs > 0 }
+                val summary = probed.joinToString(", ") { p ->
+                    val ms = p.lastPingMs.takeIf { it > 0 }?.toString() ?: "timeout"
+                    "${p.displayName}=${ms}ms"
+                }
+                LogRepository.i("[WgPing] probed ${probed.size} profile(s), $okCount reachable: $summary")
+            } finally {
+                isProbingPing = false
             }
-            profileList = probed
-            val activeKey = ProtonConfigImportPolicy.identityKey(activeConfig)
-            val updatedActive = probed.firstOrNull { ProtonConfigImportPolicy.identityKey(it) == activeKey }
-            if (updatedActive != null) activeConfig = updatedActive
-            isProbingPing = false
         }
     }
 
@@ -778,6 +792,16 @@ fun CustomWireGuardDialog(
                                                     }
                                                 }
                                                 Spacer(modifier = Modifier.width(8.dp))
+                                                // Proton names usually carry the country ("US-FREE#2",
+                                                // "NL-1", "ProtonVPN Netherlands"). Show the flag next to
+                                                // the name; hide it when nothing can be resolved.
+                                                val flagCode = remember(profile.name, profile.endpoint) {
+                                                    CountryNames.codeFromText(profile.displayName)
+                                                }
+                                                if (flagCode != null) {
+                                                    CountryFlag(countryCode = flagCode, size = 16.dp)
+                                                    Spacer(modifier = Modifier.width(6.dp))
+                                                }
                                                 Column(modifier = Modifier.weight(1f)) {
                                                     Text(
                                                         text = profile.displayName,

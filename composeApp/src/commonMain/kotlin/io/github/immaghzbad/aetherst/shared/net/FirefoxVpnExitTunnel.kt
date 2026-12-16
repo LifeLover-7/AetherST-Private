@@ -159,6 +159,7 @@ class FirefoxVpnExitTunnel(
     @Volatile private var currentEdgeHost: String = "us.m1.fastly-masque.net"
     @Volatile private var currentEdgePort: Int = 2499
     @Volatile private var h1EdgeConnectVerified: Boolean = false
+    @Volatile private var lastSessionRotateAtMs: Long = 0L
     @Volatile private var renewalThread: Thread? = null
     private val passRefresher = SingleFlightProxyPassRefresher()
     private val warmHttp1Pool = WarmHttp1TlsPool(maxWarm = 4, idleTtlMs = 100_000L)
@@ -842,6 +843,20 @@ class FirefoxVpnExitTunnel(
         if (current !== failedSession) {
             return current?.takeIf { it.isAlive() } ?: ensureActiveSession()
         }
+        // Rotating the session closes every multiplexed stream on it. Doing that for each
+        // failed CONNECT (blocked ports, policy refusals, or a burst of slow streams) used
+        // to cascade: one refusal killed all sibling streams with HTTP -1, which triggered
+        // more rotations, continuous TLS re-dials through Layer-1 and DNS/DoH stalls.
+        // Only rotate when the transport is actually gone, and rate-limit rotations.
+        val now = System.currentTimeMillis()
+        val alive = failedSession.isAlive()
+        if (alive && now - lastSessionRotateAtMs < SESSION_ROTATE_COOLDOWN_MS) {
+            return failedSession
+        }
+        if (alive && !isRetryableH2TransportFailure(failedSession)) {
+            return failedSession
+        }
+        lastSessionRotateAtMs = now
         activeH2Session = null
         clearDohKeepAlivePool()
         runCatching { failedSession.close() }
@@ -864,7 +879,7 @@ class FirefoxVpnExitTunnel(
             if (h1 != null) return h1
         }
 
-        val firstAttempt = session.openConnectStream(targetHost, targetPort)
+        val firstAttempt = session.openConnectStream(targetHost, targetPort, timeoutMs = H2_CONNECT_TIMEOUT_MS)
         if (firstAttempt != null) {
             if (session.lastConnectUsedHttp1Fallback) h1EdgeConnectVerified = true
             return firstAttempt
@@ -1762,6 +1777,16 @@ class FirefoxVpnExitTunnel(
                     val streamId = allocatedStreamId
 
                     val status = stream.awaitResponseStatus(timeoutMs)
+                    if (status == -1) {
+                        val detail = stream.resetReason
+                            ?: if (!isAlive()) "session closed while waiting" else "no response within ${timeoutMs}ms"
+                        lastStageFailure = "H2 CONNECT to $authority ($scheme) failed: $detail"
+                        streams.remove(streamId)
+                        if (runningCheck()) {
+                            LogRepository.w("[FirefoxVpn] $lastStageFailure", "FirefoxVpn")
+                        }
+                        break
+                    }
                     if (status in 200..299) {
                         preferredAuthScheme = scheme
                         return stream
@@ -2207,6 +2232,18 @@ class FirefoxVpnExitTunnel(
                         return
                     }
 
+                    // Fastly's MASQUE exit only permits TCP 80/443. Reject anything else
+                    // immediately with "not allowed by ruleset" BEFORE touching the shared
+                    // H2 session: a local reject must never dial/rotate the transport.
+                    if (targetPort != 80 && targetPort != 443) {
+                        if (blockedTcpPortsLogged.add(targetPort)) {
+                            LogRepository.w("[FirefoxVpn] Blocking unsupported TCP destination port $targetPort locally (Fastly permits 80/443).", "FirefoxVpn")
+                        }
+                        out.write(byteArrayOf(0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
+                        out.flush()
+                        return
+                    }
+
                     val session = ensureActiveSession()
                     if (session == null) {
                         out.write(byteArrayOf(0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
@@ -2215,7 +2252,7 @@ class FirefoxVpnExitTunnel(
                     }
 
                     var stream = openDataConnectStream(session, targetHost, targetPort)
-                    if (stream == null) {
+                    if (stream == null && (!session.isAlive() || isRetryableH2TransportFailure(session))) {
                         // A stale H2 transport can reject every CONNECT while the tunnel still
                         // reports itself active. Rebuild the session once before replying
                         // "connection refused" to the TUN bridge.
@@ -2226,7 +2263,7 @@ class FirefoxVpnExitTunnel(
                     }
                     if (stream == null) {
                         LogRepository.w(
-                            "[FirefoxVpn] SOCKS5 CONNECT $targetHost:$targetPort refused by exit (h1=$h1EdgeConnectVerified): " +
+                            "[FirefoxVpn] SOCKS5 CONNECT $targetHost:$targetPort refused by exit (h1=$h1EdgeConnectVerified, alive=${session.isAlive()}): " +
                                 (session.lastFailureSummary()?.take(180) ?: "no detail"),
                             "FirefoxVpn"
                         )
@@ -2923,6 +2960,8 @@ class FirefoxVpnExitTunnel(
 
         // Mandatory Mozilla VPN User-Agent required by vpn.mozilla.org and Remote Settings
         private const val MOZILLA_VPN_UA = "MozillaVPN/2.35.0 (sys:linux; iap:true)"
+        private const val SESSION_ROTATE_COOLDOWN_MS = 6_000L
+        private const val H2_CONNECT_TIMEOUT_MS = 4_000L
         private const val FIREFOX_DESKTOP_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:149.0) Gecko/20100101 Firefox/149.0"
 

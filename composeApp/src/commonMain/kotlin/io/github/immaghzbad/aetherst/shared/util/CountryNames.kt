@@ -55,4 +55,71 @@ object CountryNames {
         val c = code.trim().uppercase()
         return if (c.isEmpty()) "Auto" else "${display(c)} ($c)"
     }
+
+    /** True when [code] is a known ISO-3166-1 alpha-2 code in our table. */
+    fun isValidCode(code: String): Boolean = map.containsKey(code.trim().uppercase())
+
+    /**
+     * Extra spellings that show up in profile / file names but are not the official
+     * name in [map] ("UK", "USA", "Holland", ...).
+     */
+    private val aliases = mapOf(
+        "USA" to "US", "U.S.A." to "US", "U.S.A" to "US", "UNITED STATES OF AMERICA" to "US",
+        "AMERICA" to "US", "UK" to "GB", "GREAT BRITAIN" to "GB", "ENGLAND" to "GB",
+        "BRITAIN" to "GB", "UAE" to "AE", "EMIRATES" to "AE", "HOLLAND" to "NL",
+        "THE NETHERLANDS" to "NL", "SOUTH KOREA" to "KR", "KOREA" to "KR",
+        "CZECH REPUBLIC" to "CZ", "TURKIYE" to "TR", "TÜRKIYE" to "TR",
+        "RUSSIAN FEDERATION" to "RU", "VIET NAM" to "VN", "SWISS" to "CH"
+    )
+
+    /** Uppercase token -> ISO code lookup (country names + aliases + bare codes). */
+    private val tokenIndex: Map<String, String> by lazy {
+        val entries = HashMap<String, String>()
+        map.forEach { (code, name) -> entries[name.uppercase()] = code }
+        aliases.forEach { (alias, code) -> entries[alias] = code }
+        map.keys.forEach { code -> entries[code] = code }
+        entries
+    }
+
+    /** Country names/aliases ordered longest-first so "Nigeria" wins over "Niger". */
+    private val namePatterns: List<Pair<String, String>> by lazy {
+        val names = HashMap<String, String>()
+        map.forEach { (code, name) -> names[name.uppercase()] = code }
+        aliases.forEach { (alias, code) -> names.putIfAbsent(alias, code) }
+        names.entries.map { it.key to it.value }.sortedByDescending { it.first.length }
+    }
+
+    /**
+     * Best-effort extraction of an ISO country code from free-form text such as a
+     * Proton profile name ("US-FREE#2", "ProtonVPN Netherlands", "NL-1").
+     * Returns null when nothing matches, so callers can simply hide the flag.
+     */
+    fun codeFromText(raw: String): String? {
+        val text = raw.trim().uppercase()
+        if (text.isEmpty()) return null
+        tokenIndex[text]?.let { return it }
+
+        // Token scan: split on anything that is not a letter/digit.
+        // "US-FREE#2" -> ["US", "FREE", "2"], "ProtonVPN NL-3" -> ["PROTONVPN", "NL", "3"].
+        val tokens = text.split(Regex("[^A-Z0-9]+")).filter { it.isNotEmpty() }
+        for (token in tokens) {
+            tokenIndex[token]?.let { return it }
+        }
+
+        // Substring scan with letter boundaries: "ProtonVPN Netherlands 2".
+        for ((name, code) in namePatterns) {
+            var from = 0
+            while (true) {
+                val idx = text.indexOf(name, from)
+                if (idx < 0) break
+                val before = text.getOrNull(idx - 1)
+                val after = text.getOrNull(idx + name.length)
+                val beforeOk = before == null || !before.isLetter()
+                val afterOk = after == null || !after.isLetter()
+                if (beforeOk && afterOk) return code
+                from = idx + 1
+            }
+        }
+        return null
+    }
 }
