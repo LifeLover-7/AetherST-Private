@@ -1,5 +1,7 @@
 package io.github.immaghzbad.aetherst.shared.core
 
+import kotlin.concurrent.withLock
+
 import io.github.immaghzbad.aetherst.shared.data.LogRepository
 import io.github.immaghzbad.aetherst.shared.model.AetherConfig
 import io.github.immaghzbad.aetherst.shared.model.ConnectionMode
@@ -23,7 +25,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Unified Desktop Routing Manager (Sing-box v1.14.7 `.srs` rule_set router).
+ * Unified Desktop Routing Manager (Sing-box v1.14.9 `.srs` rule_set router).
  *
  * Ensures identical routing policy across BOTH `SYSTEM_PROXY` and `TUNNEL` modes regardless
  * of which upstream exit node is selected (Direct Aether, Psiphon, Proton WireGuard,
@@ -77,7 +79,8 @@ object DesktopRoutingManager {
     @Volatile var lastErrorMessage: String? = null
         private set
     private val updateInFlight = AtomicBoolean(false)
-    private val routerLifecycleLock = Any()
+    private val routerLifecycleLock = java.util.concurrent.locks.ReentrantLock()
+    @Volatile private var stopRequested = false
 
     data class RouterOwnership(
         val pid: Long,
@@ -570,13 +573,15 @@ object DesktopRoutingManager {
         upstreamSocksPort: Int,
         physicalInfo: PhysicalInterfaceInfo,
         attemptId: Long = -1L,
-        upstreamSocksHost: String = "127.0.0.1"
+        upstreamSocksHost: String = "127.0.0.1",
+        bypassProcesses: List<String> = emptyList()
     ): Boolean = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-        synchronized(routerLifecycleLock) {
+        routerLifecycleLock.withLock {
+            stopRequested = false
             stopLocked()
             lastErrorMessage = null
             if (!ensureRouterPortsFreeLocked(routerSocksPort, routerHttpPort)) {
-                return@synchronized false
+                return@withLock false
             }
 
             try {
@@ -623,7 +628,8 @@ object DesktopRoutingManager {
                     listenAddress = routerListenAddr,
                     localLanCidrs = physicalInfo.localSubnets,
                     localGateways = physicalInfo.localGateways,
-                    upstreamSocksHost = upstreamSocksHost
+                    upstreamSocksHost = upstreamSocksHost,
+                    bypassProcesses = bypassProcesses
                 )
                 cfgFile.writeText(configJson, Charsets.UTF_8)
 
@@ -640,7 +646,7 @@ object DesktopRoutingManager {
                 if (!started) {
                     lastErrorMessage = PlatformProcess.lastFailureSummary ?: "Failed to launch Unified Sing-box Router"
                     LogRepository.e("[$TAG] $lastErrorMessage", TAG)
-                    return@synchronized false
+                    return@withLock false
                 }
 
                 val launchedPid = proc.processId() ?: -1L
@@ -675,12 +681,18 @@ object DesktopRoutingManager {
                 val isWin = System.getProperty("os.name").orEmpty().lowercase().contains("win")
                 var ready = false
                 while (System.currentTimeMillis() < deadline) {
+                    if (stopRequested) {
+                        lastErrorMessage = "Router start cancelled by stop request"
+                        LogRepository.i("[$TAG] $lastErrorMessage", TAG)
+                        stopLocked()
+                        return@withLock false
+                    }
                     val fErr = fatalLine.get()
                     if (fErr != null) {
                         lastErrorMessage = "Unified Sing-box Router fatal error: $fErr"
                         LogRepository.e("[$TAG] $lastErrorMessage", TAG)
                         stopLocked()
-                        return@synchronized false
+                        return@withLock false
                     }
                     if (!proc.isProcessAlive()) {
                         val code = runCatching { proc.waitFor() }.getOrNull()
@@ -688,7 +700,7 @@ object DesktopRoutingManager {
                             ?: "Unified Sing-box Router exited early (exitCode=$code)"
                         LogRepository.e("[$TAG] $lastErrorMessage", TAG)
                         stopLocked()
-                        return@synchronized false
+                        return@withLock false
                     }
                     val socksOpen = isPortListening("127.0.0.1", routerSocksPort)
                     val httpOpen = routerHttpPort <= 0 || routerHttpPort == routerSocksPort || isPortListening("127.0.0.1", routerHttpPort)
@@ -704,7 +716,7 @@ object DesktopRoutingManager {
                             lastErrorMessage = "Port 127.0.0.1:$routerSocksPort owned by another PID ($intruderPid != router PID $launchedPid)"
                             LogRepository.e("[$TAG] $lastErrorMessage", TAG)
                             stopLocked()
-                            return@synchronized false
+                            return@withLock false
                         }
                         ready = true
                         break
@@ -716,7 +728,7 @@ object DesktopRoutingManager {
                     lastErrorMessage = "Unified Sing-box Router timed out waiting for ports $routerSocksPort/$routerHttpPort"
                     LogRepository.e("[$TAG] $lastErrorMessage", TAG)
                     stopLocked()
-                    return@synchronized false
+                    return@withLock false
                 }
 
                 // Confirm router survived immediate bind without delayed FATAL exit
@@ -726,7 +738,7 @@ object DesktopRoutingManager {
                     lastErrorMessage = postErr ?: "Unified Sing-box Router died immediately after binding ports"
                     LogRepository.e("[$TAG] $lastErrorMessage", TAG)
                     stopLocked()
-                    return@synchronized false
+                    return@withLock false
                 }
 
                 if (config.shareHotspot) {
@@ -748,8 +760,31 @@ object DesktopRoutingManager {
     }
 
     fun stop() {
-        synchronized(routerLifecycleLock) {
-            stopLocked()
+        stopRequested = true
+        if (routerLifecycleLock.tryLock(250, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+            try {
+                stopLocked()
+            } finally {
+                routerLifecycleLock.unlock()
+            }
+            return
+        }
+        // start() still owns the lifecycle lock (e.g. blocked waiting for the router to bind).
+        // Kill what it launched so its wait loop aborts instead of stalling disconnect.
+        LogRepository.w("[$TAG] Router stop requested while start is in progress; forcing termination", TAG)
+        runCatching { routerProcess?.destroy() }
+        runCatching {
+            val pid = activeRouterPid
+            if (pid > 0L) ProcessHandle.of(pid).ifPresent { it.destroyForcibly() }
+        }
+        if (routerLifecycleLock.tryLock(1_500, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+            try {
+                stopLocked()
+            } finally {
+                routerLifecycleLock.unlock()
+            }
+        } else {
+            LogRepository.w("[$TAG] Router start did not release lifecycle lock within 1.5s", TAG)
         }
     }
 
@@ -939,11 +974,31 @@ object DesktopRoutingManager {
         listenAddress: String = "127.0.0.1",
         localLanCidrs: List<String> = emptyList(),
         localGateways: List<String> = emptyList(),
-        upstreamSocksHost: String = "127.0.0.1"
+        upstreamSocksHost: String = "127.0.0.1",
+        bypassProcesses: List<String> = emptyList()
     ): String {
         val blockRules = userRules.filter { it.mode == RoutingMode.BLOCK }
         val tunnelRules = userRules.filter { it.mode == RoutingMode.TUNNEL }
         val directRules = userRules.filter { it.mode == RoutingMode.DIRECT }
+
+        // Split-tunnel bypass for Windows applications (e.g. Eitaa.exe). Traffic from these
+        // processes still enters the TUN device (so the default route is never bypassed and the
+        // kill switch stays intact) but is routed straight out of the physical NIC via direct-wan.
+        // This replaces the old per-app firewall interface blocks, which Windows surfaced to the
+        // app as WSAEACCES ("forbidden by its access permissions") and which broke DNS in Electron
+        // apps instead of rerouting them around the TUN adapter.
+        val bypassProcessNames = bypassProcesses
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && it.endsWith(".exe", ignoreCase = true) }
+            .map { it.substringAfterLast('\\').substringAfterLast('/') }
+            .distinctBy { it.lowercase(Locale.ROOT) }
+            .take(512)
+        // sing-box matches process_name/process_path case-sensitively (plain map lookup) against
+        // the full image path reported by Windows. A single case-insensitive regex keeps "Eitaa.exe"
+        // matching regardless of on-disk casing without emitting every casing permutation.
+        val bypassProcessRegex = bypassProcessNames.takeIf { it.isNotEmpty() }?.let { names ->
+            "(?i)(^|[\\\\/])(" + names.joinToString("|") { Regex.escape(it) } + ")$"
+        }
 
         val inbounds = buildJsonArray {
             add(buildJsonObject {
@@ -1043,6 +1098,12 @@ object DesktopRoutingManager {
             add(buildJsonObject {
                 put("type", "direct")
                 put("tag", "direct-lan")
+                // Without an explicit bind the OS would send LAN/private destinations back into
+                // the TUN default route, where the core's own TUN-bypass firewall rule rejects
+                // them with WSAEACCES (seen as "forbidden by its access permissions").
+                if (!bindInterface.isNullOrBlank()) {
+                    put("bind_interface", bindInterface)
+                }
             })
         }
 
@@ -1064,6 +1125,14 @@ object DesktopRoutingManager {
                 add(buildJsonObject {
                     spec.forEach { (k, v) -> put(k, v) }
                     put("action", "reject")
+                })
+            }
+            if (bypassProcessRegex != null) {
+                // Place before QUIC/UDP rejects so bypassed apps keep full direct-connection
+                // behaviour (HTTP/3, UDP) exactly as if the VPN were not running.
+                add(buildJsonObject {
+                    put("process_path_regex", buildJsonArray { add(JsonPrimitive(bypassProcessRegex)) })
+                    put("outbound", "direct-wan")
                 })
             }
             if (rejectQuicUdp443) {

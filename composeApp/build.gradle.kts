@@ -349,14 +349,14 @@ val prepareHevWindowsRuntime = tasks.register("prepareHevWindowsRuntime") {
 val prepareSingBoxWindows = tasks.register("prepareSingBoxWindows") {
     notCompatibleWithConfigurationCache("Downloads and verifies the pinned Sing-box Windows x64 runtime")
     group = "build setup"
-    description = "Download and verify official Sing-box 1.14.7 Windows amd64 executable"
+    description = "Download and verify official Sing-box 1.14.9 Windows amd64 executable"
     val binDir = project.file("src/desktopMain/resources/bin")
     val targetExe = File(binDir, "sing-box.exe")
     val markerFile = File(binDir, "sing-box.version")
     val upxMarkerFile = layout.buildDirectory.file("sing-box-upx.version").get().asFile
-    val version = "1.14.7"
-    val archiveSha256 = "61b1041bf371c8c275fca15987419110a1a4f4fae3221d89b40c6b4b84cb9924"
-    val exeSha256 = "314ef85ceff7a847c8c44d99cbfabfb906b1c00e227655ad38b1dbbb2aa563a3"
+    val version = "1.14.9"
+    val archiveSha256 = "51fe912f6b357aca1863a747e9e521603c922fdc1557eecbef5f1271186c76f1"
+    val exeSha256 = "3b05bed4dcbfcaf2cea3de786486d8bcc0354582b104a31db67c3a7c27ff9b2c"
     val archiveFile = layout.buildDirectory.file("sing-box-" + version + "-windows-amd64.zip").get().asFile
     val downloadTemp = File(archiveFile.parentFile, archiveFile.name + ".download")
     val tempExe = File(binDir, "sing-box.exe.tmp")
@@ -857,6 +857,25 @@ tasks.withType<org.jetbrains.compose.desktop.application.tasks.AbstractJPackageT
                 .forEach { it.delete() }
         }
     }
+}
+
+// jlink defaults to an uncompressed runtime image (the bundled JRE is the largest remaining
+// chunk of the installer once the native cores are UPX-packed). Enable ZIP compression for
+// the runtime image; the Compose plugin keeps the property internal, so set it reflectively.
+tasks.matching { it.name == "createRuntimeImage" }.configureEach {
+    // jlink defaults to an uncompressed runtime image (the bundled JRE is the largest remaining
+    // chunk of the installer once the native cores are UPX-packed). Enable ZIP compression for
+    // the runtime image; the Compose plugin keeps the property internal, so set it reflectively.
+    runCatching {
+        val prop = javaClass.getMethod("getCompressionLevel\$compose").invoke(this) ?: return@runCatching
+        val zip = Class.forName("org.jetbrains.compose.desktop.application.internal.RuntimeCompressionLevel")
+            .enumConstants.firstOrNull { (it as? Enum<*>)?.name == "ZIP" } ?: return@runCatching
+        val setter = prop.javaClass.methods.firstOrNull {
+            it.name == "set" && it.parameterCount == 1 &&
+                !org.gradle.api.provider.Provider::class.java.isAssignableFrom(it.parameterTypes[0])
+        }
+        setter?.invoke(prop, zip)
+    }.onFailure { println("JLink ZIP compression unavailable: ${it.message}") }
 }
 
 tasks.matching { it.name == "desktopTest" || it.name == "desktopTestProcessResources" }.configureEach {

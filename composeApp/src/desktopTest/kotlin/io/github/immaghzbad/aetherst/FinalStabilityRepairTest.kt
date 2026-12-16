@@ -557,6 +557,37 @@ class FinalStabilityRepairTest {
     }
 
     @Test
+    fun bypassedAppsAreRoutedDirectByProcessRuleInsteadOfFirewallBlock() {
+        val tempDir = Files.createTempDirectory("router-bypass-app-test").toFile()
+        try {
+            val srsDir = File(tempDir, "srs").apply { mkdirs() }
+            val dummySrs = File(srsDir, "geoip-ir.srs").apply { writeBytes(byteArrayOf(1, 2, 3, 4)) }
+            val bundle = DesktopRoutingManager.SrsBundlePaths(dummySrs, dummySrs, dummySrs)
+
+            val json = DesktopRoutingManager.buildRouterConfig(
+                routerSocksPort = 2028,
+                routerHttpPort = 2021,
+                upstreamSocksPort = 10810,
+                srsBundle = bundle,
+                bypassIran = true,
+                userRules = emptyList<RoutingRule>(),
+                rejectQuicUdp443 = true,
+                bypassProcesses = listOf("Eitaa.exe", "C:\\Program Files\\Telegram\\Telegram.exe", "not-an-exe")
+            )
+            assertTrue("Bypassed app must produce a process rule", json.contains("process_path_regex"))
+            assertTrue("Bypassed app rule must be case-insensitive", json.contains("(?i)"))
+            assertTrue("Bypassed app rule must target Eitaa.exe", json.contains("QEitaa.exe"))
+            assertTrue("Only .exe entries should be emitted", !json.contains("not-an-exe"))
+            // Must be evaluated before QUIC/UDP rejects so the app behaves as if the VPN is off.
+            val bypassIdx = json.indexOf("process_path_regex")
+            val quicIdx = json.indexOf("\"protocol\":\"quic\"")
+            assertTrue("Bypass rule must precede QUIC reject rule", bypassIdx in 0 until quicIdx)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun socks5RemoteDnsClientSendsDomainNameType3InsteadOfLocalDns() {
         val httpServer = java.net.ServerSocket(0, 4, java.net.InetAddress.getByName("127.0.0.1"))
         val httpPort = httpServer.localPort
@@ -719,22 +750,21 @@ class FinalStabilityRepairTest {
         assertFalse(Layer1StartupPolicy.shouldAbortOpenSocksWithoutEgress(9_000L, consecutiveEgressFailures = 4, isNestedHop = true))
         assertTrue(Layer1StartupPolicy.shouldAbortOpenSocksWithoutEgress(12_000L, consecutiveEgressFailures = 4, isNestedHop = true))
 
-        // A core that already validated the tunnel end-to-end gets extra probe retries
-        // before the attempt is torn down, so a probe-side false negative (blocked port 80,
-        // intercepted DNS) cannot abort a healthy WireGuard session.
+        // A core that already validated the tunnel end-to-end is torn down quickly when
+        // even the cheap SOCKS5 CONNECT probe fails: waiting 15s only delays the retry.
         assertFalse(
             Layer1StartupPolicy.shouldAbortOpenSocksWithoutEgress(
-                8_000L, consecutiveEgressFailures = 4, isNestedHop = false, coreValidatedDataPlane = true
+                1_500L, consecutiveEgressFailures = 3, isNestedHop = false, coreValidatedDataPlane = true
             )
         )
         assertFalse(
             Layer1StartupPolicy.shouldAbortOpenSocksWithoutEgress(
-                12_000L, consecutiveEgressFailures = 5, isNestedHop = false, coreValidatedDataPlane = true
+                4_000L, consecutiveEgressFailures = 2, isNestedHop = false, coreValidatedDataPlane = true
             )
         )
         assertTrue(
             Layer1StartupPolicy.shouldAbortOpenSocksWithoutEgress(
-                12_000L, consecutiveEgressFailures = 6, isNestedHop = false, coreValidatedDataPlane = true
+                4_000L, consecutiveEgressFailures = 3, isNestedHop = false, coreValidatedDataPlane = true
             )
         )
     }

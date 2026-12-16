@@ -70,12 +70,12 @@ class DesktopShutdownCoordinator {
         val startedMs = System.currentTimeMillis()
         try {
             withContext(Dispatchers.IO) {
-                val cancelOk = withTimeoutOrNull(3_000L) {
+                val cancelOk = withTimeoutOrNull(1_200L) {
                     runCatching { cancelActiveConnection() }.isSuccess
                 } ?: false
                 if (!cancelOk) {
                     allOk = false
-                    LogRepository.w("[Shutdown] Active connection cancellation exceeded 3000ms budget", "Shutdown")
+                    LogRepository.w("[Shutdown] Active connection cancellation exceeded 1200ms budget", "Shutdown")
                 }
 
                 val enginesOk = withTimeoutOrNull(4_000L) {

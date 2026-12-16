@@ -364,7 +364,7 @@ object StringsFa : AppStrings {
     override val ABOUT_ARCH_SOCKS = "پل SocksTunBridge"
     override val ABOUT_ARCH_SOCKS_DESC = "موتور جایگزین TUN-to-SOCKS با Kotlin؛ وقتی مسیریابی اپ/دامنه، ثبت مصرف هر برنامه یا کنترل‌های مخصوص Bridge لازم باشه فعال می‌شه."
     override val ABOUT_ARCH_PSIPHON = "زنجیره سایفون"
-    override val ABOUT_ARCH_SINGBOX = "Sing-box 1.14.7"
+    override val ABOUT_ARCH_SINGBOX = "Sing-box 1.14.9"
     override val ABOUT_ARCH_SINGBOX_DESC = "موتور خروجی جداگانه برای بعضی پروفایل‌های Layer-2 مثل WireGuard و SOCKS؛ هسته اصلی Aether نیست و در همه اتصال‌ها فعال نمی‌شه."
     override val ABOUT_ARCH_TOR = "Tor یکپارچه (Arti)"
     override val ABOUT_ARCH_TOR_DESC = "Tor با Arti داخل هسته Aether پیاده‌سازی شده و فایل اجرایی جداگانه tor.exe نداره. هسته بالادستی سه حالت داره؛ در AetherST فعلاً حالت Tor به‌عنوان لایه دوم داخل تونل در دسترسه."

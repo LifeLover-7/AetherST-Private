@@ -1326,7 +1326,13 @@ class FirefoxVpnExitTunnel(
                 try {
                     while (!closed.get()) {
                         val b0 = input.read()
-                        if (b0 < 0) break
+                        if (b0 < 0) {
+                            if (runningCheck()) {
+                                lastStageFailure = "H2 connection closed by edge (EOF)"
+                                LogRepository.w("[FirefoxVpn] Edge $edgeHost:$edgePort closed the H2 connection (EOF)", "FirefoxVpn")
+                            }
+                            break
+                        }
                         val b1 = input.readUnsignedByte()
                         val b2 = input.readUnsignedByte()
                         val length = ((b0 and 0xFF) shl 16) or (b1 shl 8) or b2
@@ -1501,8 +1507,10 @@ class FirefoxVpnExitTunnel(
                         }
                     }
                 } catch (e: Exception) {
-                    if (!closed.get() && runningCheck() && lastStageFailure.isNullOrBlank()) {
-                        lastStageFailure = "H2 reader terminated (${e.javaClass.simpleName}: ${e.message})"
+                    if (!closed.get() && runningCheck()) {
+                        val reason = "H2 reader terminated (${e.javaClass.simpleName}: ${e.message})"
+                        if (lastStageFailure.isNullOrBlank()) lastStageFailure = reason
+                        LogRepository.w("[FirefoxVpn] Edge $edgeHost:$edgePort $reason", "FirefoxVpn")
                     }
                 } finally {
                     close()
@@ -2206,8 +2214,22 @@ class FirefoxVpnExitTunnel(
                         return
                     }
 
-                    val stream = openDataConnectStream(session, targetHost, targetPort)
+                    var stream = openDataConnectStream(session, targetHost, targetPort)
                     if (stream == null) {
+                        // A stale H2 transport can reject every CONNECT while the tunnel still
+                        // reports itself active. Rebuild the session once before replying
+                        // "connection refused" to the TUN bridge.
+                        val fresh = refreshFailedH2Session(session)
+                        if (fresh != null && fresh !== session) {
+                            stream = openDataConnectStream(fresh, targetHost, targetPort)
+                        }
+                    }
+                    if (stream == null) {
+                        LogRepository.w(
+                            "[FirefoxVpn] SOCKS5 CONNECT $targetHost:$targetPort refused by exit (h1=$h1EdgeConnectVerified): " +
+                                (session.lastFailureSummary()?.take(180) ?: "no detail"),
+                            "FirefoxVpn"
+                        )
                         out.write(byteArrayOf(0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
                         out.flush()
                         return

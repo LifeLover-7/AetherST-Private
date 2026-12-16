@@ -578,9 +578,13 @@ object TunHelper {
         |  try {
         |    ${'$'}fw = New-Object -ComObject HNetCfg.FwPolicy2
         |    if (Test-Path ${'$'}fwManifest) {
+        |      # Deleting by name through COM re-enumerates every rule in the store (seconds per
+        |      # rule on machines with many rules); netsh removes them natively in milliseconds.
         |      ${'$'}prevRules = Get-Content ${'$'}fwManifest -ErrorAction SilentlyContinue
         |      foreach (${'$'}rn in ${'$'}prevRules) {
-        |        if (${'$'}rn) { try { ${'$'}fw.Rules.Remove(${'$'}rn.Trim()) } catch {} }
+        |        if (${'$'}rn) {
+        |          try { & netsh advfirewall firewall delete rule name="${'$'}(${'$'}rn.Trim())" 2>&1 | Out-Null } catch {}
+        |        }
         |      }
         |    } else {
         |      ${'$'}staleNames = @()
@@ -594,7 +598,6 @@ object TunHelper {
         |    try { ${'$'}fw.Rules.Remove('AetherST_Block_IPv6') } catch {}
         |    ${'$'}addedRules = New-Object 'System.Collections.Generic.List[string]'
         |    function Add-FastTunFwRule([string]${'$'}name, [string]${'$'}exePath = ${'$'}null, [string]${'$'}iface = ${'$'}null, [string]${'$'}remote = ${'$'}null) {
-        |      try { ${'$'}fw.Rules.Remove(${'$'}name) } catch {}
         |      ${'$'}r = New-Object -ComObject HNetCfg.FWRule
         |      ${'$'}r.Name = ${'$'}name
         |      ${'$'}r.Direction = 2
@@ -628,12 +631,14 @@ object TunHelper {
         |      }
         |    }
         |    if (${'$'}params.tunnelAllApps) {
+        |      # Desktop per-app bypass is resolved by the local router: blocking a program on the TUN
+        |      # interface only made its connections fail (WSAEACCES) and also broke DNS for Electron apps,
+        |      # so bypassed programs keep using the tunnel path where the Iran-direct rules apply.
         |      ${'$'}bypassCount = 0
         |      foreach (${'$'}exe in ${'$'}params.bypassExes) {
         |        if (${'$'}exe -and (Test-Path ${'$'}exe)) {
-        |          ${'$'}hash = [Math]::Abs(${'$'}exe.GetHashCode())
-        |          try { Add-FastTunFwRule "AetherST_Split_Bypass_${'$'}hash" ${'$'}exe ${'$'}tunAlias ${'$'}null; ${'$'}bypassCount++ } catch {}
-        |          L "Firewall BYPASS rule for: ${'$'}exe"
+        |          ${'$'}bypassCount++
+        |          L "Router bypass candidate: ${'$'}exe"
         |        }
         |      }
         |      L "Split tunneling mode=ALL_EXCEPT_BYPASSED bypassed=${'$'}bypassCount"
@@ -656,8 +661,7 @@ object TunHelper {
         |      ${'$'}bypassCount = 0
         |      foreach (${'$'}exe in ${'$'}candidates) {
         |        if (${'$'}exe -and -not ${'$'}keepTun.ContainsKey(${'$'}exe.ToLowerInvariant()) -and (Test-Path ${'$'}exe)) {
-        |          ${'$'}hash = [Math]::Abs(${'$'}exe.GetHashCode())
-        |          try { Add-FastTunFwRule "AetherST_Split_Bypass_${'$'}hash" ${'$'}exe ${'$'}tunAlias ${'$'}null; ${'$'}bypassCount++ } catch {}
+        |          ${'$'}bypassCount++
         |        }
         |      }
         |      L "Split tunneling mode=ONLY_SELECTED tunneled=${'$'}((@(${'$'}params.tunneledExes)).Count) bypassed=${'$'}bypassCount"
@@ -693,10 +697,8 @@ object TunHelper {
         |    ${'$'}bypassCount = 0
         |    foreach (${'$'}exe in ${'$'}params.bypassExes) {
         |      if (${'$'}exe -and (Test-Path ${'$'}exe)) {
-        |        ${'$'}hash = [Math]::Abs(${'$'}exe.GetHashCode())
-        |        New-NetFirewallRule -DisplayName "AetherST_Split_Bypass_${'$'}hash" -Direction Outbound -Profile Any -Program ${'$'}exe -InterfaceAlias ${'$'}tunAlias -Action Block -ErrorAction SilentlyContinue | Out-Null
         |        ${'$'}bypassCount++
-        |        L "Firewall BYPASS rule for: ${'$'}exe"
+        |        L "Router bypass candidate: ${'$'}exe"
         |      }
         |    }
         |    L "Split tunneling mode=ALL_EXCEPT_BYPASSED bypassed=${'$'}bypassCount"
@@ -719,8 +721,6 @@ object TunHelper {
         |    ${'$'}bypassCount = 0
         |    foreach (${'$'}exe in ${'$'}candidates) {
         |      if (${'$'}exe -and -not ${'$'}keepTun.ContainsKey(${'$'}exe.ToLowerInvariant()) -and (Test-Path ${'$'}exe)) {
-        |        ${'$'}hash = [Math]::Abs(${'$'}exe.GetHashCode())
-        |        New-NetFirewallRule -DisplayName "AetherST_Split_Bypass_${'$'}hash" -Direction Outbound -Profile Any -Program ${'$'}exe -InterfaceAlias ${'$'}tunAlias -Action Block -ErrorAction SilentlyContinue | Out-Null
         |        ${'$'}bypassCount++
         |      }
         |    }
@@ -797,7 +797,8 @@ object TunHelper {
         |      }
         |    } catch {}
         |  }
-        |  if (${'$'}i % 20 -eq 19) {
+        |  if (${'$'}i -eq 120) {
+        |    # Last-resort fallback only: Get-NetAdapter is a slow CIM query (~1-2s).
         |    ${'$'}adp = Get-NetAdapter -Name ${'$'}params.tunName -ErrorAction SilentlyContinue | Select-Object -First 1
         |    if (${'$'}adp) { ${'$'}ifIndex = [string]${'$'}adp.ifIndex; break }
         |  }

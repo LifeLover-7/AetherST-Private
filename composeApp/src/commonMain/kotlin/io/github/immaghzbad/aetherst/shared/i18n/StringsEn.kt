@@ -364,7 +364,7 @@ object StringsEn : AppStrings {
     override val ABOUT_ARCH_SOCKS = "SocksTunBridge"
     override val ABOUT_ARCH_SOCKS_DESC = "Kotlin TUN-to-SOCKS fallback engine. It is used when app/domain routing, per-app flow accounting, or bridge-only controls require it."
     override val ABOUT_ARCH_PSIPHON = "Psiphon Chain"
-    override val ABOUT_ARCH_SINGBOX = "Sing-box 1.14.7"
+    override val ABOUT_ARCH_SINGBOX = "Sing-box 1.14.9"
     override val ABOUT_ARCH_SINGBOX_DESC = "A separate outbound engine used for selected Layer-2 WireGuard/SOCKS exit profiles. It is not the main Aether transport core and is not active in every connection."
     override val ABOUT_ARCH_TOR = "Integrated Tor (Arti)"
     override val ABOUT_ARCH_TOR_DESC = "Tor is integrated into Aether core (Arti), not shipped as a separate tor.exe. The upstream core supports three modes; AetherST currently exposes Tor as an in-tunnel chain provider."

@@ -30,7 +30,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 internal fun isSupportedWireGuardSingBoxVersion(version: String): Boolean =
-    version.trim() == "1.14.4" || version.trim() == "1.14.7"
+    version.trim() == "1.14.4" || version.trim() == "1.14.7" || version.trim() == "1.14.9"
 
 /**
  * Multi-Engine Layer-2 WireGuard Exit Tunnel Manager (ProtonVPN / Custom WireGuard over Layer-1 Aether).
@@ -52,7 +52,9 @@ internal fun isSupportedWireGuardSingBoxVersion(version: String): Boolean =
  *       Runs a second isolated `libaether.so` instance in `proton_wg/` using `src\upstream.rs`.
  *     - Method 3 (Optional explicit fallback only when `allowDirectWarpFallback = true`): NEVER runs silently in chained mode.
  *  3. Real UDP Auto-Select Probing (`probeProfilesFast`):
- *     - Probes UDP WireGuard endpoints via Layer-1 SOCKS5 UDP relay or UDP handshake packets (never TCP connect, and never recording timeouts as valid pings).
+ *     - Sends a spec-compliant WireGuard Type-1 handshake initiation (Noise_IKpsk2) and
+ *       measures the Type-2 response RTT, via Layer-1 SOCKS5 UDP ASSOCIATE when connected
+ *       or directly otherwise. Timeouts are never recorded as valid pings.
  */
 class WireGuardExitTunnel(
     private val config: CustomWireGuardConfig,
@@ -672,7 +674,7 @@ class WireGuardExitTunnel(
             val rawSingBoxBin = binaryPath?.takeIf { File(it).exists() } ?: findSingBoxBinary()
             val singBoxBin = rawSingBoxBin?.takeIf { isSupportedSingBoxRuntime(it) }
             if (rawSingBoxBin != null && singBoxBin == null) {
-                LogRepository.w("[WgExit] sing-box binary is missing, unexecutable, or not a supported pinned runtime (1.14.4/1.14.7); disabling Sing-box methods and retaining native Aether fallback", "WgExit")
+                LogRepository.w("[WgExit] sing-box binary is missing, unexecutable, or not a supported pinned runtime (1.14.4/1.14.7/1.14.9); disabling Sing-box methods and retaining native Aether fallback", "WgExit")
             }
             val aetherBin = findAetherBinary(rawSingBoxBin, workDir)
 
@@ -1863,7 +1865,7 @@ ${spec.dnsServersJson}
             val output = process.inputStream.bufferedReader().use { it.readText() }.trim()
             val version = Regex("""(?i)sing-box\s+version\s+([0-9]+\.[0-9]+\.[0-9]+)""")
                 .find(output)?.groupValues?.getOrNull(1)
-            LogRepository.i("[WgExit] Runtime sing-box version=${version ?: "unrecognized"}; required=1.14.4 or 1.14.7; path=$path", "WgExit")
+            LogRepository.i("[WgExit] Runtime sing-box version=${version ?: "unrecognized"}; required=1.14.4/1.14.7/1.14.9; path=$path", "WgExit")
             val valid = process.exitValue() == 0 && isSupportedWireGuardSingBoxVersion(version.orEmpty())
             if (valid) singBoxVersionCache[cacheKey] = true
             valid
@@ -2075,7 +2077,20 @@ ${spec.dnsServersJson}
                     }
                     val host = parsed.first
                     val port = parsed.second
-                    val ping = if (activeSocksPort != null) {
+                    // Real Noise_IK handshake (valid mac1 + encrypted static/timestamp);
+                    // the old probe sent random bytes, which every WireGuard server
+                    // silently drops, so ping never produced a number.
+                    val handshake = WireGuardHandshakeProbe.measure(
+                        privateKeyBase64 = cfg.privateKey,
+                        peerPublicKeyBase64 = cfg.publicKey,
+                        host = host,
+                        port = port,
+                        timeoutMs = timeoutMs.coerceAtLeast(800),
+                        socksPort = activeSocksPort
+                    )
+                    val ping = if (handshake > 0) {
+                        handshake
+                    } else if (activeSocksPort != null) {
                         probeWgEndpointOverSocks5Udp("127.0.0.1", activeSocksPort, host, port, timeoutMs)
                     } else {
                         probeWgEndpointDirectUdp(host, port, timeoutMs)

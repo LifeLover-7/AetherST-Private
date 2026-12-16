@@ -77,11 +77,31 @@ object PingRepository {
         try {
             _pingState.value = _pingState.value.copy(isPinging = true, error = null)
             val result = withContext(Dispatchers.IO) {
-                val url = pingUrl.trim().ifEmpty { "https://www.gstatic.com/generate_204" }
+                val primaryUrl = pingUrl.trim().ifEmpty { "https://www.gstatic.com/generate_204" }
+                // IP-literal targets first: they skip the exit's remote DNS resolver entirely, which
+                // is the usual reason a perfectly healthy tunnel (WireGuard exit, Android hotspot,
+                // Firefox MASQUE) reports "no result" for a domain-based ping. The custom/user URL
+                // is still honoured as the preferred HTTP probe target.
+                val candidateUrls = listOf(
+                    "https://1.1.1.1/",
+                    primaryUrl,
+                    "https://cp.cloudflare.com/generate_204",
+                    "https://www.gstatic.com/generate_204"
+                ).distinct()
                 val resolvedHost = socksHost.trim().ifEmpty { "127.0.0.1" }
                 val resolvedPort = if (socksPort in 1..65535) socksPort else 2020
+                val url = candidateUrls.first()
                 val target = parseTarget(url)
-                val (tcpMs, tcpErr) = measureTcpConnect(target.host, target.port, resolvedHost, resolvedPort, useProxy)
+                var tcpMs = -1L
+                var tcpErr: String? = null
+                for (candidate in candidateUrls) {
+                    val t = parseTarget(candidate)
+                    val (ms, err) = measureTcpConnect(t.host, t.port, resolvedHost, resolvedPort, useProxy)
+                    if (ms >= 0) {
+                        tcpMs = ms; tcpErr = null; break
+                    }
+                    if (tcpErr == null) tcpErr = err
+                }
                 if (tcpMs < 0) {
                     evictPooledConnections()
                     return@withContext Triple(-1L, -1L, tcpErr ?: "TCP failed")
@@ -89,7 +109,12 @@ object PingRepository {
                 val (httpMs, httpErr) = measureHttpWarm(url, resolvedHost, resolvedPort, useProxy)
                 if (httpMs < 0) {
                     evictPooledConnections()
-                    return@withContext Triple(-1L, tcpMs, httpErr ?: "HTTPS probe failed")
+                    // A SOCKS5 CONNECT that completed means the proxy chain really carried
+                    // the TCP flow to the destination. Blocked/refused HTTPS targets (common
+                    // in hotspot mode and on exits that only allow 80/443) must not turn a
+                    // healthy tunnel into a "TIMEOUT" ping.
+                    LogRepository.w("HTTPS probe failed (${httpErr ?: "unknown"}); reporting SOCKS5 TCP connect latency ${tcpMs}ms", "Ping")
+                    return@withContext Triple(tcpMs, -1L, null)
                 }
                 // Report proxy TCP-connect latency as the ping metric. The HTTPS request
                 // remains a separate reachability check; TLS/HTTP server time must not be
@@ -159,17 +184,7 @@ object PingRepository {
                         throw java.io.IOException("SOCKS5 no-auth negotiation rejected")
                     }
 
-                    val hostBytes = java.net.IDN.toASCII(host).toByteArray(Charsets.US_ASCII)
-                    require(hostBytes.isNotEmpty() && hostBytes.size <= 255) { "Invalid ping target hostname" }
-                    val request = ByteArray(7 + hostBytes.size)
-                    request[0] = 0x05
-                    request[1] = 0x01
-                    request[2] = 0x00
-                    request[3] = 0x03
-                    request[4] = hostBytes.size.toByte()
-                    System.arraycopy(hostBytes, 0, request, 5, hostBytes.size)
-                    request[5 + hostBytes.size] = ((port ushr 8) and 0xFF).toByte()
-                    request[6 + hostBytes.size] = (port and 0xFF).toByte()
+                    val request = buildSocks5ConnectRequest(host, port)
                     output.write(request)
                     output.flush()
 
@@ -197,6 +212,55 @@ object PingRepository {
         } catch (e: Exception) {
             -1L to classifyPingFailure("TCP", e)
         }
+    }
+
+    /**
+     * Builds a SOCKS5 CONNECT request. IP literals are encoded with ATYP 1/4 so the proxy never
+     * has to perform a DNS lookup for the ping target (WG exits and hotspot upstreams frequently
+     * fail or time out on remote DNS while their TCP data plane is fine).
+     */
+    internal fun buildSocks5ConnectRequest(host: String, port: Int): ByteArray {
+        val trimmed = host.trim().removeSurrounding("[", "]")
+        val v4 = parseIpv4(trimmed)
+        val out = java.io.ByteArrayOutputStream(64)
+        out.write(0x05)
+        out.write(0x01)
+        out.write(0x00)
+        when {
+            v4 != null -> {
+                out.write(0x01)
+                out.write(v4)
+            }
+            trimmed.contains(':') && runCatching { java.net.InetAddress.getByName(trimmed).address.size == 16 }.getOrDefault(false) -> {
+                out.write(0x04)
+                out.write(java.net.InetAddress.getByName(trimmed).address)
+            }
+            else -> {
+                val hostBytes = java.net.IDN.toASCII(trimmed).toByteArray(Charsets.US_ASCII)
+                require(hostBytes.isNotEmpty() && hostBytes.size <= 255) { "Invalid ping target hostname" }
+                out.write(0x03)
+                out.write(hostBytes.size)
+                out.write(hostBytes)
+            }
+        }
+        out.write((port ushr 8) and 0xFF)
+        out.write(port and 0xFF)
+        return out.toByteArray()
+    }
+
+    private fun parseIpv4(host: String): ByteArray? {
+        val parts = host.split('.')
+        if (parts.size != 4) return null
+        val bytes = ByteArray(4)
+        for (i in 0 until 4) {
+            val part = parts[i]
+            if (part.isEmpty() || part.length > 3 || part.any { !it.isDigit() }) return null
+            val value = part.toIntOrNull() ?: return null
+            if (value !in 0..255) return null
+            if (part.length > 1 && part[0] == '0') return null
+            bytes[i] = value.toByte()
+        }
+        return bytes
     }
 
     private fun readExact(input: java.io.InputStream, size: Int): ByteArray {
@@ -233,6 +297,9 @@ object PingRepository {
 
     private fun classifyPingFailure(stage: String, e: Exception): String {
         val msg = e.message.orEmpty().lowercase()
+        Regex("""code=(\d+)""").find(msg)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { code ->
+            return "Exit refused (SOCKS5 rep=$code)"
+        }
         return when {
             e is java.net.SocketTimeoutException || msg.contains("timed out") -> "$stage Timeout"
             msg.contains("connection refused") || msg.contains("econnrefused") -> "Proxy Refused"

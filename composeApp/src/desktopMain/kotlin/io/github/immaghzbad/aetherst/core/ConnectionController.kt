@@ -592,6 +592,7 @@ actual object ConnectionController {
 
             activeUpstreamPort = effectiveUpstreamPort
             val singBoxBin = singBoxPrepareDeferred.await()
+            val precomputedBypass = bypassPrecomputeDeferred?.await()
             val routerStarted = DesktopRoutingManager.start(
                 singBoxPath = singBoxBin,
                 dataDir = workDir,
@@ -600,7 +601,8 @@ actual object ConnectionController {
                 routerHttpPort = configuredUserHttp,
                 upstreamSocksPort = effectiveUpstreamPort,
                 physicalInfo = physicalInfo,
-                attemptId = attemptId
+                attemptId = attemptId,
+                bypassProcesses = precomputedBypass?.toList().orEmpty()
             )
             if (!routerStarted) {
                 throw IllegalStateException(DesktopRoutingManager.lastErrorMessage ?: "Unified Sing-box Router failed to start")
@@ -612,7 +614,6 @@ actual object ConnectionController {
 
             if (effectiveConfig.connectionMode == ConnectionMode.TUNNEL) {
                 _status.value = ConnectionStatus.VALIDATING
-                val precomputedBypass = bypassPrecomputeDeferred?.await()
                 startTunnelMode(effectiveConfig, configuredUserSocks, coreExesForSecurity, precomputedBypass)
                 ensureAttemptActive(attemptId)
                 _status.value = ConnectionStatus.TUN_ACTIVE
@@ -1864,14 +1865,25 @@ actual object ConnectionController {
             socksPort: Int,
             timeoutMs: Long = 1800L
         ): Boolean = withContext(Dispatchers.IO) {
-            // Probe order matters: plain HTTP:80 first (cheapest), then TLS:443 on an
-            // IP literal (no DNS dependency), then TLS by name. Iranian ISPs frequently
-            // intercept/drop port 80 while the tunnel itself is perfectly healthy, and
-            // that single-target probe used to abort a validated WireGuard session.
+            // A completed SOCKS5 CONNECT is the proof we need: the core only answers
+            // 0x00 after the upstream TCP handshake through the tunnel succeeded. The old
+            // probe demanded a full HTTP/TLS response, which failed on this machine for
+            // reasons unrelated to the tunnel (ISP intercepts :80, and the Cloudflare
+            // certificate chain fails PKIX "validity check" validation), turning a healthy
+            // validated WireGuard core into "egress not ready" and burning 15s per attempt.
             val deadline = System.currentTimeMillis() + timeoutMs
+            val connectTargets = listOf("1.1.1.1" to 443, "8.8.8.8" to 443, "1.0.0.1" to 443)
+            for ((host, port) in connectTargets) {
+                val left = (deadline - System.currentTimeMillis()).toInt()
+                if (left < 250) break
+                if (probeSocksConnect(socksHost, socksPort, host, port, left.coerceIn(400, 1200))) {
+                    return@withContext true
+                }
+            }
+            // Fall back to the response-verifying probes only if no TCP connect succeeded.
             val probes = listOf(
-                Triple("cp.cloudflare.com", 80, false),
                 Triple("1.1.1.1", 443, true),
+                Triple("cp.cloudflare.com", 80, false),
                 Triple("cp.cloudflare.com", 443, true)
             )
             for ((host, port, tls) in probes) {
@@ -1885,6 +1897,92 @@ actual object ConnectionController {
             false
         }
 
+        /**
+         * SOCKS5 CONNECT handshake only. Returns true when the proxy replied 0x00, i.e.
+         * the upstream TCP connection to [targetHost]:[targetPort] was established.
+         */
+        /**
+         * Opens a direct (Proxy.NO_PROXY) TLS connection to an IP literal and reports
+         * whether the handshake completed. Certificate validation is intentionally skipped:
+         * this is a data-plane liveness probe, not a trust decision.
+         */
+        private fun probeDirectTlsNoVerify(host: String, port: Int, timeoutMs: Int): Boolean {
+            return runCatching {
+                val ctx = javax.net.ssl.SSLContext.getInstance("TLS")
+                ctx.init(null, arrayOf(object : javax.net.ssl.X509TrustManager {
+                    override fun checkClientTrusted(chain: Array<out java.security.cert.X509Certificate>?, authType: String?) {}
+                    override fun checkServerTrusted(chain: Array<out java.security.cert.X509Certificate>?, authType: String?) {}
+                    override fun getAcceptedIssuers(): Array<java.security.cert.X509Certificate> = emptyArray()
+                }), null)
+                java.net.Socket().use { raw ->
+                    raw.soTimeout = timeoutMs
+                    raw.connect(java.net.InetSocketAddress(host, port), timeoutMs)
+                    val ssl = ctx.socketFactory.createSocket(raw, host, port, true) as javax.net.ssl.SSLSocket
+                    ssl.soTimeout = timeoutMs
+                    ssl.startHandshake()
+                    runCatching { ssl.close() }
+                    true
+                }
+            }.getOrDefault(false)
+        }
+
+        private fun probeSocksConnect(
+            socksHost: String,
+            socksPort: Int,
+            targetHost: String,
+            targetPort: Int,
+            timeoutMs: Int
+        ): Boolean {
+            return runCatching {
+                Socket().use { sock ->
+                    sock.soTimeout = timeoutMs
+                    sock.connect(InetSocketAddress(socksHost, socksPort), timeoutMs.coerceAtMost(1500))
+                    val out = sock.getOutputStream()
+                    val ins = sock.getInputStream()
+                    out.write(byteArrayOf(0x05, 0x01, 0x00))
+                    out.flush()
+                    val greet = ByteArray(2)
+                    var read = 0
+                    while (read < 2) {
+                        val n = ins.read(greet, read, 2 - read)
+                        if (n <= 0) return@runCatching false
+                        read += n
+                    }
+                    if (greet[0] != 0x05.toByte() || greet[1] != 0x00.toByte()) return@runCatching false
+
+                    val ipv4 = parseIpv4Literal(targetHost)
+                    val req = if (ipv4 != null) {
+                        ByteArray(10).also { r ->
+                            r[0] = 0x05; r[1] = 0x01; r[2] = 0x00; r[3] = 0x01
+                            System.arraycopy(ipv4, 0, r, 4, 4)
+                            r[8] = ((targetPort ushr 8) and 0xFF).toByte()
+                            r[9] = (targetPort and 0xFF).toByte()
+                        }
+                    } else {
+                        val hostBytes = targetHost.toByteArray(Charsets.US_ASCII)
+                        ByteArray(7 + hostBytes.size).also { r ->
+                            r[0] = 0x05; r[1] = 0x01; r[2] = 0x00; r[3] = 0x03
+                            r[4] = hostBytes.size.toByte()
+                            System.arraycopy(hostBytes, 0, r, 5, hostBytes.size)
+                            r[5 + hostBytes.size] = ((targetPort ushr 8) and 0xFF).toByte()
+                            r[6 + hostBytes.size] = (targetPort and 0xFF).toByte()
+                        }
+                    }
+                    out.write(req)
+                    out.flush()
+
+                    val hdr = ByteArray(4)
+                    read = 0
+                    while (read < 4) {
+                        val n = ins.read(hdr, read, 4 - read)
+                        if (n <= 0) return@runCatching false
+                        read += n
+                    }
+                    hdr[0] == 0x05.toByte() && hdr[1] == 0x00.toByte()
+                }
+            }.getOrDefault(false)
+        }
+
         private suspend fun verifyEndToEndConnectivity(
             socksHost: String,
             socksPort: Int,
@@ -1893,10 +1991,14 @@ actual object ConnectionController {
             if (!DesktopRoutingManager.isActive() || !probePort(socksHost, socksPort)) {
                 return@withContext false
             }
+            val connectTargets = listOf("1.1.1.1" to 443, "8.8.8.8" to 443)
+            for ((host, port) in connectTargets) {
+                if (probeSocksConnect(socksHost, socksPort, host, port, 1500)) return@withContext true
+            }
             val targets = listOf(
+                Triple("1.1.1.1", 443, true),
                 Triple("cp.cloudflare.com", 80, false),
-                Triple("www.gstatic.com", 80, false),
-                Triple("1.1.1.1", 443, true)
+                Triple("www.gstatic.com", 80, false)
             )
             repeat(2) { probeAttempt ->
                 if (!DesktopRoutingManager.isActive() || !probePort(socksHost, socksPort)) {
@@ -1934,6 +2036,19 @@ actual object ConnectionController {
             )
             val requestTimeoutMs = timeoutMs.toInt().coerceIn(2_400, 3_500)
             var lastFailure = "no HTTP response"
+            // TLS handshake without chain validation first: it still proves the OS is
+            // routing a full TCP+TLS conversation through the TUN, and it is immune to the
+            // local PKIX "validity check" failures this machine sees on Cloudflare chains.
+            val tlsTargets = listOf("1.1.1.1" to 443, "8.8.8.8" to 443)
+            for (attempt in 1..2) {
+                for ((host, port) in tlsTargets) {
+                    if (probeDirectTlsNoVerify(host, port, requestTimeoutMs)) {
+                        LogRepository.i("[Tun] Direct no-proxy TLS probe passed ($host:$port, attempt=$attempt)", "Tun")
+                        return@withContext true
+                    }
+                }
+                delay(300L * attempt)
+            }
             for (attempt in 1..3) {
                 for (target in targets) {
                     val passed = runCatching {
@@ -2293,8 +2408,16 @@ actual object ConnectionController {
                         reconnectJob = null
                         statusJob?.cancel()
                         statusJob = null
-                        connectJob?.cancelAndJoin()
+                        // Never block the shutdown on a connect job that is stuck in a
+                        // blocking call (PowerShell Kill Switch, socket read, Wintun
+                        // helper). cancel() + a short bounded join lets teardown proceed;
+                        // stopping the engines below unblocks the job anyway.
+                        val job = connectJob
                         connectJob = null
+                        job?.cancel()
+                        if (job != null) {
+                            kotlinx.coroutines.withTimeoutOrNull(700L) { job.join() }
+                        }
                     },
                     stopEnginesAndRouting = {
                         stopEnginesAndRoutingInternal()

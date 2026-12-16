@@ -169,7 +169,7 @@ object WireGuardCrypto {
     // X25519 (RFC 7748)
     // ==========================================
     object X25519 {
-        private val P = java.math.BigInteger("7ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd", 16)
+        private val P = java.math.BigInteger("7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffed", 16)
         private val A24 = java.math.BigInteger.valueOf(121665)
 
         fun generatePrivateKey(): ByteArray {
