@@ -165,3 +165,35 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+
+  publish-release:
+    name: Publish GitHub Release (Android)
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download APK artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: AetherST-2.6.0-*
+          merge-multiple: true
+
+      - name: Publish APKs to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          SHA_SHORT="$(echo "${GITHUB_SHA}" | cut -c1-7)"
+          TAG="v2.6.0-${SHA_SHORT}"
+          ls -l dist
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --target "$GITHUB_SHA" \
+              --title "AetherST 2.6.0 (${SHA_SHORT})" \
+              --notes "Automated build of ${GITHUB_REF_NAME} at ${SHA_SHORT}." || true
+            sleep 3
+          fi
+          gh release upload "$TAG" dist/*.apk --clobber || (sleep 10 && gh release upload "$TAG" dist/*.apk --clobber)
+          echo "Release: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
