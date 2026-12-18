@@ -150,6 +150,11 @@ object Layer2ExitResolver {
                             primarySocksHost = "127.0.0.1",
                             primarySocksPort = primarySocksPort,
                             localListenPort = listenPort,
+                            // The winning edge-race session is the one assigned to
+                            // activeH2Session; without this flag its running gate closes as
+                            // soon as the race ends and every CONNECT fails with
+                            // "Cancelled by user" (SOCKS REP=5) on Android/Layer-2.
+                            keepWinningEdgeActiveAfterRace = true,
                             strictCountrySelection = true
                         )
                         val handle = object : Layer2ExitCoordinator.ManagedExitTunnel {

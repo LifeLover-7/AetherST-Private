@@ -26,6 +26,7 @@ import java.nio.file.Files
 import java.security.KeyStore
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLContext
@@ -642,6 +643,45 @@ class FirefoxVpnTest {
             "Expected no FirefoxVpn error/warn logs on cancellation",
             LogRepository.logs.value.none { it.tag == "FirefoxVpn" }
         )
+    }
+
+    @Test
+    fun edgeRaceWinnerWhoseRunningGateClosesIsNotUsable() {
+        val edgeSs = startTlsServer("h2")
+        thread(start = true, isDaemon = true) {
+            runCatching {
+                val sock = edgeSs.accept()
+                closables.add(AutoCloseable { sock.close() })
+                val buf = ByteArray(8192)
+                val ins = sock.getInputStream()
+                while (ins.read(buf) >= 0) { /* drain handshake + H2 preface */ }
+            }
+        }
+        val gateOpen = AtomicBoolean(true)
+        val session = FirefoxVpnExitTunnel.H2ConnectSession(
+            edgeHost = "127.0.0.1",
+            edgePort = edgeSs.localPort,
+            socksHost = "127.0.0.1",
+            socksPort = 0,
+            proxyPassProvider = { "jwt" },
+            runningCheck = { gateOpen.get() },
+            directTcpWithoutSocks = true,
+            edgeTrustManagersOverride = clientTrustManagers
+        )
+        closables.add(AutoCloseable { session.close() })
+
+        val connected = session.connect()
+        assertTrue("Connect failed: ${session.lastFailureSummary()}", connected)
+        assertTrue("Open gate + live transport must be usable", session.canServe())
+
+        // Regression: the edge race ends and closes the winner's running gate while the
+        // TLS socket is still open. This is what stranded Android with SOCKS REP=5 for
+        // every flow because isAlive() alone reported the session as healthy.
+        gateOpen.set(false)
+        assertTrue("Transport must still look alive", session.isAlive())
+        assertFalse("Closed running gate must make the session unusable", session.canServe())
+        assertNull(session.openConnectStream("example.com", 443))
+        assertEquals("Cancelled by user", session.lastFailureSummary())
     }
 
     @Test

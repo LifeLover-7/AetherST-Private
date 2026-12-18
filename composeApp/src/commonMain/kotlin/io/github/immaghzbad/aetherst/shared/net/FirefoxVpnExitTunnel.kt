@@ -544,7 +544,14 @@ class FirefoxVpnExitTunnel(
             }
 
             LogRepository.i("[FirefoxVpn] [9/10] Verifying end-to-end HTTPS data plane via local SOCKS5 127.0.0.1:$localListenPort...", "FirefoxVpn")
-            val exitIp = verifyDataPlaneWithRetry(localListenPort, maxAttempts = 3) ?: preVerifiedExitIp
+            val probedExitIp = verifyDataPlaneWithRetry(localListenPort, maxAttempts = 3)
+            if (probedExitIp == null) {
+                LogRepository.w(
+                    "[FirefoxVpn] [9/10] Local SOCKS5 data-plane probe failed; keeping edge-verified exit IP $preVerifiedExitIp (tunnel may report ACTIVE while CONNECT fails)",
+                    "FirefoxVpn"
+                )
+            }
+            val exitIp = probedExitIp ?: preVerifiedExitIp
             if (exitIp != null) {
                 verifiedExitIp = exitIp
                 LogRepository.i("[FirefoxVpn] [10/10] Firefox VPN tunnel ACTIVE & VERIFIED! Exit IP: $exitIp", "FirefoxVpn")
@@ -667,8 +674,8 @@ class FirefoxVpnExitTunnel(
     fun isHealthy(): Boolean {
         if (!isRunning.get() || !probePort("127.0.0.1", localListenPort)) return false
         val session = activeH2Session
-        if (session != null && session.isAlive()) return true
-        return ensureActiveSession()?.isAlive() == true
+        if (session != null && session.canServe()) return true
+        return ensureActiveSession()?.canServe() == true
     }
 
     /**
@@ -704,7 +711,7 @@ class FirefoxVpnExitTunnel(
     @Synchronized
     private fun ensureActiveSession(): H2ConnectSession? {
         val current = activeH2Session
-        if (current != null && current.isAlive()) return current
+        if (current != null && current.canServe()) return current
         if (!isRunning.get()) return null
 
         // GOAWAY/dead sockets must be detached before dialing. Serialize replacement
@@ -847,13 +854,17 @@ class FirefoxVpnExitTunnel(
         // failed CONNECT (blocked ports, policy refusals, or a burst of slow streams) used
         // to cascade: one refusal killed all sibling streams with HTTP -1, which triggered
         // more rotations, continuous TLS re-dials through Layer-1 and DNS/DoH stalls.
-        // Only rotate when the transport is actually gone, and rate-limit rotations.
+        // Only rotate when the transport is actually gone, when the session's running gate
+        // is closed (alive but unusable), or when the failure is transport-related, and
+        // rate-limit the transport-driven rotations.
         val now = System.currentTimeMillis()
         val alive = failedSession.isAlive()
-        if (alive && now - lastSessionRotateAtMs < SESSION_ROTATE_COOLDOWN_MS) {
+        val usable = failedSession.canServe()
+        val retryable = isRetryableH2TransportFailure(failedSession)
+        if (usable && !retryable) {
             return failedSession
         }
-        if (alive && !isRetryableH2TransportFailure(failedSession)) {
+        if (alive && usable && now - lastSessionRotateAtMs < SESSION_ROTATE_COOLDOWN_MS) {
             return failedSession
         }
         lastSessionRotateAtMs = now
@@ -1174,6 +1185,14 @@ class FirefoxVpnExitTunnel(
 
         fun isAlive(): Boolean =
             !closed.get() && lifecycle.canOpenStreams() && sslSocket?.isClosed == false && sslSocket?.isConnected == true
+
+        /**
+         * A session is only usable when the transport is up AND its running gate is open.
+         * Edge-race winners created with keepWinnerActive=false stay alive but reject every
+         * CONNECT with "Cancelled by user" once the race completes, so treating isAlive()
+         * alone as healthy strands the data plane with SOCKS REP=5 for every flow.
+         */
+        fun canServe(): Boolean = isAlive() && runningCheck()
 
         internal fun removeStream(streamId: Int) {
             streams.remove(streamId)
@@ -2252,7 +2271,7 @@ class FirefoxVpnExitTunnel(
                     }
 
                     var stream = openDataConnectStream(session, targetHost, targetPort)
-                    if (stream == null && (!session.isAlive() || isRetryableH2TransportFailure(session))) {
+                    if (stream == null && (!session.canServe() || isRetryableH2TransportFailure(session))) {
                         // A stale H2 transport can reject every CONNECT while the tunnel still
                         // reports itself active. Rebuild the session once before replying
                         // "connection refused" to the TUN bridge.
