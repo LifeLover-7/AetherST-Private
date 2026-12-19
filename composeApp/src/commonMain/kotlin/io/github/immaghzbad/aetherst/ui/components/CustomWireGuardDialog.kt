@@ -163,7 +163,7 @@ fun CustomWireGuardDialog(
         coroutineScope.launch {
             try {
                 val probed = withContext(Dispatchers.Default) {
-                    WireGuardExitTunnel.probeProfilesFast(profileList, timeoutMs = 2000, preferredSocksPort = preferredSocksPort)
+                    WireGuardExitTunnel.probeProfilesFast(profileList, timeoutMs = 1500, preferredSocksPort = preferredSocksPort)
                 }
                 profileList = probed
                 val activeKey = ProtonConfigImportPolicy.identityKey(activeConfig)
@@ -178,6 +178,7 @@ fun CustomWireGuardDialog(
                     "${p.displayName}=${ms}ms"
                 }
                 LogRepository.i("[WgPing] probed ${probed.size} profile(s), $okCount reachable: $summary")
+                onSuccessToast?.invoke("Ping: $okCount/${probed.size} reachable")
             } finally {
                 isProbingPing = false
             }
@@ -832,6 +833,9 @@ fun CustomWireGuardDialog(
                                                     ping in 1..180 -> Color(0xFF10B981) to "${ping}ms"
                                                     ping in 181..320 -> Color(0xFFF59E0B) to "${ping}ms"
                                                     ping > 320 -> Color(0xFFEF4444) to "${ping}ms"
+                                                    // 0 = probe finished without a handshake reply,
+                                                    // -1 = never probed yet.
+                                                    ping == 0L -> Color(0xFFEF4444) to "timeout"
                                                     else -> Color(0xFF64748B) to "—"
                                                 }
                                                 Box(

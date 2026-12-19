@@ -138,6 +138,27 @@ internal fun edgeRaceSessionIsActive(
     keepWinnerActive: Boolean
 ): Boolean = tunnelRunning && (!raceCancelled || (keepWinnerActive && isWinner))
 
+/**
+ * Battery/CPU: every HTTP/1.1 CONNECT data stream dials its own TLS connection (Fastly
+ * retires H2 on TUN bursts), so creating a fresh SSLContext + TrustManagerFactory +
+ * SecureRandom per stream was one of the heaviest costs of an active session. Reusing one
+ * context per edge also enables TLS session resumption (abbreviated handshakes) for later
+ * streams.
+ */
+private object FirefoxEdgeTlsContexts {
+    private val contexts = ConcurrentHashMap<String, javax.net.ssl.SSLContext>()
+    val random: SecureRandom = SecureRandom()
+
+    fun get(host: String): javax.net.ssl.SSLContext {
+        contexts[host]?.let { return it }
+        if (contexts.size > 32) contexts.clear()
+        val ctx = javax.net.ssl.SSLContext.getInstance("TLS").apply {
+            init(null, createFirefoxEdgeTrustManagers(host), random)
+        }
+        return contexts.putIfAbsent(host, ctx) ?: ctx
+    }
+}
+
 class FirefoxVpnExitTunnel(
     private val token: String = "",
     private val country: String = "",
@@ -162,7 +183,8 @@ class FirefoxVpnExitTunnel(
     @Volatile private var lastSessionRotateAtMs: Long = 0L
     @Volatile private var renewalThread: Thread? = null
     private val passRefresher = SingleFlightProxyPassRefresher()
-    private val warmHttp1Pool = WarmHttp1TlsPool(maxWarm = 4, idleTtlMs = 100_000L)
+    @Volatile private var lastHttp1PrewarmAtMs: Long = 0L
+    private val warmHttp1Pool = WarmHttp1TlsPool(maxWarm = 2, idleTtlMs = 100_000L)
     private val dohCache = DnsQueryCache()
     private val dohPoolLock = Any()
     private val dohKeepAlivePool = ConcurrentHashMap<String, ConcurrentLinkedDeque<PooledDohConn>>()
@@ -747,7 +769,9 @@ class FirefoxVpnExitTunnel(
                 runningCheck = { isRunning.get() },
                 warmHttp1Pool = warmHttp1Pool,
                 onPassRefused = { rejected -> refreshProxyPassOnAuthFailed(rejected) },
-                parallelDialRoutes = if (candidate.host == "127.0.0.1" || candidate.host.equals("localhost", ignoreCase = true)) 1 else 2
+                // Recovery dials use a single route: this path can run repeatedly on an
+                // unstable network and racing two TLS connections each time doubles the cost.
+                parallelDialRoutes = 1
             )
             if (session.connect() && isRunning.get()) {
                 val switched = !candidate.host.equals(currentEdgeHost, ignoreCase = true) || candidate.port != currentEdgePort
@@ -820,8 +844,15 @@ class FirefoxVpnExitTunnel(
 
     private fun prewarmHttp1PoolAsync() {
         val session = activeH2Session ?: return
+        // Do not eagerly dial a spare TLS connection for every single data stream: that
+        // doubled the number of handshakes per connection and kept the radio busy even when
+        // no further connections arrived. Keep at most one warm socket and refill it at most
+        // once every 2 seconds.
+        val now = System.currentTimeMillis()
+        if (now - lastHttp1PrewarmAtMs < 2_000L) return
         val edgeKey = "$currentEdgeHost:$currentEdgePort"
         if (warmHttp1Pool.offerIfNeeded(edgeKey)) {
+            lastHttp1PrewarmAtMs = now
             submitWorker(
                 task = {
                     val sock = if (isRunning.get()) runCatching { session.dialHttp1TlsSocket() }.getOrNull() else null
@@ -1211,7 +1242,7 @@ class FirefoxVpnExitTunnel(
             }
         }
 
-        private fun dialEdgeTcpSocket(timeoutMs: Int): Socket? {
+        private fun dialEdgeTcpSocket(timeoutMs: Int, routes: Int = parallelDialRoutes): Socket? {
             if (!runningCheck()) return null
             val dialOnce: () -> Socket? = {
                 if (!runningCheck()) null
@@ -1223,19 +1254,24 @@ class FirefoxVpnExitTunnel(
                     dialViaSocks5(socksHost, socksPort, edgeHost, edgePort, timeoutMs)
                 }
             }
-            return if (parallelDialRoutes > 1) {
-                raceParallelDials(parallelDialRoutes, dialOnce)
+            return if (routes > 1) {
+                raceParallelDials(routes, dialOnce)
             } else {
                 dialOnce()
             }
         }
 
         internal fun dialHttp1TlsSocket(timeoutMs: Int = 10_000): SSLSocket? {
-            val underlying = dialEdgeTcpSocket(timeoutMs) ?: return null
+            // Battery: a warm socket is only a latency optimisation - never race two
+            // parallel SOCKS dials (and two TLS handshakes) for it.
+            val underlying = dialEdgeTcpSocket(timeoutMs, routes = 1) ?: return null
             underlying.tcpNoDelay = true
             underlying.keepAlive = true
-            val ctx = SSLContext.getInstance("TLS")
-            ctx.init(null, edgeTrustManagersOverride ?: createFirefoxEdgeTrustManagers(edgeHost), SecureRandom())
+            val ctx = if (edgeTrustManagersOverride != null) {
+                SSLContext.getInstance("TLS").apply { init(null, edgeTrustManagersOverride, FirefoxEdgeTlsContexts.random) }
+            } else {
+                FirefoxEdgeTlsContexts.get(edgeHost)
+            }
             val ssl = (ctx.socketFactory.createSocket(underlying, edgeHost, edgePort, true) as SSLSocket).apply {
                 val params = sslParameters
                 runCatching { params.serverNames = listOf(SNIHostName(edgeHost)) }
@@ -1279,9 +1315,11 @@ class FirefoxVpnExitTunnel(
                     return false
                 }
 
-                val sslContext = SSLContext.getInstance("TLS")
-                val trustManagers = edgeTrustManagersOverride ?: createFirefoxEdgeTrustManagers(edgeHost)
-                sslContext.init(null, trustManagers, SecureRandom())
+                val sslContext = if (edgeTrustManagersOverride != null) {
+                    SSLContext.getInstance("TLS").apply { init(null, edgeTrustManagersOverride, FirefoxEdgeTlsContexts.random) }
+                } else {
+                    FirefoxEdgeTlsContexts.get(edgeHost)
+                }
                 val ssl = (sslContext.socketFactory.createSocket(underlying, edgeHost, edgePort, true) as SSLSocket).apply {
                     val params = sslParameters
                     runCatching { params.serverNames = listOf(SNIHostName(edgeHost)) }
@@ -1673,20 +1711,13 @@ class FirefoxVpnExitTunnel(
                                 preferredAuthScheme = scheme
                                 ssl.soTimeout = 0
                                 val streamId = nextDirectStreamId.getAndAdd(2)
-                                val stream = H2Stream(streamId, this, directSocket = ssl, directOut = sOut)
-                                thread(start = true, isDaemon = true, name = "FirefoxVPN-H1Stream-$streamId") {
-                                    val buf = ByteArray(16384)
-                                    try {
-                                        while (!stream.isClosed()) {
-                                            val n = sIn.read(buf)
-                                            if (n < 0) break
-                                            if (n > 0) stream.onData(buf.copyOfRange(0, n))
-                                        }
-                                    } catch (_: Exception) {
-                                    } finally {
-                                        stream.onRemoteClose()
-                                    }
-                                }
+                                val stream = H2Stream(
+                                    streamId,
+                                    this,
+                                    directSocket = ssl,
+                                    directOut = sOut,
+                                    directIn = sIn
+                                )
                                 return stream
                             } else {
                                 if (extractFastlyAuthFailed(respHeaders)) {
@@ -2079,7 +2110,8 @@ class FirefoxVpnExitTunnel(
         val streamId: Int,
         private val session: H2ConnectSession,
         private val directSocket: Socket? = null,
-        private val directOut: OutputStream? = null
+        private val directOut: OutputStream? = null,
+        private val directIn: InputStream? = null
     ) {
         private val statusQueue = LinkedBlockingQueue<Int>(1)
         private val dataQueue = LinkedBlockingQueue<ByteArray>(2048)
@@ -2136,6 +2168,27 @@ class FirefoxVpnExitTunnel(
         }
 
         fun readChunk(timeoutMs: Long = 120_000L): ByteArray? {
+            val inStream = directIn
+            if (inStream != null) {
+                // HTTP/1.1 CONNECT tunnel: read straight from the TLS socket instead of
+                // paying for a dedicated reader thread + queue per connection. This saves
+                // one thread and a queue allocation for every app flow on Android.
+                if (closed.get()) return null
+                return try {
+                    directSocket?.soTimeout = timeoutMs.coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
+                    val buf = ByteArray(16 * 1024)
+                    val n = inStream.read(buf)
+                    if (n <= 0) {
+                        closed.set(true)
+                        null
+                    } else if (n == buf.size) buf else buf.copyOf(n)
+                } catch (_: java.net.SocketTimeoutException) {
+                    null
+                } catch (_: Exception) {
+                    closed.set(true)
+                    null
+                }
+            }
             if (closed.get() && dataQueue.isEmpty()) return null
             val chunk = try {
                 dataQueue.poll(timeoutMs, TimeUnit.MILLISECONDS)

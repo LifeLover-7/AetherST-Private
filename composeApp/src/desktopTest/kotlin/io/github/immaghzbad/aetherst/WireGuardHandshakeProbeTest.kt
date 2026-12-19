@@ -2,6 +2,14 @@ package io.github.immaghzbad.aetherst
 
 import io.github.immaghzbad.aetherst.shared.net.WireGuardCrypto
 import io.github.immaghzbad.aetherst.shared.net.WireGuardHandshakeProbe
+import java.io.DataInputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
@@ -79,6 +87,115 @@ class WireGuardHandshakeProbeTest {
             "fefca08be99a99079fe4c9b651012045f1462771f821531a2f846d76237d74cb97f3c5309e057899496d1293" +
             "00000000000000000000000000000000"
         assertEquals(expected, msg.joinToString("") { "%02x".format(it.toInt() and 0xff) })
+    }
+
+    @Test
+    fun measuresRttThroughSocks5UdpAssociate() {
+        val initiator = WireGuardCrypto.generateKeyPair()
+        val responder = WireGuardCrypto.generateKeyPair()
+
+        val server = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        val relay = DatagramSocket(InetSocketAddress("127.0.0.1", 0))
+        val receivedInitiationSize = AtomicInteger(0)
+        try {
+            thread(isDaemon = true) {
+                try {
+                    server.accept().use { ctrl ->
+                        val ins = DataInputStream(ctrl.getInputStream())
+                        val out = ctrl.getOutputStream()
+                        val greeting = ByteArray(3)
+                        ins.readFully(greeting)
+                        out.write(byteArrayOf(0x05, 0x00)); out.flush()
+                        val req = ByteArray(10)
+                        ins.readFully(req)
+                        out.write(
+                            byteArrayOf(
+                                0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1,
+                                ((relay.localPort ushr 8) and 0xFF).toByte(),
+                                (relay.localPort and 0xFF).toByte()
+                            )
+                        )
+                        out.flush()
+                        val buf = ByteArray(512)
+                        val pkt = DatagramPacket(buf, buf.size)
+                        relay.soTimeout = 5_000
+                        relay.receive(pkt)
+                        // 10-byte SOCKS5 UDP header + 148-byte initiation
+                        receivedInitiationSize.set(pkt.length - 10)
+                        val response = ByteArray(10 + 92)
+                        response[3] = 0x01
+                        System.arraycopy(pkt.data, 4, response, 4, 4)
+                        response[8] = pkt.data[8]; response[9] = pkt.data[9]
+                        response[10] = 2 // Type-2 handshake response
+                        relay.send(
+                            DatagramPacket(response, response.size, pkt.address, pkt.port)
+                        )
+                        Thread.sleep(500)
+                    }
+                } catch (_: Exception) {
+                }
+            }
+
+            val rtt = WireGuardHandshakeProbe.measure(
+                privateKeyBase64 = initiator.privateKey,
+                peerPublicKeyBase64 = responder.publicKey,
+                host = "127.0.0.1",
+                port = 51820,
+                timeoutMs = 2_000,
+                socksPort = server.localPort
+            )
+            assertTrue(rtt > 0, "probe must return a positive RTT through SOCKS5 UDP ASSOCIATE, got $rtt")
+            assertEquals(148, receivedInitiationSize.get(), "relay must receive the full WireGuard initiation")
+        } finally {
+            runCatching { server.close() }
+            runCatching { relay.close() }
+        }
+    }
+
+    @Test
+    fun socksProbeReportsTimeoutDetailWhenNothingAnswers() {
+        val initiator = WireGuardCrypto.generateKeyPair()
+        val responder = WireGuardCrypto.generateKeyPair()
+        val server = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        val relay = DatagramSocket(InetSocketAddress("127.0.0.1", 0))
+        try {
+            thread(isDaemon = true) {
+                try {
+                    server.accept().use { ctrl ->
+                        val ins = DataInputStream(ctrl.getInputStream())
+                        val out = ctrl.getOutputStream()
+                        ins.readFully(ByteArray(3))
+                        out.write(byteArrayOf(0x05, 0x00)); out.flush()
+                        ins.readFully(ByteArray(10))
+                        out.write(
+                            byteArrayOf(
+                                0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1,
+                                ((relay.localPort ushr 8) and 0xFF).toByte(),
+                                (relay.localPort and 0xFF).toByte()
+                            )
+                        )
+                        out.flush()
+                        Thread.sleep(2_000)
+                    }
+                } catch (_: Exception) {
+                }
+            }
+
+            val outcome = WireGuardHandshakeProbe.measureOutcome(
+                privateKeyBase64 = initiator.privateKey,
+                peerPublicKeyBase64 = responder.publicKey,
+                host = "127.0.0.1",
+                port = 51820,
+                timeoutMs = 400,
+                socksPort = server.localPort
+            )
+            assertEquals(-1L, outcome.rttMs)
+            assertEquals("socks:${server.localPort}", outcome.path)
+            assertTrue(outcome.detail?.contains("no response") == true, "detail=${outcome.detail}")
+        } finally {
+            runCatching { server.close() }
+            runCatching { relay.close() }
+        }
     }
 
     @Test

@@ -185,10 +185,20 @@ object WireGuardHandshakeProbe {
     }
 
     /**
+     * Result of one probe attempt. [rttMs] is -1 when the peer did not answer and
+     * [detail] carries the reason (used for the on-device ping log).
+     */
+    data class ProbeOutcome(
+        val rttMs: Long,
+        val path: String,
+        val detail: String? = null
+    )
+
+    /**
      * Measures the handshake RTT to [host]:[port].
      *
      * @param socksPort when non-null the datagram is tunnelled through the SOCKS5
-     *        UDP ASSOCIATE relay on 127.0.0.1:[socksPort] (Layer-1), otherwise sent directly.
+     *        UDP ASSOCIATE relay on 127.0.0.1:[socksPort], otherwise sent directly.
      * @return milliseconds, or -1 when the peer did not answer within [timeoutMs].
      */
     fun measure(
@@ -198,22 +208,40 @@ object WireGuardHandshakeProbe {
         port: Int,
         timeoutMs: Int = 1500,
         socksPort: Int? = null
-    ): Long {
-        val privateKey = runCatching { WireGuardCrypto.decodeBase64(privateKeyBase64) }.getOrNull() ?: return -1L
-        val peerKey = runCatching { WireGuardCrypto.decodeBase64(peerPublicKeyBase64) }.getOrNull() ?: return -1L
-        val initiation = buildInitiation(privateKey, peerKey) ?: return -1L
+    ): Long = measureOutcome(privateKeyBase64, peerPublicKeyBase64, host, port, timeoutMs, socksPort).rttMs
 
-        return runCatching {
-            val peerIp = InetAddress.getByName(host).address
+    fun measureOutcome(
+        privateKeyBase64: String,
+        peerPublicKeyBase64: String,
+        host: String,
+        port: Int,
+        timeoutMs: Int = 1500,
+        socksPort: Int? = null
+    ): ProbeOutcome {
+        val path = if (socksPort != null) "socks:$socksPort" else "direct"
+        val privateKey = runCatching { WireGuardCrypto.decodeBase64(privateKeyBase64) }.getOrNull()
+            ?: return ProbeOutcome(-1L, path, "invalid private key")
+        val peerKey = runCatching { WireGuardCrypto.decodeBase64(peerPublicKeyBase64) }.getOrNull()
+            ?: return ProbeOutcome(-1L, path, "invalid peer public key")
+        val initiation = buildInitiation(privateKey, peerKey)
+            ?: return ProbeOutcome(-1L, path, "failed to build handshake initiation")
+        val peerIp = try {
+            InetAddress.getByName(host).address
+        } catch (e: Exception) {
+            return ProbeOutcome(-1L, path, "resolve $host failed: ${e.javaClass.simpleName}")
+        }
+        return try {
             if (socksPort != null) {
                 measureViaSocks(socksPort, peerIp, port, initiation, timeoutMs)
             } else {
                 measureDirect(peerIp, port, initiation, timeoutMs)
             }
-        }.getOrDefault(-1L)
+        } catch (e: Exception) {
+            ProbeOutcome(-1L, path, "${e.javaClass.simpleName}: ${e.message}")
+        }
     }
 
-    private fun measureDirect(peerIp: ByteArray, port: Int, initiation: ByteArray, timeoutMs: Int): Long {
+    private fun measureDirect(peerIp: ByteArray, port: Int, initiation: ByteArray, timeoutMs: Int): ProbeOutcome {
         DatagramSocket().use { ds ->
             // On Android an unprotected UDP socket is captured by the TUN device and its
             // packets are looped back into our own tunnel, so the probe would never reach
@@ -227,11 +255,18 @@ object WireGuardHandshakeProbe {
             val pkt = DatagramPacket(rx, rx.size)
             while (true) {
                 val remainingMs = ((deadlineNs - System.nanoTime()) / 1_000_000L).toInt()
-                if (remainingMs <= 0) return -1L
+                if (remainingMs <= 0) return ProbeOutcome(-1L, "direct", "no response within ${timeoutMs}ms")
                 ds.soTimeout = remainingMs
-                ds.receive(pkt)
+                try {
+                    ds.receive(pkt)
+                } catch (_: java.net.SocketTimeoutException) {
+                    return ProbeOutcome(-1L, "direct", "no response within ${timeoutMs}ms")
+                }
                 if (pkt.length >= 92 && rx[0].toInt() == TYPE_RESPONSE) {
-                    return ((System.nanoTime() - started) / 1_000_000L).coerceAtLeast(1L)
+                    return ProbeOutcome(
+                        ((System.nanoTime() - started) / 1_000_000L).coerceAtLeast(1L),
+                        "direct"
+                    )
                 }
             }
         }
@@ -243,13 +278,15 @@ object WireGuardHandshakeProbe {
         port: Int,
         initiation: ByteArray,
         timeoutMs: Int
-    ): Long {
+    ): ProbeOutcome {
+        val path = "socks:$socksPort"
         var ctrl: Socket? = null
         var udp: DatagramSocket? = null
         try {
             val s = Socket()
             s.soTimeout = timeoutMs
-            s.connect(InetSocketAddress("127.0.0.1", socksPort), minOf(600, timeoutMs))
+            runCatching { Bridge.protectSocket?.invoke(s) }
+            s.connect(InetSocketAddress("127.0.0.1", socksPort), minOf(800, timeoutMs))
             ctrl = s
             val out = s.getOutputStream()
             val ins = s.getInputStream()
@@ -258,10 +295,12 @@ object WireGuardHandshakeProbe {
             var read = 0
             while (read < 2) {
                 val n = ins.read(greet, read, 2 - read)
-                if (n <= 0) return -1L
+                if (n <= 0) return ProbeOutcome(-1L, path, "socks greeting EOF")
                 read += n
             }
-            if (greet[0] != 0x05.toByte() || greet[1] != 0x00.toByte()) return -1L
+            if (greet[0] != 0x05.toByte() || greet[1] != 0x00.toByte()) {
+                return ProbeOutcome(-1L, path, "socks greeting rejected")
+            }
 
             // UDP ASSOCIATE with DST 0.0.0.0:0
             out.write(byteArrayOf(0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0)); out.flush()
@@ -269,10 +308,12 @@ object WireGuardHandshakeProbe {
             read = 0
             while (read < 4) {
                 val n = ins.read(hdr, read, 4 - read)
-                if (n <= 0) return -1L
+                if (n <= 0) return ProbeOutcome(-1L, path, "socks associate EOF")
                 read += n
             }
-            if (hdr[0] != 0x05.toByte() || hdr[1] != 0x00.toByte()) return -1L
+            if (hdr[0] != 0x05.toByte() || hdr[1] != 0x00.toByte()) {
+                return ProbeOutcome(-1L, path, "udp associate refused (rep=${hdr[1].toInt() and 0xFF})")
+            }
             var relayPort: Int
             when (hdr[3].toInt() and 0xFF) {
                 0x01 -> { ins.readNBytes(4); relayPort = readPort(ins) }
@@ -282,11 +323,12 @@ object WireGuardHandshakeProbe {
                     if (len > 0) ins.readNBytes(len)
                     relayPort = readPort(ins)
                 }
-                else -> return -1L
+                else -> return ProbeOutcome(-1L, path, "udp associate bad atyp")
             }
-            if (relayPort <= 0) return -1L
+            if (relayPort <= 0) return ProbeOutcome(-1L, path, "udp associate no relay port")
 
             val ds = DatagramSocket(InetSocketAddress("127.0.0.1", 0))
+            runCatching { Bridge.protectDatagramSocket?.invoke(ds) }
             ds.soTimeout = timeoutMs
             udp = ds
 
@@ -304,14 +346,23 @@ object WireGuardHandshakeProbe {
             val pkt = DatagramPacket(rx, rx.size)
             while (true) {
                 val remainingMs = ((deadlineNs - System.nanoTime()) / 1_000_000L).toInt()
-                if (remainingMs <= 0) return -1L
+                if (remainingMs <= 0) return ProbeOutcome(-1L, path, "no response within ${timeoutMs}ms")
                 ds.soTimeout = remainingMs
-                ds.receive(pkt)
+                try {
+                    ds.receive(pkt)
+                } catch (_: java.net.SocketTimeoutException) {
+                    return ProbeOutcome(-1L, path, "no response within ${timeoutMs}ms")
+                }
                 val offset = if (pkt.length > 10 && rx[0].toInt() == 0 && rx[1].toInt() == 0 && rx[2].toInt() == 0) 10 else 0
                 if (pkt.length >= offset + 92 && rx[offset].toInt() == TYPE_RESPONSE) {
-                    return ((System.nanoTime() - started) / 1_000_000L).coerceAtLeast(1L)
+                    return ProbeOutcome(
+                        ((System.nanoTime() - started) / 1_000_000L).coerceAtLeast(1L),
+                        path
+                    )
                 }
             }
+        } catch (e: Exception) {
+            return ProbeOutcome(-1L, path, "${e.javaClass.simpleName}: ${e.message}")
         } finally {
             runCatching { udp?.close() }
             runCatching { ctrl?.close() }

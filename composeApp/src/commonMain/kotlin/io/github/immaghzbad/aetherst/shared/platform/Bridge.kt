@@ -40,4 +40,10 @@ object Bridge : BridgeContract {
      * endpoint directly instead of looping back into the tunnel.
      */
     @Volatile var protectDatagramSocket: ((java.net.DatagramSocket) -> Boolean)? = null
+    /**
+     * Same as [protectDatagramSocket] for stream sockets (Android `VpnService.protect`).
+     * Used by probe/control sockets that connect to the local loopback proxy so they are
+     * never captured by the TUN device while the tunnel is active.
+     */
+    @Volatile var protectSocket: ((java.net.Socket) -> Boolean)? = null
 }

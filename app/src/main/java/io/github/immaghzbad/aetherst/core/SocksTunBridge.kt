@@ -1506,7 +1506,9 @@ class SocksTunBridge(
                 }
                 var sniffDone = sniffedDomain != null || !needSniff
                 while (!isClosed.get() && isRunning.get()) {
-                    val data = queue.poll(2, TimeUnit.SECONDS)
+                    // Idle flows only need a coarse wakeup: 5s instead of 2s cuts timer
+                    // wakeups for the many idle app sockets a TUN keeps open.
+                    val data = queue.poll(5, TimeUnit.SECONDS)
                     if (data === CLOSE_SIGNAL || (data != null && data.isEmpty())) {
                         break
                     }
@@ -1810,7 +1812,7 @@ class SocksTunBridge(
                 val idleTimeoutMs = if (isVoipPort(serverPort)) UDP_IDLE_VOIP else UDP_IDLE_SHORT
 
                 while (!isClosed.get() && isRunning.get()) {
-                    val payload = payloadQueue.poll(2, TimeUnit.SECONDS)
+                    val payload = payloadQueue.poll(3, TimeUnit.SECONDS)
                     if (payload === CLOSE_SIGNAL || (payload != null && payload.isEmpty())) {
                         break
                     }
@@ -1857,10 +1859,13 @@ class SocksTunBridge(
             try {
                 val buf = ByteArray(65535)
                 val maxPayload = if (version == 4) (mtu - 28).coerceAtLeast(8) else (mtu - 48).coerceAtLeast(8)
+                // Battery/GC: reuse one DatagramPacket instead of allocating one per datagram
+                // (QUIC/DNS flows can deliver hundreds of packets per second).
+                val packet = DatagramPacket(buf, buf.size)
 
                 while (!isClosed.get() && isRunning.get()) {
                     try {
-                        val packet = DatagramPacket(buf, buf.size)
+                        packet.length = buf.size
                         sock.receive(packet)
                         lastActivity.set(SystemClock.elapsedRealtime())
 

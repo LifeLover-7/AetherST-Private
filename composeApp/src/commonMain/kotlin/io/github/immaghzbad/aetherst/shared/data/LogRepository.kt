@@ -36,10 +36,15 @@ object LogRepository {
     private var persistenceLoopActive = false
     @Volatile private var diskDirty = false
     @Volatile private var logGeneration = 0L
+    @Volatile private var lastLogAtMs = 0L
     var fileLogWriter: ((LogLevel, String, String) -> Unit)? = null
 
     private const val MAX_BUFFER_ENTRIES = 1000
-    private const val DISK_FLUSH_INTERVAL_MS = 1_500L
+    // Persisting is only for crash/restart diagnostics: flush once the log goes quiet for a
+    // moment, or at most every 20s during a continuous burst. The old 1.5s cadence serialised
+    // hundreds of entries to JSON and wrote SharedPreferences continuously while browsing.
+    private const val DISK_IDLE_FLUSH_MS = 3_000L
+    private const val DISK_MAX_FLUSH_INTERVAL_MS = 20_000L
 
     private val sensitivePatterns = listOf(
         "access_token", "cert_pem", "key_pem", "private_key",
@@ -110,6 +115,7 @@ object LogRepository {
             while (buffer.size > MAX_BUFFER_ENTRIES) buffer.removeFirst()
             _logs.value = buffer.toList()
             diskDirty = true
+            lastLogAtMs = System.currentTimeMillis()
         }
         ensurePersistenceLoop()
     }
@@ -121,13 +127,15 @@ object LogRepository {
             persistenceJob = scope.launch {
                 var lastDiskAt = 0L
                 while (true) {
-                    delay(250)
+                    delay(500)
                     var shouldExit = false
                     var diskSnapshot: List<LogEntry>? = null
                     var generationAtSnapshot = 0L
                     synchronized(lock) {
                         val now = System.currentTimeMillis()
-                        if (diskDirty && now - lastDiskAt >= DISK_FLUSH_INTERVAL_MS) {
+                        val idleFor = now - lastLogAtMs
+                        val sinceLastFlush = now - lastDiskAt
+                        if (diskDirty && (idleFor >= DISK_IDLE_FLUSH_MS || sinceLastFlush >= DISK_MAX_FLUSH_INTERVAL_MS)) {
                             diskDirty = false
                             lastDiskAt = now
                             diskSnapshot = buffer.toList()
@@ -170,7 +178,7 @@ object LogRepository {
         if (generation != logGeneration) return
         // Log bursts are common while native tunnel engines start/reconnect. Keep the
         // in-memory/UI list unchanged, but persist only the newest bounded diagnostic window.
-        val persistLimit = if (isDesktop) 200 else 500
+        val persistLimit = if (isDesktop) 200 else 300
         val snapshot = if (list.size > persistLimit) list.takeLast(persistLimit) else list
         try {
             val json = Json.encodeToString(snapshot)

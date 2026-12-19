@@ -649,6 +649,9 @@ class AetherVpnService : VpnService() {
                     io.github.immaghzbad.aetherst.shared.platform.Bridge.protectDatagramSocket = { sock ->
                         runCatching { protect(sock) }.getOrDefault(false)
                     }
+                    io.github.immaghzbad.aetherst.shared.platform.Bridge.protectSocket = { sock ->
+                        runCatching { protect(sock) }.getOrDefault(false)
+                    }
                     lastBridgeUpstream = "$targetHost:$targetPort"
                 }
 
@@ -985,6 +988,7 @@ class AetherVpnService : VpnService() {
                 io.github.immaghzbad.aetherst.shared.platform.Bridge.getTunPerUidTraffic = null
                 io.github.immaghzbad.aetherst.shared.platform.Bridge.dropTunUidConnections = null
                 io.github.immaghzbad.aetherst.shared.platform.Bridge.protectDatagramSocket = null
+                io.github.immaghzbad.aetherst.shared.platform.Bridge.protectSocket = null
                 socksBridge?.stop()
                 socksBridge = null
                 exitCoordinator.invalidateAndStopNow()

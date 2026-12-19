@@ -1,5 +1,6 @@
 package io.github.immaghzbad.aetherst.shared.net
 
+import io.github.immaghzbad.aetherst.shared.data.ActiveProxyProvider
 import io.github.immaghzbad.aetherst.shared.data.IpInfoRepository
 import io.github.immaghzbad.aetherst.shared.data.LogRepository
 import io.github.immaghzbad.aetherst.shared.model.CustomWireGuardConfig
@@ -2048,8 +2049,18 @@ ${spec.dnsServersJson}
         private val singBoxVersionCache = ConcurrentHashMap<String, Boolean>()
 
         /**
-         * Probes WireGuard profiles using UDP (and Layer-1 SOCKS5 UDP ASSOCIATE when active)
-         * instead of TCP connect, and never records a timeout as a positive ping.
+         * Probes WireGuard profiles with a real Noise_IK handshake (see
+         * [WireGuardHandshakeProbe]) and records the Type-2 response RTT.
+         *
+         * Paths are tried in order so the ping works in every tunnel state:
+         *  1. The active exit tunnel's own local SOCKS5 listener (`UDP ASSOCIATE`) when a
+         *     tunnel is running - this is the only path that reaches the peer while the
+         *     VPN is active on Android, because a direct socket is either captured by the
+         *     TUN device or blocked by the local network.
+         *  2. A protected direct UDP socket (VpnService.protect) for the disconnected case.
+         *
+         * Failures are recorded as `0` (rendered as "timeout" in the UI) so a completed
+         * probe is distinguishable from a profile that was never probed (`-1`).
          */
         fun probeProfilesFast(
             profiles: List<CustomWireGuardConfig>,
@@ -2059,47 +2070,83 @@ ${spec.dnsServersJson}
             val valid = profiles.filter { it.isValid() }
             if (valid.isEmpty()) return profiles
 
-            val executor = Executors.newFixedThreadPool(valid.size.coerceIn(1, 8))
-            val updated = ConcurrentHashMap<String, Long>()
-            val activeSocksPort = listOf(preferredSocksPort, 2020)
-                .filter { it in 1..65535 }
-                .distinct()
-                .firstOrNull { pt ->
-                    runCatching { Socket().use { it.connect(InetSocketAddress("127.0.0.1", pt), 120); true } }.getOrDefault(false)
-                }
+            val perPathTimeout = timeoutMs.coerceIn(700, 4000)
+            // Prefer the real Layer-2 exit listener (Firefox 10810 / WireGuard 10805 /
+            // custom SOCKS5 10806) over the unified frontend port, because the frontend
+            // forwards TCP but does not relay UDP to the exit's UDP ASSOCIATE server.
+            val socksCandidates = listOfNotNull(
+                ActiveProxyProvider.firefoxVpnPort,
+                ActiveProxyProvider.customWgPort,
+                ActiveProxyProvider.customSocks5Port,
+                ActiveProxyProvider.layer1SocksPort,
+                preferredSocksPort
+            ).filter { it in 1..65535 }.distinct()
+            val socksPort = socksCandidates.firstOrNull { port ->
+                runCatching { Socket().use { it.connect(InetSocketAddress("127.0.0.1", port), 120); true } }
+                    .getOrDefault(false)
+            }
 
+            val executor = Executors.newFixedThreadPool(valid.size.coerceIn(1, 16))
+            val updated = ConcurrentHashMap<String, Long>()
             val futures = valid.map { cfg ->
                 executor.submit {
                     val parsed = WireGuardConfigParser.parseEndpointHostPort(cfg.endpoint)
                     if (parsed == null) {
-                        updated[cfg.id] = -1L
+                        updated[cfg.id] = 0L
+                        LogRepository.w("[WgPing] ${cfg.displayName} ${cfg.endpoint} -> timeout (invalid endpoint)", "WgPing")
                         return@submit
                     }
-                    val host = parsed.first
-                    val port = parsed.second
-                    // Real Noise_IK handshake (valid mac1 + encrypted static/timestamp);
-                    // the old probe sent random bytes, which every WireGuard server
-                    // silently drops, so ping never produced a number.
-                    val handshake = WireGuardHandshakeProbe.measure(
-                        privateKeyBase64 = cfg.privateKey,
-                        peerPublicKeyBase64 = cfg.publicKey,
-                        host = host,
-                        port = port,
-                        timeoutMs = timeoutMs.coerceAtLeast(800),
-                        socksPort = activeSocksPort
-                    )
-                    // A failed handshake means the peer did not complete Noise_IK within the
-                    // timeout. The old code retried with a random 148-byte datagram, which can
-                    // never be accepted by a WireGuard peer (mac1 is keyed), so it only added
-                    // another full timeout of latency before reporting -1 anyway.
-                    updated[cfg.id] = if (handshake > 0) handshake else -1L
+                    val (host, port) = parsed
+                    val failures = mutableListOf<String>()
+                    var rtt = -1L
+                    var usedPath = ""
+                    if (socksPort != null) {
+                        val viaSocks = WireGuardHandshakeProbe.measureOutcome(
+                            privateKeyBase64 = cfg.privateKey,
+                            peerPublicKeyBase64 = cfg.publicKey,
+                            host = host,
+                            port = port,
+                            timeoutMs = perPathTimeout,
+                            socksPort = socksPort
+                        )
+                        if (viaSocks.rttMs > 0) {
+                            rtt = viaSocks.rttMs
+                            usedPath = viaSocks.path
+                        } else {
+                            failures.add("${viaSocks.path} ${viaSocks.detail ?: "timeout"}")
+                        }
+                    }
+                    if (rtt <= 0) {
+                        val direct = WireGuardHandshakeProbe.measureOutcome(
+                            privateKeyBase64 = cfg.privateKey,
+                            peerPublicKeyBase64 = cfg.publicKey,
+                            host = host,
+                            port = port,
+                            timeoutMs = perPathTimeout,
+                            socksPort = null
+                        )
+                        if (direct.rttMs > 0) {
+                            rtt = direct.rttMs
+                            usedPath = direct.path
+                        } else {
+                            failures.add("${direct.path} ${direct.detail ?: "timeout"}")
+                        }
+                    }
+                    updated[cfg.id] = if (rtt > 0) rtt else 0L
+                    if (rtt > 0) {
+                        LogRepository.i("[WgPing] ${cfg.displayName} ${cfg.endpoint} -> ${rtt}ms via $usedPath", "WgPing")
+                    } else {
+                        LogRepository.w(
+                            "[WgPing] ${cfg.displayName} ${cfg.endpoint} -> timeout (${failures.joinToString("; ")})",
+                            "WgPing"
+                        )
+                    }
                 }
             }
 
             for (f in futures) {
-                // measure() waits up to timeoutMs on its own; give the future a margin so a
-                // slow-but-valid response is not discarded as a timeout.
-                runCatching { f.get(timeoutMs.toLong() + 1500, TimeUnit.MILLISECONDS) }
+                // Each profile may try two paths (socks + direct), each bounded by perPathTimeout.
+                runCatching { f.get(perPathTimeout.toLong() * 2 + 1500, TimeUnit.MILLISECONDS) }
             }
             executor.shutdownNow()
 
