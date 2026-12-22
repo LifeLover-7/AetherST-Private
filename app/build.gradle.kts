@@ -30,8 +30,8 @@ android {
     applicationId = "io.github.immaghzbad.aetherst"
     minSdk = 24
     targetSdk = 35
-    versionCode = 46
-    versionName = "2.6.0"
+    versionCode = 47
+    versionName = "2.6.1"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -147,13 +147,13 @@ android {
 val prepareSingBoxAndroid by tasks.registering {
   notCompatibleWithConfigurationCache("Downloads, verifies, and stages external Sing-box Android executables")
   group = "build setup"
-  description = "Fetch and verify official Sing-box 1.14.9 executables for all supported Android ABIs"
-  val singBoxVersion = "1.14.9"
+  description = "Fetch and verify official Sing-box 1.14.10 executables for all supported Android ABIs"
+  val singBoxVersion = "1.14.10"
   val outRoot = generatedSingBoxJniDir
   val specs = listOf(
-    listOf("arm64-v8a", "android-arm64", "183", "b938e6e136bcf461d0c805a7f97499ee2cb19182df27d8f3af678a4601709b00"),
-    listOf("armeabi-v7a", "android-arm", "40", "da0279ff743ce54c5a532bf2e7ca46cdc9ae883c9fa63b7beeb93f2f14aa8b27"),
-    listOf("x86_64", "android-amd64", "62", "94d17f9606f7fd121f9b6180eb326adfe4d94a03d43b063c44b04ecc59df787b")
+    listOf("arm64-v8a", "android-arm64", "183", "f0ba978bec169b8b1672c5c184915cf56de5f74507198c539866fe85048f0386"),
+    listOf("armeabi-v7a", "android-arm", "40", "8803edac1d35141cc84b8c0b138195f03f0c38cb82215dd37d9554ee6507405d"),
+    listOf("x86_64", "android-amd64", "62", "c5fad0696b9312513ecb9c1b123a361af08ad1412f2a5f222ce5d0052dec4b66")
   )
   inputs.property("singBoxVersion", singBoxVersion)
   outputs.dir(outRoot)
@@ -307,15 +307,15 @@ val prepareSingBoxAndroid by tasks.registering {
   }
 }
 
-// Build the official HEV 2.20.0 source with this app's API-24 floor and custom JNI bridge.
+// Build the official HEV 2.21.0 source with this app's API-24 floor and custom JNI bridge.
 // The upstream Android AAR is built for API 29; compiling source here preserves Android 7 compatibility.
 val prepareHevSource by tasks.registering {
   notCompatibleWithConfigurationCache("Clones and verifies pinned external HEV snapshot git repository")
   group = "build setup"
   description = "Fetch and pin upstream HEV snapshot source and submodules for Android NDK builds"
-  val sourceDir = layout.buildDirectory.dir("generated/hev-socks5-tunnel-snapshot-607882e").get().asFile
-  val expectedCommit = "607882e64ee81b5a6fc55358170671713758d050"
-  inputs.property("hevVersion", "2.20.0-snap+607882e")
+  val sourceDir = layout.buildDirectory.dir("generated/hev-socks5-tunnel-snapshot-74a76b9").get().asFile
+  val expectedCommit = "74a76b9eca60f34b72f333f8664d353a0c9adf20"
+  inputs.property("hevVersion", "2.21.0-snap+74a76b9")
   outputs.dir(sourceDir)
   doLast {
     fun runCommand(directory: File?, vararg command: String): String {
@@ -434,15 +434,15 @@ val preparePsiphonAar = tasks.register("preparePsiphonAar") {
 val prepareAetherAndroidCore = tasks.register("prepareAetherAndroidCore") {
   notCompatibleWithConfigurationCache("Downloads, verifies, and stages external Aether Android Pluggable Transport (lyrebird) per ABI")
   group = "build setup"
-  description = "Fetch and verify Aether Core 2.4.0 per-ABI lyrebird Pluggable Transport into ABI-split jniLibs"
+  description = "Fetch and verify Aether Core 2.5.0 per-ABI lyrebird Pluggable Transport into ABI-split jniLibs"
   val specs = listOf(
-    listOf("arm64-v8a", "arm64", "183", "02f1a1d673cf2f3e5592c90ce7ef4d6f03e218d41a333bdd175e0da92ce2073c"),
-    listOf("armeabi-v7a", "armv7", "40", "13a170d175eab5a64d69c6fa3c174430754f01171d616a00eba0b3598315da1d"),
-    listOf("x86_64", "x86_64", "62", "b8d18baf6b1efe120d04109f819d08ca822c1fafeb3d61297b0e035cf095ae07")
+    listOf("arm64-v8a", "arm64", "183", "24e5ada7cab528da4c876c6686c3b67f3500a70e4a146139f18a620800c12c5f"),
+    listOf("armeabi-v7a", "armv7", "40", "15b30531c8357da2181f693cd4d5cc99f17db03b1b8c0f1f3493b41e73ea4581"),
+    listOf("x86_64", "x86_64", "62", "5e821701ff77fb083f36101e3a7ed8417a38c407e204e5ff4b270c08221652df")
   )
   val jniRoot = generatedAetherJniDir
   val assetsRoot = generatedAetherAssetsDir
-  inputs.property("aetherPtPackagingVersion", "2.4.0-split-jni-v3")
+  inputs.property("aetherPtPackagingVersion", "2.5.0-split-jni-v4")
   outputs.dirs(jniRoot, assetsRoot)
   doLast {
     fun hasValidElfMachine(file: File, expectedMachine: Int): Boolean {
@@ -509,10 +509,10 @@ val prepareAetherAndroidCore = tasks.register("prepareAetherAndroidCore") {
 
       val targetLyrebird = File(jniDir, "liblyrebird.so")
       if (hasValidElfMachine(targetLyrebird, expectedMachine)) {
-        println("Aether 2.4.0 ABI-split liblyrebird.so already verified for " + abi)
+        println("Aether 2.5.0 ABI-split liblyrebird.so already verified for " + abi)
         continue
       }
-      val archive = layout.buildDirectory.file("aether-android-" + archiveArch + "-v2.4.0.tar.gz").get().asFile
+      val archive = layout.buildDirectory.file("aether-android-" + archiveArch + "-v2.5.0.tar.gz").get().asFile
       val downloadTemp = File(archive.parentFile, archive.name + ".download")
       val tempLyrebird = File(jniDir, "liblyrebird.so.tmp")
       targetLyrebird.delete()
@@ -526,7 +526,7 @@ val prepareAetherAndroidCore = tasks.register("prepareAetherAndroidCore") {
         for (attempt in 1..3) {
           downloadTemp.delete()
           try {
-            val url = URI("https://github.com/CluvexStudio/Aether/releases/download/v2.4.0/aether-android-" + archiveArch + ".tar.gz").toURL()
+            val url = URI("https://github.com/CluvexStudio/Aether/releases/download/v2.5.0/aether-android-" + archiveArch + ".tar.gz").toURL()
             val connection = (url.openConnection() as HttpURLConnection).apply {
               connectTimeout = 20000
               readTimeout = 240000
@@ -550,7 +550,7 @@ val prepareAetherAndroidCore = tasks.register("prepareAetherAndroidCore") {
             }
             val actualSha256 = sha256(downloadTemp)
             if (actualSha256 != expectedSha256) {
-              throw IOException("Aether 2.4.0 archive SHA-256 mismatch for " + abi +
+              throw IOException("Aether 2.5.0 archive SHA-256 mismatch for " + abi +
                 " (expected " + expectedSha256 + ", received " + actualSha256 + ")")
             }
             if (!downloadTemp.renameTo(archive)) {
@@ -566,7 +566,7 @@ val prepareAetherAndroidCore = tasks.register("prepareAetherAndroidCore") {
           }
         }
         if (!verifiedDownload) {
-          throw IOException("Aether 2.4.0 download for " + abi + " failed after 3 attempts: " +
+          throw IOException("Aether 2.5.0 download for " + abi + " failed after 3 attempts: " +
             (lastDownloadFailure?.message ?: "unknown download error"), lastDownloadFailure)
         }
         GZIPInputStream(archive.inputStream()).use { input ->
@@ -614,7 +614,7 @@ val prepareAetherAndroidCore = tasks.register("prepareAetherAndroidCore") {
             }
           }
           if (!foundLyrebird || !hasValidElfMachine(tempLyrebird, expectedMachine)) {
-            throw IOException("Aether 2.4.0 archive missing valid ELF lyrebird binary for " + abi)
+            throw IOException("Aether 2.5.0 archive missing valid ELF lyrebird binary for " + abi)
           }
           tempLyrebird.setReadable(true, false)
           tempLyrebird.setExecutable(true, false)
@@ -626,7 +626,7 @@ val prepareAetherAndroidCore = tasks.register("prepareAetherAndroidCore") {
       } catch (e: Exception) {
         tempLyrebird.delete()
         targetLyrebird.delete()
-        throw GradleException("Aether 2.4.0 liblyrebird.so setup failed for " + abi + ": " + e.message, e)
+        throw GradleException("Aether 2.5.0 liblyrebird.so setup failed for " + abi + ": " + e.message, e)
       } finally {
         archive.delete()
         downloadTemp.delete()

@@ -5,7 +5,7 @@ include $(MY_LOCAL_PATH)/cloak/Android.mk
 
 # 1. Include the upstream hev-socks5-tunnel
 # Build the pinned upstream HEV snapshot source tree prepared under app/build/generated.
-HEV_SOURCE_DIR ?= $(MY_LOCAL_PATH)/../../../build/generated/hev-socks5-tunnel-snapshot-607882e
+HEV_SOURCE_DIR ?= $(MY_LOCAL_PATH)/../../../build/generated/hev-socks5-tunnel-snapshot-74a76b9
 include $(HEV_SOURCE_DIR)/Android.mk
 
 # 2. Define the main JNI module
@@ -22,7 +22,7 @@ LOCAL_C_INCLUDES := \
     $(HEV_SOURCE_DIR)/src/core/include
 
 LOCAL_CFLAGS := -DFD_SET_DEFINED -DSOCKLEN_T_DEFINED -DENABLE_LIBRARY
-LOCAL_CFLAGS += -DCOMMIT_ID=\"607882e\"
+LOCAL_CFLAGS += -DCOMMIT_ID=\"74a76b9\"
 
 LOCAL_SHARED_LIBRARIES := hev-socks5-tunnel
 LOCAL_LDLIBS := -llog

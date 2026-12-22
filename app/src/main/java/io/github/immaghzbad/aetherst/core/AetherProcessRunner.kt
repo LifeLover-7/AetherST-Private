@@ -115,7 +115,7 @@ class AetherProcessRunner(private val context: Context) {
                         updateState(ConnectionStatus.RECONNECTING, attemptId)
                         delay(waitTime.milliseconds)
                     } else {
-                        LogRepository.i("=== AetherST Engine v2.6.0 (libaether + HEV 2.20.0-snap + Sing-box 1.14.9) ===")
+                        LogRepository.i("=== AetherST Engine v2.6.1 (libaether 2.5.0 + HEV 2.21.0-snap + Sing-box 1.14.10) ===")
                         LogRepository.i("Starting Layer-1 Aether anti-DPI core...")
                         runCatching {
                             val staleSingBoxCfg = java.io.File(context.filesDir, "config.json")

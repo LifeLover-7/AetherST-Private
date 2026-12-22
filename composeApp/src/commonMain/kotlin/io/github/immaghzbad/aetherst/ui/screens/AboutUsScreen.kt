@@ -151,15 +151,15 @@ private fun AboutHero(appVersion: String) {
             verticalAlignment = Alignment.CenterVertically
         ) {
             VersionChip(label = strings.ABOUT_VERSION_APP, value = appVersion)
-            VersionChip(label = strings.ABOUT_VERSION_AETHER, value = "2.4.0")
+            VersionChip(label = strings.ABOUT_VERSION_AETHER, value = "2.5.0")
         }
         Spacer(Modifier.height(6.dp))
         Row(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            VersionChip(label = strings.ABOUT_VERSION_HEV, value = "2.20.0-snap")
-            VersionChip(label = strings.ABOUT_VERSION_SINGBOX, value = "1.14.9")
+            VersionChip(label = strings.ABOUT_VERSION_HEV, value = "2.21.0-snap")
+            VersionChip(label = strings.ABOUT_VERSION_SINGBOX, value = "1.14.10")
         }
     }
 }

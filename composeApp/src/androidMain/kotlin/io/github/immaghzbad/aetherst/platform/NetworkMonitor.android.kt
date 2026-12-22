@@ -456,8 +456,8 @@ class AndroidNetworkMonitor(private val platformContext: PlatformContext) : Netw
     }
 
     private companion object {
-        const val LIVE_TUN_POLL_MS = 2_000L
-        const val USAGE_STATS_POLL_MS = 8_000L
+        const val LIVE_TUN_POLL_MS = 5_000L
+        const val USAGE_STATS_POLL_MS = 15_000L
     }
 }
 

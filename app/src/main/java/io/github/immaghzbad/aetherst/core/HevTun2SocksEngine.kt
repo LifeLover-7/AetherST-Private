@@ -203,7 +203,8 @@ class HevTun2SocksEngine {
                     ?.let { values ->
                         _stats.value = Stats(values[0], values[1], values[2], values[3])
                     }
-                delay(1.seconds)
+                // Poll the native tunnel stats every 2s instead of every second to cut JNI wakeups.
+                delay(2.seconds)
             }
         }
     }

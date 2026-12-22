@@ -189,7 +189,15 @@ interface AppStrings {
     val KEEPALIVE_OFF_SUB: String
     val KEEPALIVE_INTERVAL: String
     val VALIDATION_INTERVAL: String
-    val WG_PEER: String
+    val WG_SCAN: String
+    val WG_SCAN_SUB: String
+    val WG_SCAN_TARGETS: String
+    val WG_SCAN_RUN: String
+    val WG_SCAN_STOP: String
+    val WG_SCAN_PROGRESS: String
+    val WG_SCAN_DONE: String
+    val WG_SCAN_EMPTY: String
+    val WG_SCAN_APPLIED: String
     val WIW_OUTER: String
     val WIW_INNER: String
     val WIW_SCAN: String

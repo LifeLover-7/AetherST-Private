@@ -80,19 +80,19 @@ jobs:
             expected_abis=""
             case "$base" in
               *universal*)
-                out="dist-android/AetherST-2.6.0-universal.apk"
+                out="dist-android/AetherST-2.6.1-universal.apk"
                 expected_abis="arm64-v8a armeabi-v7a x86_64"
                 ;;
               *arm64-v8a*)
-                out="dist-android/AetherST-2.6.0-arm64-v8a.apk"
+                out="dist-android/AetherST-2.6.1-arm64-v8a.apk"
                 expected_abis="arm64-v8a"
                 ;;
               *armeabi-v7a*)
-                out="dist-android/AetherST-2.6.0-armeabi-v7a.apk"
+                out="dist-android/AetherST-2.6.1-armeabi-v7a.apk"
                 expected_abis="armeabi-v7a"
                 ;;
               *x86_64*)
-                out="dist-android/AetherST-2.6.0-x86_64.apk"
+                out="dist-android/AetherST-2.6.1-x86_64.apk"
                 expected_abis="x86_64"
                 ;;
             esac
@@ -123,7 +123,7 @@ jobs:
               fi
             done
           done
-          for req in AetherST-2.6.0-universal.apk AetherST-2.6.0-arm64-v8a.apk AetherST-2.6.0-armeabi-v7a.apk AetherST-2.6.0-x86_64.apk; do
+          for req in AetherST-2.6.1-universal.apk AetherST-2.6.1-arm64-v8a.apk AetherST-2.6.1-armeabi-v7a.apk AetherST-2.6.1-x86_64.apk; do
             if [ ! -f "dist-android/${req}" ]; then
               echo "ERROR: Missing expected APK dist-android/${req}"
               exit 1
@@ -136,32 +136,32 @@ jobs:
       - name: Upload ARM64-v8a APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: AetherST-2.6.0-arm64-v8a
-          path: dist-android/AetherST-2.6.0-arm64-v8a.apk
+          name: AetherST-2.6.1-arm64-v8a
+          path: dist-android/AetherST-2.6.1-arm64-v8a.apk
           if-no-files-found: error
           retention-days: 14
 
       - name: Upload ARMv7-a APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: AetherST-2.6.0-armeabi-v7a
-          path: dist-android/AetherST-2.6.0-armeabi-v7a.apk
+          name: AetherST-2.6.1-armeabi-v7a
+          path: dist-android/AetherST-2.6.1-armeabi-v7a.apk
           if-no-files-found: error
           retention-days: 14
 
       - name: Upload x86_64 APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: AetherST-2.6.0-x86_64
-          path: dist-android/AetherST-2.6.0-x86_64.apk
+          name: AetherST-2.6.1-x86_64
+          path: dist-android/AetherST-2.6.1-x86_64.apk
           if-no-files-found: error
           retention-days: 14
 
       - name: Upload Universal APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: AetherST-2.6.0-universal
-          path: dist-android/AetherST-2.6.0-universal.apk
+          name: AetherST-2.6.1-universal
+          path: dist-android/AetherST-2.6.1-universal.apk
           if-no-files-found: error
           retention-days: 14
 
@@ -177,7 +177,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           path: dist
-          pattern: AetherST-2.6.0-*
+          pattern: AetherST-2.6.1-*
           merge-multiple: true
 
       - name: Publish APKs to GitHub Release
@@ -187,11 +187,11 @@ jobs:
         run: |
           set -euo pipefail
           SHA_SHORT="$(echo "${GITHUB_SHA}" | cut -c1-7)"
-          TAG="v2.6.0-${SHA_SHORT}"
+          TAG="v2.6.1-${SHA_SHORT}"
           ls -l dist
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" --target "$GITHUB_SHA" \
-              --title "AetherST 2.6.0 (${SHA_SHORT})" \
+              --title "AetherST 2.6.1 (${SHA_SHORT})" \
               --notes "Automated build of ${GITHUB_REF_NAME} at ${SHA_SHORT}." || true
             sleep 3
           fi

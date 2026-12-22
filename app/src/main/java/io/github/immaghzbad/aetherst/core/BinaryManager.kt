@@ -201,7 +201,7 @@ object BinaryManager {
     }
 
     /**
-     * Resolves the Layer-2 Sing-box core binary (`libsing-box.so` / `sing-box` v1.14.9)
+     * Resolves the Layer-2 Sing-box core binary (`libsing-box.so` / `sing-box` v1.14.10)
      * for chained WireGuard (ProtonVPN) and Firefox VPN exit tunnels.
      */
     @Synchronized

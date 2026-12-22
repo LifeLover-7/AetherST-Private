@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="https://github.com/LifeLover-7/AetherST-Private/releases">
-    <img src="https://img.shields.io/badge/Release-v2.1.4-007AFF?style=for-the-badge" alt="Release">
+    <img src="https://img.shields.io/badge/Release-v2.6.1-007AFF?style=for-the-badge" alt="Release">
   </a>
   <a href="https://github.com/LifeLover-7/AetherST-Private">
     <img src="https://img.shields.io/badge/License-Proprietary-orange?style=for-the-badge" alt="License">

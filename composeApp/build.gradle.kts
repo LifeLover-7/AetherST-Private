@@ -171,7 +171,7 @@ val prepareHevWindowsRuntime = tasks.register("prepareHevWindowsRuntime") {
     // change at any time. Pin a floor instead of one literal build: accept the
     // reported 2.x version when it is >= this floor and keep the real
     // version+commit in the marker file (CI verifies the binary against it).
-    val minVersion = "2.20.0"
+    val minVersion = "2.21.0"
     fun isAcceptableHevVersion(candidate: String): Boolean {
         fun parts(raw: String) = raw.trim().split('.').mapNotNull { it.toIntOrNull() }
         val a = parts(candidate)
@@ -182,8 +182,7 @@ val prepareHevWindowsRuntime = tasks.register("prepareHevWindowsRuntime") {
         return a[2] >= b[2]
     }
     val allowedArchiveSha256s = setOf(
-        "5ada085f53899f6e7e6751cbc515ec129ffcf92925badb532237245444c1e8f0",
-        "efe0be554dd68f848103f4aa77f2ede5bb8aa9e210ea859cca732f08205a3c7c"
+        "cd29efd53b03948e234bf94cd111e11e3504156e6b1f8c5d575c15dfbbc5bf5e"
     )
     val archiveFile = layout.buildDirectory.file("hev-socks5-tunnel-win-x64-snapshot.zip").get().asFile
     val tempExe = File(binDir, "hev-socks5-tunnel.exe.tmp")
@@ -349,14 +348,14 @@ val prepareHevWindowsRuntime = tasks.register("prepareHevWindowsRuntime") {
 val prepareSingBoxWindows = tasks.register("prepareSingBoxWindows") {
     notCompatibleWithConfigurationCache("Downloads and verifies the pinned Sing-box Windows x64 runtime")
     group = "build setup"
-    description = "Download and verify official Sing-box 1.14.9 Windows amd64 executable"
+    description = "Download and verify official Sing-box 1.14.10 Windows amd64 executable"
     val binDir = project.file("src/desktopMain/resources/bin")
     val targetExe = File(binDir, "sing-box.exe")
     val markerFile = File(binDir, "sing-box.version")
     val upxMarkerFile = layout.buildDirectory.file("sing-box-upx.version").get().asFile
-    val version = "1.14.9"
-    val archiveSha256 = "51fe912f6b357aca1863a747e9e521603c922fdc1557eecbef5f1271186c76f1"
-    val exeSha256 = "3b05bed4dcbfcaf2cea3de786486d8bcc0354582b104a31db67c3a7c27ff9b2c"
+    val version = "1.14.10"
+    val archiveSha256 = "d7511909646e200c4e37ca518755d9c111d890eb41db7314e88c92c5f8005a77"
+    val exeSha256 = "60b7336156e510111d69ebe58a82d3cef4f96450ee1c4aa65927bd2c4bf4f663"
     val archiveFile = layout.buildDirectory.file("sing-box-" + version + "-windows-amd64.zip").get().asFile
     val downloadTemp = File(archiveFile.parentFile, archiveFile.name + ".download")
     val tempExe = File(binDir, "sing-box.exe.tmp")
@@ -638,15 +637,15 @@ val preparePsiphonWindowsRuntime = tasks.register("preparePsiphonWindowsRuntime"
 val prepareAetherWindowsRuntime = tasks.register("prepareAetherWindowsRuntime") {
     notCompatibleWithConfigurationCache("Downloads and stages the pinned Aether Windows runtime")
     group = "build setup"
-    description = "Download and verify the official Aether Core 2.4.0 Windows x64 runtime"
+    description = "Download and verify the official Aether Core 2.5.0 Windows x64 runtime"
     val binDir = project.file("src/desktopMain/resources/bin")
     val exe = File(binDir, "aether.exe")
     val ptDir = File(binDir, "pt")
     val licensesDir = File(binDir, "LICENSES")
     val markerFile = File(binDir, "aether.version")
-    val version = "2.4.0"
-    val archiveSha256 = "21b1444628d37121e873878e2eddd7932215418af1a2a12470caee5809026f1a"
-    val archive = layout.buildDirectory.file("aether-windows-x86_64-v2.4.0.zip").get().asFile
+    val version = "2.5.0"
+    val archiveSha256 = "5e1200abf0c4ad0ed26677d4af8622b08aa4adb8005abd9bd28ed1e03102ed0e"
+    val archive = layout.buildDirectory.file("aether-windows-x86_64-v2.5.0.zip").get().asFile
     val upxMarkerFile = layout.buildDirectory.file("aether-upx.version").get().asFile
     onlyIf { isWindowsHost }
     inputs.property("aetherCoreVersion", version)
@@ -687,7 +686,7 @@ val prepareAetherWindowsRuntime = tasks.register("prepareAetherWindowsRuntime") 
             archive.parentFile.mkdirs()
             val tempExe = File(binDir, "aether.exe.tmp")
             try {
-                val url = URI("https://github.com/CluvexStudio/Aether/releases/download/v2.4.0/aether-windows-x86_64.zip").toURL()
+                val url = URI("https://github.com/CluvexStudio/Aether/releases/download/v2.5.0/aether-windows-x86_64.zip").toURL()
                 val connection = (url.openConnection() as HttpURLConnection).apply {
                     connectTimeout = 20000
                     readTimeout = 180000
@@ -743,9 +742,9 @@ val prepareAetherWindowsRuntime = tasks.register("prepareAetherWindowsRuntime") 
                         entry = zip.nextEntry
                     }
                 }
-                if (!foundExe || tempExe.length() <= 1000000L) throw IOException("Aether v2.4.0 archive is missing a valid aether.exe")
-                if (ptFiles == 0) throw IOException("Aether v2.4.0 archive is missing its pluggable transports")
-                if (!tempExe.renameTo(exe)) throw IOException("Could not install Aether Core v2.4.0")
+                if (!foundExe || tempExe.length() <= 1000000L) throw IOException("Aether v2.5.0 archive is missing a valid aether.exe")
+                if (ptFiles == 0) throw IOException("Aether v2.5.0 archive is missing its pluggable transports")
+                if (!tempExe.renameTo(exe)) throw IOException("Could not install Aether Core v2.5.0")
                 if (exe.length() < 64L || exe.inputStream().use { it.read() != 0x4d || it.read() != 0x5a }) {
                     throw IOException("Downloaded Aether Core is not a valid Windows PE executable")
                 }
@@ -912,7 +911,7 @@ compose.desktop {
         nativeDistributions {
             targetFormats(org.jetbrains.compose.desktop.application.dsl.TargetFormat.Msi, org.jetbrains.compose.desktop.application.dsl.TargetFormat.Exe)
             packageName = "AetherST-Tunnel"
-            packageVersion = "2.6.0"
+            packageVersion = "2.6.1"
             vendor = "AetherST"
             description = "AetherST secure proxy and VPN client"
 

@@ -1,7 +1,7 @@
 {
-  "version": "2.1.5",
-  "version_code": 26,
+  "version": "2.6.1",
+  "version_code": 47,
   "is_beta": false,
-  "changelog": "Fix 2-layer WireGuard chaining (Aether + Proton) and Firefox VPN Guardian HTTP/2 engine.",
-  "release_url": "https://github.com/LifeLover-7/AetherST-Private/releases/tag/v2.1.5"
+  "changelog": "Battery drain optimisations, built-in AmneziaWG/WARP endpoint scanner (warpscout-style), Aether 2.5.0, HEV 2.21.0, sing-box 1.14.10, compressed release artifacts.",
+  "release_url": "https://github.com/LifeLover-7/AetherST-Private/releases/tag/v2.6.1"
 }

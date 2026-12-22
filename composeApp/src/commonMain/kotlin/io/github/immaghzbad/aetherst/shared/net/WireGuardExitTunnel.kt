@@ -31,7 +31,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 internal fun isSupportedWireGuardSingBoxVersion(version: String): Boolean =
-    version.trim() == "1.14.4" || version.trim() == "1.14.7" || version.trim() == "1.14.9"
+    version.trim() == "1.14.4" || version.trim() == "1.14.7" || version.trim() == "1.14.9" || version.trim() == "1.14.10"
 
 /**
  * Multi-Engine Layer-2 WireGuard Exit Tunnel Manager (ProtonVPN / Custom WireGuard over Layer-1 Aether).

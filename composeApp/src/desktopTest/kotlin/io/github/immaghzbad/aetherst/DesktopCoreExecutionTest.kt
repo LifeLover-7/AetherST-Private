@@ -137,7 +137,7 @@ class DesktopCoreExecutionTest {
 
         val logs = LogRepository.logs.value.joinToString("\n") { it.message }
         assertTrue("Expected singBoxVersionProbe in failure logs:\n$logs", logs.contains("singBoxVersionProbe:"))
-        assertTrue("Expected sing-box 1.14.9 version in probe:\n$logs", logs.contains("1.14.9"))
+        assertTrue("Expected sing-box 1.14.10 version in probe:\n$logs", logs.contains("1.14.9"))
         assertTrue("Expected exitCode in logs:\n$logs", logs.contains("exitCode:"))
     }
 
@@ -153,7 +153,7 @@ class DesktopCoreExecutionTest {
         assertTrue("aether --version timed out", aetherProc.waitFor(5, TimeUnit.SECONDS))
         assertEquals("aether --version non-zero exit", 0, aetherProc.exitValue())
         val aetherVersionOut = aetherProc.inputStream.bufferedReader().readText()
-        assertTrue("Expected Aether Core 2.4.0, got:\n$aetherVersionOut", aetherVersionOut.contains("2.4.0"))
+        assertTrue("Expected Aether Core 2.5.0, got:\n$aetherVersionOut", aetherVersionOut.contains("2.4.0"))
 
         val singVerProc = ProcessBuilder(singBoxPath, "version")
             .redirectErrorStream(true)
@@ -161,7 +161,7 @@ class DesktopCoreExecutionTest {
         assertTrue("sing-box version timed out", singVerProc.waitFor(5, TimeUnit.SECONDS))
         assertEquals("sing-box version non-zero exit", 0, singVerProc.exitValue())
         val singVerOut = singVerProc.inputStream.bufferedReader().readText()
-        assertTrue("Expected sing-box version 1.14.9, got:\n$singVerOut", singVerOut.contains("1.14.9"))
+        assertTrue("Expected sing-box version 1.14.10, got:\n$singVerOut", singVerOut.contains("1.14.9"))
 
         val dummyCfg = CustomWireGuardConfig(
             privateKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",

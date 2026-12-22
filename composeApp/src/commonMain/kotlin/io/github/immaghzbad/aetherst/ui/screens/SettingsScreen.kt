@@ -99,6 +99,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -110,6 +111,10 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.github.immaghzbad.aetherst.shared.net.WgEndpointResult
+import io.github.immaghzbad.aetherst.shared.net.WgPeerScanner
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import androidx.compose.foundation.lazy.rememberLazyListState
 import io.github.immaghzbad.aetherst.platform.isDesktop
 import io.github.immaghzbad.aetherst.shared.core.NetworkUtils
@@ -1083,6 +1088,12 @@ private fun NetworkPage(
     val httpLocked = config.isPsiphonActive() || config.isTorActive()
     val httpLockToast = if (config.isTorActive()) strings.TOAST_DISABLE_TOR_FIRST else strings.TOAST_DISABLE_PSIPHON_FIRST
     val httpLockSub = if (config.isTorActive()) strings.INTERNAL_HTTP_PROXY_LOCKED_BY_TOR else strings.INTERNAL_HTTP_PROXY_LOCKED_BY_PSIPHON
+    val scanScope = rememberCoroutineScope()
+    var isScanning by remember { mutableStateOf(false) }
+    var scanJob by remember { mutableStateOf<Job?>(null) }
+    var scanResults by remember { mutableStateOf<List<WgEndpointResult>>(emptyList()) }
+    var scanProgress by remember { mutableStateOf("") }
+    var scanTargets by remember { mutableStateOf("") }
     IosGroupCard { Column {
         Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) { IosIconBadge(icon = Icons.Default.Language, backgroundColor = IosActiveBlue); Spacer(modifier = Modifier.width(12.dp)); IosInputField(label = strings.SOCKS5_HOST, value = config.socksHost, onValueChange = { onUpdateConfig(config.copy(socksHost = it)) }, modifier = Modifier.weight(1f), placeholder = "127.0.0.1", testTag = "socks_host_input"); Spacer(modifier = Modifier.width(10.dp)); IosInputField(label = strings.SOCKS_PORT, value = config.socksPort, onValueChange = { onUpdateConfig(config.copy(socksPort = it)) }, modifier = Modifier.width(75.dp), placeholder = "2020", keyboardType = KeyboardType.Number, testTag = "socks_port_input"); Spacer(modifier = Modifier.width(8.dp)); IosInputField(label = strings.HTTP_PORT, value = config.httpPort, onValueChange = { onUpdateConfig(config.copy(httpPort = it)) }, modifier = Modifier.width(75.dp), placeholder = "2021", keyboardType = KeyboardType.Number, testTag = "http_port_input") }
         AppDivider(); Box(modifier = if (httpLocked) Modifier.fillMaxWidth().clickable { onShowToast(httpLockToast, true) } else Modifier.fillMaxWidth()) { IosSwitchRow(icon = Icons.Default.Http, iconBg = IosActiveBlue, title = strings.INTERNAL_HTTP_PROXY, subtitle = if (httpLocked) httpLockSub else strings.INTERNAL_HTTP_PROXY_SUB, checked = config.httpProxyEnabled, enabled = !httpLocked, onCheckedChange = { if (httpLocked && !it) { onShowToast(httpLockToast, true); return@IosSwitchRow }; onUpdateConfig(config.copy(httpProxyEnabled = it)) }, testTag = "switch_http_proxy_enabled") }; AppDivider()
@@ -1104,6 +1115,63 @@ private fun NetworkPage(
         IosInputFieldRow(icon = Icons.AutoMirrored.Filled.AltRoute, iconBg = AppPalette.accentVariant, label = strings.FORCED_PEER_IP, value = config.peer, onValueChange = { onUpdateConfig(config.copy(peer = it)) }, placeholder = "e.g. 1.2.3.4:443", testTag = "peer_input"); AppDivider()
         if (config.protocol == AetherProtocol.WG || config.protocol == AetherProtocol.GOOL) {
             IosInputFieldRow(icon = Icons.AutoMirrored.Filled.AltRoute, iconBg = AppPalette.accentVariant, label = strings.WG_PEER, value = config.wgPeer, onValueChange = { onUpdateConfig(config.copy(wgPeer = it)) }, placeholder = "e.g. 162.159.192.1:2408", testTag = "wg_peer_input"); AppDivider()
+            Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                IosIconBadge(icon = Icons.Default.Radar, backgroundColor = IosActiveGreen)
+                Spacer(modifier = Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(strings.WG_SCAN, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                    Text(strings.WG_SCAN_SUB, color = IosSecondaryLabel, fontSize = 11.sp, lineHeight = 15.sp)
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Button(onClick = {
+                    if (isScanning) {
+                        scanJob?.cancel(); scanJob = null; isScanning = false
+                    } else {
+                        val custom = scanTargets.trim()
+                        val targets = if (custom.isEmpty()) WgPeerScanner.defaultTargets() else WgPeerScanner.parseTargets(custom)
+                        scanResults = emptyList(); scanProgress = "0/${targets.size}"; isScanning = true
+                        scanJob = scanScope.launch {
+                            val found = runCatching {
+                                WgPeerScanner.scan(targets = targets, onProgress = { done, total -> scanProgress = "$done/$total" })
+                            }.getOrDefault(emptyList())
+                            scanResults = found
+                            isScanning = false
+                            val best = found.firstOrNull()
+                            if (best != null) {
+                                onUpdateConfig(config.copy(wgPeer = best.endpoint))
+                                onShowToast("${strings.WG_SCAN_APPLIED}: ${best.endpoint} (${best.rttMs} ms)", false)
+                            }
+                        }
+                    }
+                }, modifier = Modifier.height(40.dp), shape = RoundedCornerShape(10.dp), colors = ButtonDefaults.buttonColors(containerColor = IosActiveGreen.copy(alpha = 0.18f), contentColor = IosActiveGreen), contentPadding = PaddingValues(horizontal = 14.dp), enabled = true) {
+                    if (isScanning) Text(strings.WG_SCAN_STOP, fontSize = 13.sp, fontWeight = FontWeight.Bold) else Text(strings.WG_SCAN_RUN, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+            Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                IosIconBadge(icon = Icons.Default.Search, backgroundColor = IosSecondaryLabel)
+                Spacer(modifier = Modifier.width(12.dp))
+                IosInputField(label = strings.WG_SCAN_TARGETS, value = scanTargets, onValueChange = { scanTargets = it }, modifier = Modifier.weight(1f), placeholder = "162.159.192.1:2408, 162.159.193.1:500", testTag = "wg_scan_targets_input")
+            }
+            if (isScanning || scanProgress.isNotEmpty()) {
+                Text(if (isScanning) "${strings.WG_SCAN_PROGRESS} $scanProgress" else "", color = IosSecondaryLabel, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+            }
+            if (!isScanning && scanProgress.isNotEmpty() && scanResults.isEmpty() && !scanProgress.contains("/")) {
+                // nothing
+            }
+            if (!isScanning && scanResults.isNotEmpty()) {
+                Text(strings.WG_SCAN_DONE, color = IosSecondaryLabel, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+                for (item in scanResults.take(8)) {
+                    val selected = config.wgPeer.trim() == item.endpoint
+                    Row(modifier = Modifier.fillMaxWidth().clickable { onUpdateConfig(config.copy(wgPeer = item.endpoint)); onShowToast("${strings.WG_SCAN_APPLIED}: ${item.endpoint}", false) }.padding(horizontal = 16.dp, vertical = 10.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text(item.endpoint, color = if (selected) IosActiveGreen else Color.White, fontSize = 13.sp, fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal)
+                        Text("${item.rttMs} ms", color = if (item.rttMs <= 150L) IosActiveGreen else IosSecondaryLabel, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                    }
+                }
+            }
+            if (!isScanning && scanProgress.isNotEmpty() && scanResults.isEmpty() && scanProgress.contains("/")) {
+                Text(strings.WG_SCAN_EMPTY, color = AppPalette.statusError, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp))
+            }
+            AppDivider()
         }
         if (config.protocol == AetherProtocol.GOOL) {
             IosSwitchRow(icon = Icons.AutoMirrored.Filled.AltRoute, iconBg = AppPalette.accent, title = strings.GOOL_CLASSIC_MODE, subtitle = strings.GOOL_CLASSIC_MODE_SUB, checked = config.goolClassic, onCheckedChange = { onUpdateConfig(config.copy(goolClassic = it)) }, testTag = "switch_gool_classic"); AppDivider()

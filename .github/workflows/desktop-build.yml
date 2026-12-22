@@ -40,10 +40,12 @@ jobs:
           # Do not seed or overwrite it here with an unpinned legacy i686 binary.
 
           # Compress Psiphon server_entries into a single .gz resource bundled inside the desktop JAR
-          if [ -f "app/src/main/assets/server_entries.txt" ]; then
-            gzip -9 -c app/src/main/assets/server_entries.txt > composeApp/src/desktopMain/resources/server_entries.txt.gz
-            rm -f composeApp/src/desktopMain/resources/server_entries.txt composeApp/src/desktopMain/resources/bin/server_entries.txt
+          if [ -f "app/src/main/assets/server_entries.txt.gz" ]; then
+            cp app/src/main/assets/server_entries.txt.gz composeApp/src/desktopMain/resources/server_entries.txt.gz
+          elif [ -f "app/src/main/assets/server_entries.txt" ]; then
+            gzip -9 -n -c app/src/main/assets/server_entries.txt > composeApp/src/desktopMain/resources/server_entries.txt.gz
           fi
+          rm -f composeApp/src/desktopMain/resources/server_entries.txt composeApp/src/desktopMain/resources/bin/server_entries.txt
 
           # Upstream archives are checksum-verified; sing-box is UPX-packed in a dedicated Windows step.
           echo "=== Check verified runtime binaries before packaging ==="
@@ -77,10 +79,10 @@ jobs:
         run: |
           ./gradlew.bat :composeApp:prepareSingBoxWindows :composeApp:preparePsiphonWindowsRuntime :composeApp:prepareAetherWindowsRuntime :composeApp:prepareHevWindowsRuntime :composeApp:buildCloakWindows -PskipAndroid=true --no-daemon --no-configuration-cache --console=plain
           $singBox = "composeApp/src/desktopMain/resources/bin/sing-box.exe"
-          $baseline = "composeApp/build/diagnostics/sing-box-1.14.9-uncompressed.exe"
+          $baseline = "composeApp/build/diagnostics/sing-box-1.14.10-uncompressed.exe"
           New-Item -ItemType Directory -Force -Path (Split-Path $baseline) | Out-Null
           $baselineHash = (Get-FileHash -LiteralPath $singBox -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($baselineHash -ne "3b05bed4dcbfcaf2cea3de786486d8bcc0354582b104a31db67c3a7c27ff9b2c") { throw "UPX input is not the checksum-verified Sing-box 1.14.9 executable" }
+          if ($baselineHash -ne "60b7336156e510111d69ebe58a82d3cef4f96450ee1c4aa65927bd2c4bf4f663") { throw "UPX input is not the checksum-verified Sing-box 1.14.10 executable" }
           Copy-Item -LiteralPath $singBox -Destination $baseline -Force
 
           function Pack-VerifiedExecutable([string]$path, [string]$markerPath, [string[]]$probeArgs, [string]$expectedPattern) {
@@ -88,7 +90,7 @@ jobs:
             $sig = Get-AuthenticodeSignature -FilePath $path
             if ($sig.Status -eq "Valid") { throw "Refusing to invalidate Authenticode-signed binary: $path" }
             $before = (Get-Item -LiteralPath $path).Length
-            & $env:UPX_PATH --best $path
+            & $env:UPX_PATH --best --lzma $path
             if ($LASTEXITCODE -ne 0) { throw "UPX compression failed for $path (exit=$LASTEXITCODE)" }
             $after = (Get-Item -LiteralPath $path).Length
             if ($after -ge $before) { throw "UPX did not reduce size for $path ($before -> $after bytes)" }
@@ -109,9 +111,9 @@ jobs:
             Write-Output "UPX packed $(Split-Path -Leaf $path): $before -> $after bytes (-$savedPct%)"
           }
 
-          Pack-VerifiedExecutable $singBox "composeApp/build/sing-box-upx.version" @("version") "sing-box version 1\.14\.9"
+          Pack-VerifiedExecutable $singBox "composeApp/build/sing-box-upx.version" @("version") "sing-box version 1\.14\.10"
           Pack-VerifiedExecutable "composeApp/src/desktopMain/resources/bin/psiphon-tunnel-core.exe" "composeApp/build/psiphon-upx.version" @("-h") "psiphon|Usage|config"
-          Pack-VerifiedExecutable "composeApp/src/desktopMain/resources/bin/aether.exe" "composeApp/build/aether-upx.version" @("--version") "2\.4\.0"
+          Pack-VerifiedExecutable "composeApp/src/desktopMain/resources/bin/aether.exe" "composeApp/build/aether-upx.version" @("--version") "2\.5\.0"
           Pack-VerifiedExecutable "composeApp/src/desktopMain/resources/bin/hev-socks5-tunnel.exe" "composeApp/build/hev-upx.version" @("--version") "Version:\s+2\.\d+\.\d+"
           Pack-VerifiedExecutable "composeApp/src/desktopMain/resources/bin/pt/lyrebird.exe" $null @("-h") ""
           Pack-VerifiedExecutable "composeApp/src/desktopMain/resources/bin/pt/psiphon-tunnel-core.exe" $null @("-h") ""
@@ -139,10 +141,10 @@ jobs:
           if ($versionOutput -notmatch ("Version:\s+" + [regex]::Escape($expectedVersion) + "\s+" + [regex]::Escape($expectedCommit))) { throw "HEV executable does not report the marker version ($expectedVersion $expectedCommit)" }
           $singBox = "composeApp/src/desktopMain/resources/bin/sing-box.exe"
           $singMarker = "composeApp/src/desktopMain/resources/bin/sing-box.version"
-          if (!(Test-Path $singBox) -or !(Test-Path $singMarker) -or ((Get-Content $singMarker -Raw).Trim() -ne "1.14.9")) { throw "Sing-box 1.14.9 runtime or marker missing" }
+          if (!(Test-Path $singBox) -or !(Test-Path $singMarker) -or ((Get-Content $singMarker -Raw).Trim() -ne "1.14.10")) { throw "Sing-box 1.14.10 runtime or marker missing" }
           $sbVer = (& $singBox version 2>&1 | Out-String)
           Write-Output $sbVer
-          if ($LASTEXITCODE -ne 0 -or $sbVer -notmatch "sing-box version 1\.14\.9") { throw "Sing-box runtime version mismatch ($LASTEXITCODE)" }
+          if ($LASTEXITCODE -ne 0 -or $sbVer -notmatch "sing-box version 1\.14\.10") { throw "Sing-box runtime version mismatch ($LASTEXITCODE)" }
           $upxMarker = "composeApp/build/sing-box-upx.version"
           if (!(Test-Path $upxMarker)) { throw "UPX provenance marker missing" }
           $upxMarkerText = (Get-Content $upxMarker -Raw).Trim()
@@ -153,7 +155,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Final UPX integrity test failed: $upxTest" }
           Write-Output "Final UPX verification passed: $((Get-Item $singBox).Length) bytes."
           if (!(Test-Path "composeApp/src/desktopMain/resources/bin/pt/lyrebird.exe") -or !(Test-Path "composeApp/src/desktopMain/resources/bin/pt/psiphon-tunnel-core.exe")) {
-            throw "Aether Core 2.4.0 pluggable transports missing"
+            throw "Aether Core 2.5.0 pluggable transports missing"
           }
           exit 0
 
@@ -165,7 +167,7 @@ jobs:
       - name: Upload EXE Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: AetherST-Tunnel-2.6.0-Windows-EXE
+          name: AetherST-Tunnel-2.6.1-Windows-EXE
           path: composeApp/build/compose/binaries/main-release/exe/*.exe
           compression-level: 9
           if-no-files-found: error
@@ -174,7 +176,7 @@ jobs:
       - name: Upload MSI Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: AetherST-Tunnel-2.6.0-Windows-MSI
+          name: AetherST-Tunnel-2.6.1-Windows-MSI
           path: composeApp/build/compose/binaries/main-release/msi/*.msi
           compression-level: 9
           if-no-files-found: error
@@ -192,7 +194,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           path: dist
-          pattern: AetherST-Tunnel-2.6.0-Windows-*
+          pattern: AetherST-Tunnel-2.6.1-Windows-*
           merge-multiple: true
 
       - name: Publish EXE/MSI to GitHub Release
@@ -202,11 +204,11 @@ jobs:
         run: |
           set -euo pipefail
           SHA_SHORT="$(echo "${GITHUB_SHA}" | cut -c1-7)"
-          TAG="v2.6.0-${SHA_SHORT}"
+          TAG="v2.6.1-${SHA_SHORT}"
           ls -l dist
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" --target "$GITHUB_SHA" \
-              --title "AetherST 2.6.0 (${SHA_SHORT})" \
+              --title "AetherST 2.6.1 (${SHA_SHORT})" \
               --notes "Automated build of ${GITHUB_REF_NAME} at ${SHA_SHORT}." || true
             sleep 3
           fi

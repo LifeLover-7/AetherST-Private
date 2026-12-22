@@ -58,7 +58,13 @@ object PsiphonController {
             psiphonPort = port
 
             val serverEntries = try {
-                context.assets.open("server_entries.txt").bufferedReader().readText().trim()
+                // server_entries.txt is shipped gzip-compressed (.gz) to keep the APK small.
+                val gz = runCatching { context.assets.open("server_entries.txt.gz") }.getOrNull()
+                if (gz != null) {
+                    java.util.zip.GZIPInputStream(gz).bufferedReader().readText().trim()
+                } else {
+                    context.assets.open("server_entries.txt").bufferedReader().readText().trim()
+                }
             } catch (_: Exception) { "" }
 
             val clazz = Class.forName("ca.psiphon.PsiphonTunnel")
