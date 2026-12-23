@@ -1155,9 +1155,6 @@ private fun NetworkPage(
             if (isScanning || scanProgress.isNotEmpty()) {
                 Text(if (isScanning) "${strings.WG_SCAN_PROGRESS} $scanProgress" else "", color = IosSecondaryLabel, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
             }
-            if (!isScanning && scanProgress.isNotEmpty() && scanResults.isEmpty() && !scanProgress.contains("/")) {
-                // nothing
-            }
             if (!isScanning && scanResults.isNotEmpty()) {
                 Text(strings.WG_SCAN_DONE, color = IosSecondaryLabel, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
                 for (item in scanResults.take(8)) {

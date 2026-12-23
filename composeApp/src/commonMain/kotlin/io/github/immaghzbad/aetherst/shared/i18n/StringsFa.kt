@@ -186,6 +186,7 @@ object StringsFa : AppStrings {
     override val KEEPALIVE_OFF_SUB = "خاموشه - باتری کمتر می‌خوره"
     override val KEEPALIVE_INTERVAL = "هر چند ثانیه یه پینگ (ثانیه)"
     override val VALIDATION_INTERVAL = "هر چند ثانیه چک کنه (ثانیه)"
+    override val WG_PEER = "همتای WireGuard (اختیاری)"
     override val WG_SCAN = "اسکن بهترین Endpoint (WARP / AmneziaWG)"
     override val WG_SCAN_SUB = "به Endpointها هندشیک واقعی WireGuard می‌فرسته و سریع‌ترین جواب رو انتخاب می‌کنه"
     override val WG_SCAN_TARGETS = "Endpointهای دلخواه (host:port، اختیاری)"

@@ -186,6 +186,7 @@ object StringsEn : AppStrings {
     override val KEEPALIVE_OFF_SUB = "Disabled — no keepalive (battery saver)"
     override val KEEPALIVE_INTERVAL = "Keepalive Interval (Secs)"
     override val VALIDATION_INTERVAL = "Validation Interval (Secs)"
+    override val WG_PEER = "WG Peer (optional)"
     override val WG_SCAN = "Scan best endpoint (WARP / AmneziaWG)"
     override val WG_SCAN_SUB = "Sends a real WireGuard handshake to WARP endpoints and picks the fastest answer"
     override val WG_SCAN_TARGETS = "Custom endpoints (host:port, optional)"
