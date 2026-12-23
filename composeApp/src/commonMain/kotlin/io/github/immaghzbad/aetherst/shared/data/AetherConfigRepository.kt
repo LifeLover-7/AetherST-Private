@@ -167,6 +167,7 @@ class AetherConfigRepository private constructor(private val settings: Settings)
             coreLogLevel = runCatching { AetherLogLevel.valueOf(coreLogLevelStr) }.getOrDefault(AetherLogLevel.INFO),
             peer = settings.getString("${prefix}peer", ""),
             wgPeer = settings.getString("${prefix}wg_peer", ""),
+            warpAccount = settings.getString("${prefix}warp_account", ""),
             wiwOuter = settings.getString("${prefix}wiw_outer", ""),
             wiwInner = settings.getString("${prefix}wiw_inner", ""),
             wiwScan = settings.getBoolean("${prefix}wiw_scan", true),
@@ -520,6 +521,7 @@ class AetherConfigRepository private constructor(private val settings: Settings)
         settings.putString("${prefix}core_log_level", cfg.coreLogLevel.name)
         settings.putString("${prefix}peer", cfg.peer)
         settings.putString("${prefix}wg_peer", cfg.wgPeer)
+        settings.putString("${prefix}warp_account", cfg.warpAccount)
         settings.putString("${prefix}wiw_outer", cfg.wiwOuter)
         settings.putString("${prefix}wiw_inner", cfg.wiwInner)
         settings.putBoolean("${prefix}wiw_scan", cfg.wiwScan)
@@ -1183,6 +1185,7 @@ class AetherConfigRepository private constructor(private val settings: Settings)
         settings.putBoolean("${p}quick_reconnect", cfg.quickReconnect)
         settings.putString("${p}peer", cfg.peer)
         settings.putString("${p}wg_peer", cfg.wgPeer)
+        settings.putString("${p}warp_account", cfg.warpAccount)
         settings.putString("${p}wiw_outer", cfg.wiwOuter)
         settings.putString("${p}wiw_inner", cfg.wiwInner)
         settings.putBoolean("${p}wiw_scan", cfg.wiwScan)
@@ -1411,6 +1414,7 @@ class AetherConfigRepository private constructor(private val settings: Settings)
             quickReconnect = settings.getBoolean("${p}quick_reconnect", true),
             peer = settings.getString("${p}peer", ""),
             wgPeer = settings.getString("${p}wg_peer", ""),
+            warpAccount = settings.getString("${p}warp_account", ""),
             wiwOuter = settings.getString("${p}wiw_outer", ""),
             wiwInner = settings.getString("${p}wiw_inner", ""),
             wiwScan = settings.getBoolean("${p}wiw_scan", true),

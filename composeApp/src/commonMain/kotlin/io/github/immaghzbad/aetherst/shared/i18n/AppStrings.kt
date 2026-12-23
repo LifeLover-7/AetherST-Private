@@ -199,6 +199,31 @@ interface AppStrings {
     val WG_SCAN_DONE: String
     val WG_SCAN_EMPTY: String
     val WG_SCAN_APPLIED: String
+    val WARP_SCANNER: String
+    val WARP_SCANNER_SUB: String
+    val WARP_SCAN_SHORTCUT_SUB: String
+    val WARP_ENGINE_NATIVE: String
+    val WARP_ENGINE_FALLBACK: String
+    val WARP_ACCOUNT: String
+    val WARP_ACCOUNT_READY: String
+    val WARP_ACCOUNT_NONE: String
+    val WARP_ACCOUNT_NEW: String
+    val WARP_SCAN_PROTO: String
+    val WARP_SCAN_TUN_PING: String
+    val WARP_SCAN_TUN_PING_SUB: String
+    val WARP_SCAN_SPEED: String
+    val WARP_SCAN_SPEED_SUB: String
+    val WARP_SCAN_SAMPLE: String
+    val WARP_SCAN_TIMEOUT: String
+    val WARP_SCAN_EXCLUDE: String
+    val WARP_SCAN_EXTRA: String
+    val WARP_SCAN_START: String
+    val WARP_SCAN_APPLY_BEST: String
+    val WARP_SCAN_RESULTS: String
+    val WARP_SCAN_PHASE_PORTS: String
+    val WARP_SCAN_PHASE_TUNNELS: String
+    val WARP_SCAN_PHASE_SPEED: String
+    val WARP_SCAN_LOGS: String
     val WIW_OUTER: String
     val WIW_INNER: String
     val WIW_SCAN: String

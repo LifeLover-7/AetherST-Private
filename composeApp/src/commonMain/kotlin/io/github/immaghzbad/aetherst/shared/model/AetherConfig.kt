@@ -310,6 +310,11 @@ data class AetherConfig(
     val coreLogLevel: AetherLogLevel = AetherLogLevel.INFO,
     val peer: String = "",
     val wgPeer: String = "",
+    /**
+     * Cached WARP account (id, token, X25519 keys, assigned addresses) created and used by the
+     * WARP endpoint scanner. Empty until the first scan registers one.
+     */
+    val warpAccount: String = "",
     val wiwOuter: String = "",
     val wiwInner: String = "",
     val wiwScan: Boolean = true,

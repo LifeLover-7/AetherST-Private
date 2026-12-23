@@ -513,6 +513,148 @@ val prepareSingBoxWindows = tasks.register("prepareSingBoxWindows") {
     }
 }
 
+val prepareWarpscoutWindows = tasks.register("prepareWarpscoutWindows") {
+    notCompatibleWithConfigurationCache("Downloads and verifies the pinned warpscout Windows x64 runtime")
+    group = "build setup"
+    description = "Download and verify warpscout 0.19.0 (WARP/AmneziaWG endpoint scanner) Windows amd64 executable"
+    val binDir = project.file("src/desktopMain/resources/bin")
+    val targetExe = File(binDir, "warpscout.exe")
+    val markerFile = File(binDir, "warpscout.version")
+    val version = "0.19.0"
+    val archiveSha256 = "94116bf3a5f1a27e9c042693254b1461c90fb97e699bbc9649a730955343f804"
+    val exeSha256 = "232597a2bb66c687b8a1ed60edf370fdf6cd996e3d932f7af45c71dc61d90703"
+    val archiveFile = layout.buildDirectory.file("warpscout-" + version + "-windows-amd64.zip").get().asFile
+    val downloadTemp = File(archiveFile.parentFile, archiveFile.name + ".download")
+    val tempExe = File(binDir, "warpscout.exe.tmp")
+    onlyIf { isWindowsHost }
+    inputs.property("warpscoutVersion", version)
+    inputs.property("warpscoutArchiveSha256", archiveSha256)
+    outputs.files(targetExe, markerFile)
+    doLast {
+        fun sha256(file: File): String {
+            val digest = MessageDigest.getInstance("SHA-256")
+            file.inputStream().use { input ->
+                val buffer = ByteArray(65536)
+                while (true) {
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    digest.update(buffer, 0, count)
+                }
+            }
+            return digest.digest().joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
+        }
+        fun verifyRuntimeVersion(exeFile: File) {
+            val process = ProcessBuilder(exeFile.absolutePath, "version").redirectErrorStream(true).start()
+            val output = process.inputStream.bufferedReader().use { it.readText() }
+            if (!process.waitFor(15, TimeUnit.SECONDS)) {
+                process.destroyForcibly()
+                throw IOException("warpscout version probe timed out")
+            }
+            if (process.exitValue() != 0 || !output.contains(version)) {
+                throw IOException("warpscout version probe mismatch (exit=" + process.exitValue() + "): " + output)
+            }
+        }
+        val current = targetExe.isFile && targetExe.length() > 5_000_000L &&
+            markerFile.isFile && markerFile.readText().trim() == version && sha256(targetExe) == exeSha256
+        if (current) {
+            verifyRuntimeVersion(targetExe)
+            println("warpscout " + version + " Windows amd64 runtime verified")
+        } else {
+            binDir.mkdirs()
+            targetExe.delete()
+            markerFile.delete()
+            tempExe.delete()
+            archiveFile.parentFile.mkdirs()
+            archiveFile.delete()
+            downloadTemp.delete()
+            try {
+                var verifiedArchive = false
+                var lastErr: Exception? = null
+                for (attempt in 1..3) {
+                    downloadTemp.delete()
+                    try {
+                        val urlStr = "https://github.com/vernette/warpscout/releases/download/v" + version + "/warpscout_" + version + "_windows_amd64.zip"
+                        val url = URI(urlStr).toURL()
+                        val conn = (url.openConnection() as HttpURLConnection).apply {
+                            connectTimeout = 15000
+                            readTimeout = 45000
+                            instanceFollowRedirects = true
+                            setRequestProperty("User-Agent", "AetherST-Build/2.5.7")
+                        }
+                        try {
+                            val code = conn.responseCode
+                            if (code !in 200..299) throw IOException("HTTP " + code)
+                            val expectedLen = conn.contentLengthLong
+                            conn.inputStream.use { input -> downloadTemp.outputStream().use { out -> input.copyTo(out) } }
+                            if (expectedLen >= 0L && downloadTemp.length() != expectedLen) {
+                                throw IOException("Incomplete download: " + downloadTemp.length() + "/" + expectedLen)
+                            }
+                        } catch (httpErr: Exception) {
+                            conn.disconnect()
+                            downloadTemp.delete()
+                            val curlProc = ProcessBuilder("curl", "-fsSL", "--connect-timeout", "15", "--max-time", "120", "-o", downloadTemp.absolutePath, urlStr)
+                                .redirectErrorStream(true)
+                                .start()
+                            val curlOut = curlProc.inputStream.bufferedReader().use { it.readText() }
+                            if (!curlProc.waitFor(125, TimeUnit.SECONDS) || curlProc.exitValue() != 0) {
+                                runCatching { curlProc.destroyForcibly() }
+                                throw IOException("HTTP and curl download failed (" + (httpErr.message ?: "err") + "): " + curlOut, httpErr)
+                            }
+                        } finally {
+                            conn.disconnect()
+                        }
+                        val actualArchiveSha = sha256(downloadTemp)
+                        if (actualArchiveSha != archiveSha256) {
+                            throw IOException("warpscout v" + version + " archive SHA-256 mismatch: " + actualArchiveSha)
+                        }
+                        if (!downloadTemp.renameTo(archiveFile)) throw IOException("Could not stage warpscout archive")
+                        verifiedArchive = true
+                        break
+                    } catch (e: Exception) {
+                        lastErr = e
+                        downloadTemp.delete()
+                        if (attempt < 3) Thread.sleep(750L * attempt)
+                    }
+                }
+                if (!verifiedArchive) {
+                    throw IOException("Failed downloading warpscout v" + version + ": " + (lastErr?.message ?: "unknown"), lastErr)
+                }
+                var foundExe = false
+                ZipInputStream(archiveFile.inputStream()).use { zip ->
+                    var entry = zip.nextEntry
+                    while (entry != null) {
+                        if (!entry.isDirectory) {
+                            val leaf = entry.name.replace('\\', '/').substringAfterLast('/').lowercase()
+                            if (leaf == "warpscout.exe") {
+                                tempExe.outputStream().use { output -> zip.copyTo(output) }
+                                foundExe = true
+                                break
+                            }
+                        }
+                        zip.closeEntry()
+                        entry = zip.nextEntry
+                    }
+                }
+                if (!foundExe || sha256(tempExe) != exeSha256) {
+                    throw IOException("Extracted warpscout.exe failed SHA-256 verification")
+                }
+                if (!tempExe.renameTo(targetExe)) throw IOException("Could not install verified warpscout.exe")
+                markerFile.writeText(version)
+                verifyRuntimeVersion(targetExe)
+                println("Installed and verified warpscout " + version + " Windows amd64")
+            } catch (e: Exception) {
+                tempExe.delete()
+                targetExe.delete()
+                markerFile.delete()
+                throw GradleException("warpscout Windows runtime update failed: " + e.message, e)
+            } finally {
+                archiveFile.delete()
+                downloadTemp.delete()
+            }
+        }
+    }
+}
+
 val preparePsiphonWindowsRuntime = tasks.register("preparePsiphonWindowsRuntime") {
     notCompatibleWithConfigurationCache("Downloads and verifies a platform runtime during packaging")
     group = "build setup"
@@ -767,7 +909,7 @@ val prepareAetherWindowsRuntime = tasks.register("prepareAetherWindowsRuntime") 
 
 val prepareDesktopAppResources = tasks.register<Sync>("prepareDesktopAppResources") {
     notCompatibleWithConfigurationCache("Stages verified runtime binaries and routing resources for Windows packaging")
-    dependsOn(buildCloakWindows, prepareHevWindowsRuntime, preparePsiphonWindowsRuntime, prepareAetherWindowsRuntime, prepareSingBoxWindows)
+    dependsOn(buildCloakWindows, prepareHevWindowsRuntime, preparePsiphonWindowsRuntime, prepareAetherWindowsRuntime, prepareSingBoxWindows, prepareWarpscoutWindows)
     description = "Stage required Windows runtime binaries, DLLs, and routing SRS files for Compose Desktop distribution"
     into(preparedDesktopAppResourcesDir)
     from(desktopBinSourceDir) {
@@ -781,6 +923,8 @@ val prepareDesktopAppResources = tasks.register<Sync>("prepareDesktopAppResource
             "wintun.dll",
             "cloak.exe",
             "sing-box.version",
+            "warpscout.exe",
+            "warpscout.version",
             "hev-socks5-tunnel.version",
             "pt/**",
             "LICENSES/**"
@@ -795,7 +939,7 @@ val prepareDesktopAppResources = tasks.register<Sync>("prepareDesktopAppResource
 }
 
 tasks.named<ProcessResources>("desktopProcessResources") {
-    dependsOn(buildCloakWindows, prepareSingBoxWindows, prepareHevWindowsRuntime, preparePsiphonWindowsRuntime, prepareAetherWindowsRuntime)
+    dependsOn(buildCloakWindows, prepareSingBoxWindows, prepareHevWindowsRuntime, preparePsiphonWindowsRuntime, prepareAetherWindowsRuntime, prepareWarpscoutWindows)
     // Avoid duplicate bundling in JAR; appResourcesRootDir provides binaries and .srs files externally in the distribution.
     exclude("bin/**", "routing/**")
 }
@@ -878,7 +1022,7 @@ tasks.matching { it.name == "createRuntimeImage" }.configureEach {
 }
 
 tasks.matching { it.name == "desktopTest" || it.name == "desktopTestProcessResources" }.configureEach {
-    dependsOn(buildCloakWindows, prepareSingBoxWindows, prepareHevWindowsRuntime, preparePsiphonWindowsRuntime, prepareAetherWindowsRuntime)
+    dependsOn(buildCloakWindows, prepareSingBoxWindows, prepareHevWindowsRuntime, preparePsiphonWindowsRuntime, prepareAetherWindowsRuntime, prepareWarpscoutWindows)
 }
 
 tasks.matching { it.name.startsWith("prepareAppResources") }.configureEach {
