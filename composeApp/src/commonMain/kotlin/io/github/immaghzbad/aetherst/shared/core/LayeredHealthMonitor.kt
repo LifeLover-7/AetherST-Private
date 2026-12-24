@@ -144,6 +144,20 @@ object LayeredHealthMonitor {
     }
 
     /**
+     * Remaining time until an idle flow should be reclaimed, clamped to at least 1ms so a
+     * polling loop can sleep in one shot instead of waking every few seconds. This is what
+     * removes the fixed 3s/5s/10s timer ticks from every idle TCP/UDP flow of the bridge.
+     */
+    fun computeIdleWaitMs(
+        nowElapsedMs: Long,
+        lastActivityElapsedMs: Long,
+        idleTimeoutMs: Long
+    ): Long {
+        val idleFor = (nowElapsedMs - lastActivityElapsedMs).coerceAtLeast(0L)
+        return (idleTimeoutMs.coerceAtLeast(1L) - idleFor).coerceAtLeast(1L)
+    }
+
+    /**
      * Detects a stalled SOCKS5 UDP relay only while outbound packets are still recent,
      * but no reply has arrived for longer than the stale-response window. Both timestamps
      * must come from a monotonic clock (for example System.nanoTime converted to ms).

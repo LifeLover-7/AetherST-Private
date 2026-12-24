@@ -119,9 +119,12 @@ class SocksTunBridge(
         private const val CONNECT_READY_MS = 4000
         private const val SOCKS_HANDSHAKE_SO_TIMEOUT_MS = 8000
         private const val FIREFOX_SOCKS_HANDSHAKE_SO_TIMEOUT_MS = 12000
-        private const val TCP_READ_SO_TIMEOUT_MS = 15000
+        // Battery: an idle long-lived socket only needs a coarse idle check. 60s instead of
+        // 15s cuts timeout wakeups for every idle app socket kept open by the TUN.
+        private const val TCP_READ_SO_TIMEOUT_MS = 60000
         private const val BLOCK_CACHE_TTL_MS = 300000L
         private val CLOSE_SIGNAL = ByteArray(0)
+        private val HALF_CLOSE_SIGNAL = ByteArray(1)
         private fun isVoipPort(port: Int) = port in 3478..3480 || port >= 1024
         private fun daemonFactory(prefix: String): ThreadFactory {
             val counter = AtomicInteger(1)
@@ -337,7 +340,10 @@ class SocksTunBridge(
             val fos = FileOutputStream(tunDescriptor.fileDescriptor)
             while (isRunning.get()) {
                 try {
-                    val packet = tunOutputQueue.poll(500, TimeUnit.MILLISECONDS) ?: continue
+                    // Battery: block until the TUN reader queues a reply. The old 500ms timed
+                    // poll woke this thread (and the CPU) twice per second even on a fully idle
+                    // VPN; stop() interrupts the writer, so no timeout is needed.
+                    val packet = tunOutputQueue.take()
                     fos.write(packet)
                     rxBytes.addAndGet(packet.size.toLong())
                 } catch (_: InterruptedException) {
@@ -1300,6 +1306,9 @@ class SocksTunBridge(
                     myAck.set((seq + 1) and 0xFFFFFFFFL)
                     sendAck()
                     clientClosed.set(true)
+                    // Wake the (now blocking) TX writer so half-close is forwarded promptly
+                    // instead of waiting for the next data packet or idle expiry.
+                    if (queue.isEmpty()) queue.offer(HALF_CLOSE_SIGNAL)
                 } else {
                     sendAck()
                 }
@@ -1506,19 +1515,23 @@ class SocksTunBridge(
                 }
                 var sniffDone = sniffedDomain != null || !needSniff
                 while (!isClosed.get() && isRunning.get()) {
-                    // Idle flows only need a coarse wakeup: 5s instead of 2s cuts timer
-                    // wakeups for the many idle app sockets a TUN keeps open.
-                    val data = queue.poll(5, TimeUnit.SECONDS)
-                    if (data === CLOSE_SIGNAL || (data != null && data.isEmpty())) {
+                    // Battery: block until the app sends data or the flow closes. Idle expiry
+                    // is handled once by readFromSocks (SO_TIMEOUT), which closes the flow and
+                    // queues CLOSE_SIGNAL. No per-flow timed poll is needed on the TX side.
+                    val data = try {
+                        queue.take()
+                    } catch (_: InterruptedException) {
                         break
                     }
-                    if (data == null) {
+                    if (data === CLOSE_SIGNAL || data.isEmpty()) {
+                        break
+                    }
+                    if (data === HALF_CLOSE_SIGNAL) {
+                        // Client sent FIN: propagate the half-close to the upstream socket once
+                        // everything already queued has been written, while keeping the read side
+                        // open so the remaining response can still flow back to the app.
                         if (clientClosed.get() && queue.isEmpty() && outputShutdown.compareAndSet(false, true)) {
                             runCatching { sock?.shutdownOutput() }
-                        }
-                        if (SystemClock.elapsedRealtime() - lastActivity.get() > TCP_IDLE_MS) {
-                            sendFinOnce()
-                            break
                         }
                         continue
                     }
@@ -1808,17 +1821,31 @@ class SocksTunBridge(
                     return
                 }
 
-                val relayAddress = InetSocketAddress(relayHost, relayPort)
+                var relayAddress = InetSocketAddress(relayHost, relayPort)
                 val idleTimeoutMs = if (isVoipPort(serverPort)) UDP_IDLE_VOIP else UDP_IDLE_SHORT
+                // Battery: one timeout per idle window instead of a fixed 10s receive tick.
+                relaySocket.soTimeout = idleTimeoutMs.coerceIn(10_000L, 180_000L).toInt()
 
                 while (!isClosed.get() && isRunning.get()) {
-                    val payload = payloadQueue.poll(3, TimeUnit.SECONDS)
+                    // Battery: sleep until the next packet arrives or this flow actually expires.
+                    // The old fixed 3s poll woke every UDP flow 20x per minute while idle.
+                    val waitMs = io.github.immaghzbad.aetherst.shared.core.LayeredHealthMonitor
+                        .computeIdleWaitMs(
+                            nowElapsedMs = SystemClock.elapsedRealtime(),
+                            lastActivityElapsedMs = lastActivity.get(),
+                            idleTimeoutMs = idleTimeoutMs
+                        )
+                    val payload = try {
+                        payloadQueue.poll(waitMs, TimeUnit.MILLISECONDS)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
                     if (payload === CLOSE_SIGNAL || (payload != null && payload.isEmpty())) {
                         break
                     }
 
                     if (payload == null) {
-                        if (SystemClock.elapsedRealtime() - lastActivity.get() > idleTimeoutMs) {
+                        if (SystemClock.elapsedRealtime() - lastActivity.get() >= idleTimeoutMs) {
                             close()
                             break
                         }
@@ -1834,6 +1861,17 @@ class SocksTunBridge(
                         f
                     }
 
+                    // If the shared UDP ASSOCIATE control socket was closed by the upstream
+                    // (a common periodic event), silently move this live flow onto the freshly
+                    // established relay instead of sending into a dead port and forcing the app
+                    // (QUIC/WhatsApp/DNS) to stall and retry.
+                    if (sharedRelay != null) {
+                        val liveRelay = associatePool.relayFor()
+                        if (liveRelay != null) {
+                            sharedRelay = liveRelay
+                            relayAddress = liveRelay
+                        }
+                    }
                     try {
                         relaySocket.send(DatagramPacket(full, full.size, relayAddress))
                         recordUidTraffic(uid, 0L, payload.size.toLong())

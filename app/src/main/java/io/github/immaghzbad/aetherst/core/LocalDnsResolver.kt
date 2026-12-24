@@ -25,14 +25,44 @@ class LocalDnsResolver(
     private val dnsCache = DnsQueryCache()
     private val closed = AtomicBoolean(false)
 
+    /**
+     * Battery: one persistent DNS-over-TCP connection to the local SOCKS listener instead of a
+     * fresh TCP + SOCKS5 greeting + CONNECT per query. The log showed 1500+ cache misses, each
+     * opening a new `socks-wg-exit-in` flow. DNS/TCP (RFC 1035/7766) multiplexes queries on one
+     * connection; access is serialized by [tcpLock], and a stale/closed connection is replaced
+     * once on the next query.
+     */
+    private data class TcpDnsConnection(
+        val key: String,
+        val socket: Socket,
+        val input: InputStream,
+        val output: OutputStream
+    )
+    private val tcpLock = Any()
+    @Volatile private var tcpConn: TcpDnsConnection? = null
+
     fun updateUpstream(host: String, port: Int) {
         val next = host to port
         val prev = upstreamTarget
         upstreamTarget = next
+        // Any loopback listener rebind invalidates the persistent DNS/TCP socket; close the
+        // old one immediately (its port belongs to the previous exit/tunnel generation).
+        if (prev != next) {
+            closeTcpConnection()
+        }
         // Preserve cached positive DNS answers across local loopback port rebinds so
         // layer-2 session recovery does not reset dnsHit to 0 or cause DNS retry storms.
         if (prev.first != next.first) {
             dnsCache.clear()
+        }
+    }
+
+    private fun closeTcpConnection() {
+        // Closing the socket outside the lock also unblocks a reader waiting on a stale flow.
+        runCatching { tcpConn?.socket?.close() }
+        synchronized(tcpLock) {
+            runCatching { tcpConn?.socket?.close() }
+            tcpConn = null
         }
     }
 
@@ -60,6 +90,7 @@ class LocalDnsResolver(
 
     fun shutdown() {
         closed.set(true)
+        closeTcpConnection()
         dnsCache.clear()
     }
 
@@ -241,36 +272,87 @@ class LocalDnsResolver(
         readTimeoutOverrideMs: Int = socksReadTimeoutMs
     ): ByteArray? {
         if (closed.get()) return null
-        val address = runCatching { InetAddress.getByName(serverIp) }.getOrNull() ?: return null
+        val timeoutMs = readTimeoutOverrideMs.coerceIn(1_000, 15_000)
         val (currentHost, currentPort) = upstreamTarget
+        val key = "$currentHost:$currentPort|${serverIp.trim()}"
+        synchronized(tcpLock) {
+            // First attempt uses the cached connection if present; a stale connection that
+            // fails mid-query is dropped and retried exactly once on a fresh socket.
+            for (attempt in 0..1) {
+                if (closed.get()) return null
+                val existing = tcpConn?.takeIf { it.key == key && !it.socket.isClosed && it.socket.isConnected }
+                val conn = existing ?: openTcpDnsConnection(key, currentHost, currentPort, serverIp, timeoutMs)
+                if (conn == null) {
+                    if (attempt == 0) {
+                        logResolverFailure("[DnsResolver] SOCKS DNS/TCP failed server=$serverIp: connect/handshake failed")
+                    }
+                    return null
+                }
+                tcpConn = conn
+                try {
+                    conn.socket.soTimeout = timeoutMs
+                    conn.output.write(byteArrayOf((query.size shr 8).toByte(), (query.size and 0xFF).toByte()))
+                    conn.output.write(query)
+                    conn.output.flush()
+                    val lenHeader = ByteArray(2)
+                    if (!readExact(conn.input, lenHeader)) throw java.io.IOException("EOF reading DNS/TCP length")
+                    val len = ((lenHeader[0].toInt() and 0xFF) shl 8) or (lenHeader[1].toInt() and 0xFF)
+                    if (len !in 12..65_535) throw java.io.IOException("Invalid DNS/TCP response length $len")
+                    val body = ByteArray(len)
+                    if (!readExact(conn.input, body)) throw java.io.IOException("EOF reading DNS/TCP body")
+                    if (body[0] != query[0] || body[1] != query[1] || (body[2].toInt() and 0x80) == 0) {
+                        throw java.io.IOException("Malformed/out-of-order DNS/TCP response")
+                    }
+                    return body
+                } catch (e: Exception) {
+                    runCatching { conn.socket.close() }
+                    if (tcpConn === conn) tcpConn = null
+                    if (existing == null || attempt == 1) {
+                        logResolverFailure("[DnsResolver] SOCKS DNS/TCP failed server=$serverIp: ${e.localizedMessage}")
+                        return null
+                    }
+                    // Existing connection was closed by the exit while idle: retry once below.
+                }
+            }
+        }
+        return null
+    }
+
+    /** Opens a protected SOCKS5 CONNECT to `serverIp:53` and keeps the socket open for reuse. */
+    private fun openTcpDnsConnection(
+        key: String,
+        proxyHost: String,
+        proxyPort: Int,
+        serverIp: String,
+        timeoutMs: Int
+    ): TcpDnsConnection? {
+        val address = runCatching { InetAddress.getByName(serverIp) }.getOrNull() ?: return null
         val socket = Socket()
         runCatching { vpnService.protect(socket) }
         return try {
             socket.tcpNoDelay = true
-            socket.connect(InetSocketAddress(currentHost, currentPort), 2500)
-            socket.soTimeout = readTimeoutOverrideMs.coerceIn(1_000, 15_000)
+            socket.keepAlive = true
+            socket.connect(InetSocketAddress(proxyHost, proxyPort), 2500)
+            socket.soTimeout = timeoutMs
             val ins = socket.getInputStream()
             val out = socket.getOutputStream()
             out.write(byteArrayOf(5, 1, 0))
             out.flush()
             val greeting = ByteArray(2)
-            if (!readExact(ins, greeting) || greeting[0] != 5.toByte() || greeting[1] != 0.toByte()) return null
+            if (!readExact(ins, greeting) || greeting[0] != 5.toByte() || greeting[1] != 0.toByte()) {
+                runCatching { socket.close() }
+                return null
+            }
             out.write(connectRequest(address, 53))
             out.flush()
-            if (!readSocksReply(ins)) return null
-            out.write(byteArrayOf((query.size shr 8).toByte(), (query.size and 0xFF).toByte()))
-            out.write(query)
-            out.flush()
-            val lenHeader = ByteArray(2)
-            if (!readExact(ins, lenHeader)) return null
-            val len = ((lenHeader[0].toInt() and 0xFF) shl 8) or (lenHeader[1].toInt() and 0xFF)
-            if (len !in 12..65_535) return null
-            ByteArray(len).also { if (!readExact(ins, it)) return null }
-        } catch (e: Exception) {
-            logResolverFailure("[DnsResolver] SOCKS DNS/TCP failed server=$serverIp: ${e.localizedMessage}")
-            null
-        } finally {
+            if (!readSocksReply(ins)) {
+                runCatching { socket.close() }
+                return null
+            }
+            TcpDnsConnection(key, socket, ins, out)
+        } catch (_: Exception) {
             runCatching { socket.close() }
+            null
         }
     }
 

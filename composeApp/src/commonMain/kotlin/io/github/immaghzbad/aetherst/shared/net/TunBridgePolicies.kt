@@ -34,10 +34,14 @@ data class CachedDnsEntry(
  */
 class DnsQueryCache(
     private val maxEntries: Int = 1024,
-    private val minPositiveTtlSec: Long = 5L,
-    private val maxPositiveTtlSec: Long = 300L,
-    private val minNegativeTtlSec: Long = 5L,
-    private val maxNegativeTtlSec: Long = 30L,
+    // Battery: DNS misses each cost a full TCP/53 flow through the exit. Keep answers
+    // usable for at least 30s and retain short-TTL CDN/push answers up to 15 minutes
+    // (negative answers 30s..120s) so chatty system services stop re-resolving the same
+    // domains every few seconds.
+    private val minPositiveTtlSec: Long = 30L,
+    private val maxPositiveTtlSec: Long = 900L,
+    private val minNegativeTtlSec: Long = 30L,
+    private val maxNegativeTtlSec: Long = 120L,
     private val clockMs: () -> Long = { System.currentTimeMillis() }
 ) {
     private val entries = ConcurrentHashMap<DnsQuestionKey, CachedDnsEntry>()

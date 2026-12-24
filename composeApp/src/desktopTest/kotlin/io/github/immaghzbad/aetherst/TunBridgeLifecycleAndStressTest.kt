@@ -118,8 +118,37 @@ class TunBridgeLifecycleAndStressTest {
         val nx = buildDnsResponse(q, ttlSec = 600, rcode = 3, answerCount = 0)
         cache.put(q, nx)
         assertNotNull("NXDOMAIN should be short-cached", cache.getCached(q))
-        nowMs.addAndGet(31_000L)
-        assertNull("Negative cache TTL must be capped at 30s", cache.getCached(q))
+        nowMs.addAndGet(29_000L)
+        assertNotNull("Negative cache must survive a 30s burst window", cache.getCached(q))
+        nowMs.addAndGet(2_000L)
+        assertNull("Negative answer without an SOA TTL must expire after the 30s minimum", cache.getCached(q))
+    }
+
+    @Test
+    fun `dns cache keeps very short positive answers for at least 30s and long ones up to 15 minutes`() {
+        val nowMs = AtomicLong(20_000L)
+        val cache = DnsQueryCache(clockMs = { nowMs.get() })
+        val shortQ = buildDnsQuery(0x4111, "push.example")
+        cache.put(shortQ, buildDnsResponse(shortQ, ttlSec = 3))
+        nowMs.addAndGet(20_000L)
+        assertNotNull("TTL=3 answers must be retained for the 30s minimum", cache.getCached(shortQ))
+        nowMs.addAndGet(11_000L)
+        assertNull("Short answer must expire after the 30s minimum", cache.getCached(shortQ))
+
+        val longQ = buildDnsQuery(0x4222, "cdn.example")
+        cache.put(longQ, buildDnsResponse(longQ, ttlSec = 86_400))
+        nowMs.addAndGet(899_000L)
+        assertNotNull("Long-TTL answer should still be cached before 15 minutes", cache.getCached(longQ))
+        nowMs.addAndGet(2_000L)
+        assertNull("Positive cache TTL must be capped at 900s", cache.getCached(longQ))
+    }
+
+    @Test
+    fun `idle wait sleeps until expiry and never returns zero`() {
+        val monitor = io.github.immaghzbad.aetherst.shared.core.LayeredHealthMonitor
+        assertEquals(60_000L, monitor.computeIdleWaitMs(nowElapsedMs = 1_000L, lastActivityElapsedMs = 1_000L, idleTimeoutMs = 60_000L))
+        assertEquals(15_000L, monitor.computeIdleWaitMs(nowElapsedMs = 46_000L, lastActivityElapsedMs = 1_000L, idleTimeoutMs = 60_000L))
+        assertEquals(1L, monitor.computeIdleWaitMs(nowElapsedMs = 90_000L, lastActivityElapsedMs = 1_000L, idleTimeoutMs = 60_000L))
     }
 
     @Test

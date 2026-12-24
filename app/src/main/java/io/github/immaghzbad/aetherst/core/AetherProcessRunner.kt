@@ -613,6 +613,11 @@ class AetherProcessRunner(private val context: Context) {
                             writer.write(text)
                             writer.newLine()
                             writer.flush()
+                        } else {
+                            // Battery: avoid a 100% CPU busy-spin when inputProvider has no pending
+                            // input (the default provider returns "" immediately). Channel-backed
+                            // login prompts suspend in receive() and never reach this delay.
+                            delay(250.milliseconds)
                         }
                     }
                 } catch (_: Exception) {}

@@ -485,6 +485,12 @@ class AetherProcessRunner(private val context: PlatformContext) {
                     if (text.isNotEmpty()) {
                         proc.writeLine(text)
                         LogRepository.d("Sent input to binary")
+                    } else {
+                        // Battery: a provider with no pending input returns "" immediately. Without
+                        // this yield the default { "" } provider busy-spun a Dispatchers.Default
+                        // worker at 100% CPU for the whole tunnel lifetime. Channel-backed
+                        // providers still suspend inside receive(), so they are unaffected.
+                        delay(250.milliseconds)
                     }
                 }
             }
