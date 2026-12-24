@@ -176,6 +176,15 @@ class AetherVpnService : VpnService() {
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AetherST:VpnWakeLock").apply {
             setReferenceCounted(false)
         }
+        // Battery/scanner: VpnService.protect() must be available even when HEV (not
+        // SocksTunBridge) owns the TUN. Otherwise scanner probes opened while the VPN is
+        // connected enter our own TUN and never reach Cloudflare's WARP edge.
+        Bridge.protectDatagramSocket = { sock ->
+            runCatching { protect(sock) }.getOrDefault(false)
+        }
+        Bridge.protectSocket = { sock ->
+            runCatching { protect(sock) }.getOrDefault(false)
+        }
 
         scope.launch {
             ConnectionController.status.collect { status ->
@@ -992,8 +1001,11 @@ class AetherVpnService : VpnService() {
                 hevEngine = null
                 io.github.immaghzbad.aetherst.shared.platform.Bridge.getTunPerUidTraffic = null
                 io.github.immaghzbad.aetherst.shared.platform.Bridge.dropTunUidConnections = null
-                io.github.immaghzbad.aetherst.shared.platform.Bridge.protectDatagramSocket = null
-                io.github.immaghzbad.aetherst.shared.platform.Bridge.protectSocket = null
+                // Battery/scanner: keep VpnService.protect() available after teardown so a
+                // reconnect that picks HEV (instead of SocksTunBridge) still lets scanner
+                // probes bypass our TUN. Only onDestroy clears these.
+                Bridge.protectDatagramSocket = { sock -> runCatching { protect(sock) }.getOrDefault(false) }
+                Bridge.protectSocket = { sock -> runCatching { protect(sock) }.getOrDefault(false) }
                 socksBridge?.stop()
                 socksBridge = null
                 exitCoordinator.invalidateAndStopNow()
@@ -1532,6 +1544,8 @@ class AetherVpnService : VpnService() {
         unregisterPowerStateMonitor()
         runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
         wakeLock = null
+        Bridge.protectDatagramSocket = null
+        Bridge.protectSocket = null
         val manager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
         manager.cancel(NOTIFICATION_ID)
         stopForeground(STOP_FOREGROUND_REMOVE)

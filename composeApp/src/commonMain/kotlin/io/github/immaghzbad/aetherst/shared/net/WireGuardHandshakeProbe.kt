@@ -111,20 +111,22 @@ object WireGuardHandshakeProbe {
             var handshakeHash = hash(chainingKey, IDENTIFIER.toByteArray(Charsets.US_ASCII))
             handshakeHash = hash(handshakeHash, peerPublicKey)
 
-            // es = DH(ephemeral, responder_static) -> KDF1 only advances the chaining key
-            val es = WireGuardCrypto.X25519.scalarMult(ephemeralPrivate, peerPublicKey)
-            chainingKey = kdf1(chainingKey, es)
+            // WireGuard's Noise_IKpsk2 initiation transcript (matches wireguard-go
+            // CreateMessageInitiation exactly):
+            //   1. mixKey(ephemeral_public)          -> KDF1(ck, E_pub)
+            //   2. KDF2(ck, DH(E_priv, S_pub))       -> key for encrypted static key
+            //   3. KDF2(ck, DH(S_priv, S_pub))       -> key for encrypted timestamp
+            chainingKey = kdf1(chainingKey, ephemeralPublic)
             handshakeHash = hash(handshakeHash, ephemeralPublic)
 
-            // ss = DH(initiator_static, responder_static)
-            val ss = WireGuardCrypto.X25519.scalarMult(staticPrivateKey, peerPublicKey)
-
-            var (ck, key) = kdf2(chainingKey, ss)
+            val ephemeralStatic = WireGuardCrypto.X25519.scalarMult(ephemeralPrivate, peerPublicKey)
+            var (ck, key) = kdf2(chainingKey, ephemeralStatic)
             chainingKey = ck
             val encryptedStatic = WireGuardCrypto.ChaCha20Poly1305.encrypt(key, 0L, staticPublicKey, handshakeHash)
             handshakeHash = hash(handshakeHash, encryptedStatic)
 
-            val pair = kdf2(chainingKey, ss)
+            val staticStatic = WireGuardCrypto.X25519.scalarMult(staticPrivateKey, peerPublicKey)
+            val pair = kdf2(chainingKey, staticStatic)
             chainingKey = pair.first
             key = pair.second
             val encryptedTimestamp = WireGuardCrypto.ChaCha20Poly1305.encrypt(key, 0L, tai64n(nowMs), handshakeHash)
@@ -165,18 +167,18 @@ object WireGuardHandshakeProbe {
             handshakeHash = hash(handshakeHash, responderPublicKey)
 
             val ephemeral = message.copyOfRange(8, 40)
-            val es = WireGuardCrypto.X25519.scalarMult(responderPrivateKey, ephemeral)
-            chainingKey = kdf1(chainingKey, es)
+            chainingKey = kdf1(chainingKey, ephemeral)
             handshakeHash = hash(handshakeHash, ephemeral)
 
-            val ss = WireGuardCrypto.X25519.scalarMult(responderPrivateKey, initiatorStaticPublicKey)
-            val (ck1, key1) = kdf2(chainingKey, ss)
+            val ephemeralStatic = WireGuardCrypto.X25519.scalarMult(responderPrivateKey, ephemeral)
+            val (ck1, key1) = kdf2(chainingKey, ephemeralStatic)
             chainingKey = ck1
             val encryptedStatic = message.copyOfRange(40, 88)
             val staticKey = WireGuardCrypto.ChaCha20Poly1305.decrypt(key1, 0L, encryptedStatic, handshakeHash)
             handshakeHash = hash(handshakeHash, encryptedStatic)
 
-            val (ck2, key2) = kdf2(chainingKey, ss)
+            val staticStatic = WireGuardCrypto.X25519.scalarMult(responderPrivateKey, initiatorStaticPublicKey)
+            val (ck2, key2) = kdf2(chainingKey, staticStatic)
             chainingKey = ck2
             val encryptedTimestamp = message.copyOfRange(88, 116)
             val timestamp = WireGuardCrypto.ChaCha20Poly1305.decrypt(key2, 0L, encryptedTimestamp, handshakeHash)

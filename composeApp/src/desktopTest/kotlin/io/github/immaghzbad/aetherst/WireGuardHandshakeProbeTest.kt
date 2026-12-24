@@ -65,10 +65,12 @@ class WireGuardHandshakeProbeTest {
 
     @Test
     fun matchesIndependentWireGuardReferenceVector() {
-        // Reference vector generated with an independent implementation (Python
-        // hashlib.blake2s + hmac + cryptography X25519/ChaCha20Poly1305) following
-        // wireguard-go's HKDF-over-HMAC-BLAKE2s KDF. Catches self-consistent-but-wrong
-        // crypto such as keyed BLAKE2s used in place of HMAC.
+        // Reference vector generated with an independent implementation (Node.js/OpenSSL
+        // X25519 + ChaCha20-Poly1305 and Python hashlib.blake2s for HMAC/mac1) following
+        // wireguard-go CreateMessageInitiation step by step: KDF1(ck, E_pub) for mixKey,
+        // then KDF2(ck, DH(E, S)) for the static key and KDF2(ck, DH(S, S)) for the
+        // timestamp. Catches self-consistent-but-wrong crypto such as keyed BLAKE2s used
+        // in place of HMAC or a wrong Noise transcript order.
         val initPriv = ByteArray(32) { (it + 1).toByte() }
         val respPriv = ByteArray(32) { (it + 101).toByte() }
         val ephemPriv = ByteArray(32) { (it + 51).toByte() }
@@ -83,8 +85,8 @@ class WireGuardHandshakeProbeTest {
         )
         assertNotNull(msg)
         val expected = "0100000044332211c15d2265459455c9ff156e6c1da6bfb7910bb8af50f2b2f9f853ea9325259d4d" +
-            "a8422fca94de16e9bd46f07c90ff3040ac54c85dbeb0aeeae0ea4761b08b31356762afe1b96619dbd876a6d80bab0e94" +
-            "fefca08be99a99079fe4c9b651012045f1462771f821531a2f846d76237d74cb97f3c5309e057899496d1293" +
+            "628c6ddbb78e850c1ad4cee2a68a859e4c392f8572ccd082c0c0e18c9f52df207b8d9d850cb562b4d0a5987fbf02298d" +
+            "dbc2d1b96c787affe699c3692cd5c5ad689441ebc7e0e57d46b07b1ca839f386e0864242eb929574bbcc8eb6" +
             "00000000000000000000000000000000"
         assertEquals(expected, msg.joinToString("") { "%02x".format(it.toInt() and 0xff) })
     }

@@ -706,9 +706,11 @@ class WireGuardExitTunnel(
             val allowedV4 = config.allowedIpsV4.trim().ifBlank { "0.0.0.0/0" }
             val allowedV6 = config.allowedIpsV6.trim()
             val keepalive = config.persistentKeepalive.coerceIn(0, 300)
-            // Keep bridged Proton UDP-over-SOCKS5 NAT mappings alive even if the raw config uses 0 or >15s.
+            // Battery: the inner Proton WireGuard keepalive ran every 5-15s, which kept the
+            // cellular radio awake on top of the outer tunnel's keepalive. 25-60s still keeps
+            // the bridged UDP NAT mapping alive but lets the modem sleep between packets.
             val bridgedKeepalive = if (!allowDirectWarpFallback) {
-                if (keepalive <= 0) 12 else keepalive.coerceIn(5, 15)
+                if (keepalive <= 0) 25 else keepalive.coerceIn(25, 60)
             } else {
                 keepalive
             }
@@ -856,7 +858,8 @@ class WireGuardExitTunnel(
                         "[WgExit] Method 2: Chaining native Layer-2 Aether core ($endpointHost:$tryPort, noize=off) via --upstream socks5://$primarySocksHost:$primarySocksPort...",
                         "WgExit"
                     )
-                    val effectiveKeepalive = (if (keepalive > 0) keepalive else 20).coerceIn(5, 20)
+                    // Battery: same reasoning as bridgedKeepalive above (was 5-20s).
+                    val effectiveKeepalive = (if (keepalive > 0) keepalive else 25).coerceIn(25, 60)
                     val staleSecs = io.github.immaghzbad.aetherst.shared.core.LayeredHealthMonitor.computeWgStaleSecs(
                         keepaliveEnabled = true,
                         keepaliveSecs = effectiveKeepalive

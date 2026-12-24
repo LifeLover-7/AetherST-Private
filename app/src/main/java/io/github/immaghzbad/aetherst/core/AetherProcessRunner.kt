@@ -322,9 +322,14 @@ class AetherProcessRunner(private val context: Context) {
                 }
             }
 
+            // Battery: never run the outer tunnel with sub-25s keepalives (old default was 5s,
+            // presets 10-20s), and do not re-validate the data plane every 10-15s on mobile.
+            // Values saved by older app versions are raised here at runtime.
+            val effectiveKeepaliveSecs = if (config.keepaliveEnabled) config.keepalive.coerceIn(25, 300) else 0
+            val effectiveValidateSecs = config.validateSecs.coerceAtLeast(30)
             if ((config.protocol == AetherProtocol.WG) || (config.protocol == AetherProtocol.GOOL)) {
                 commandList.add("--keepalive")
-                commandList.add(if (config.keepaliveEnabled) config.keepalive.toString() else "0")
+                commandList.add(effectiveKeepaliveSecs.toString())
             }
 
             if (config.tlsGroups.isNotEmpty()) {
@@ -333,7 +338,7 @@ class AetherProcessRunner(private val context: Context) {
             }
 
             commandList.add("--validate-secs")
-            commandList.add(config.validateSecs.toString())
+            commandList.add(effectiveValidateSecs.toString())
 
             commandList.add("--reconnect-secs")
             commandList.add(config.reconnectSecs.toString())
@@ -515,16 +520,16 @@ class AetherProcessRunner(private val context: Context) {
                 }
             }
 
-            env["AETHER_WG_KEEPALIVE"] = if (config.keepaliveEnabled) config.keepalive.toString() else "0"
+            env["AETHER_WG_KEEPALIVE"] = effectiveKeepaliveSecs.toString()
             if (config.exitNodeMode != ExitNodeMode.DIRECT || config.protocol == AetherProtocol.WG || config.protocol == AetherProtocol.GOOL) {
                 env["AETHER_WG_STALE_SECS"] = io.github.immaghzbad.aetherst.shared.core.LayeredHealthMonitor.computeWgStaleSecs(
-                    keepaliveEnabled = config.keepaliveEnabled,
-                    keepaliveSecs = config.keepalive
+                    keepaliveEnabled = effectiveKeepaliveSecs > 0,
+                    keepaliveSecs = effectiveKeepaliveSecs.takeIf { it > 0 } ?: config.keepalive
                 ).toString()
             }
             env["AETHER_WG_ENDPOINT_COOLDOWN_SECS"] = config.wgEndpointCooldownSecs.toString()
-            env["AETHER_MASQUE_VALIDATE_SECS"] = config.validateSecs.toString()
-            env["AETHER_WG_VALIDATE_SECS"] = config.validateSecs.toString()
+            env["AETHER_MASQUE_VALIDATE_SECS"] = effectiveValidateSecs.toString()
+            env["AETHER_WG_VALIDATE_SECS"] = effectiveValidateSecs.toString()
             env["AETHER_MASQUE_RECONNECT_SECS"] = config.reconnectSecs.toString()
             env["AETHER_WG_RECONNECT_SECS"] = config.reconnectSecs.toString()
 

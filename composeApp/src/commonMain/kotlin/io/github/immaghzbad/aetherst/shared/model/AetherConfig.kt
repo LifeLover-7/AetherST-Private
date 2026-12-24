@@ -331,8 +331,12 @@ data class AetherConfig(
     val netstackTcpRx: Int = 0,
     val netstackTcpTx: Int = 0,
     val keepaliveEnabled: Boolean = true,
-    val keepalive: Int = 5,
-    val validateSecs: Int = 10,
+    // Battery: 5s keepalives kept the cellular modem in its high-power state almost
+    // continuously (twice per layer in chained mode). 25s is the WireGuard default.
+    val keepalive: Int = 25,
+    // Battery: the core's data-plane validation was every 10s. 60s cuts idle wakeups and
+    // probe traffic while remaining responsive to network changes (Android clamps to >= 30s).
+    val validateSecs: Int = 60,
     val reconnectSecs: Int = 2,
     val wgEndpointCooldownSecs: Int = 300,
     val noProfileRetry: Boolean = false,
