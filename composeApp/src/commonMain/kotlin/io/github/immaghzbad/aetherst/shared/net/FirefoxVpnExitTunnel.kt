@@ -139,6 +139,20 @@ internal fun edgeRaceSessionIsActive(
 ): Boolean = tunnelRunning && (!raceCancelled || (keepWinnerActive && isWinner))
 
 /**
+ * Android kills the entire app process (and the VPN service with it) when any raw [Thread]
+ * terminates with an uncaught Throwable. Every thread and worker owned by the Firefox
+ * tunnel funnels unexpected failures through this helper instead of letting them escape.
+ */
+private fun logFirefoxThreadFailure(context: String, error: Throwable) {
+    runCatching {
+        LogRepository.e(
+            "[FirefoxVpn] $context failed with ${error.javaClass.simpleName}: ${error.message}",
+            "FirefoxVpn"
+        )
+    }
+}
+
+/**
  * Battery/CPU: every HTTP/1.1 CONNECT data stream dials its own TLS connection (Fastly
  * retires H2 on TUN bursts), so creating a fresh SSLContext + TrustManagerFactory +
  * SecureRandom per stream was one of the heaviest costs of an active session. Reusing one
@@ -377,9 +391,22 @@ class FirefoxVpnExitTunnel(
                         session.close()
                     }
                 } catch (_: InterruptedException) {
+                } catch (t: Throwable) {
+                    // Never let an edge-race failure escape the thread: on Android an uncaught
+                    // Throwable terminates the whole process right at the connect stage.
+                    runCatching {
+                        synchronized(failureReasons) {
+                            failureReasons.add(
+                                "${candidate.host}:${candidate.port}: edge race error (${t.javaClass.simpleName}: ${t.message})"
+                            )
+                        }
+                    }
+                    logFirefoxThreadFailure("Edge race ${candidate.host}:${candidate.port}", t)
                 } finally {
-                    if (remaining.decrementAndGet() == 0 && !winner.isDone) {
-                        winner.complete(null)
+                    runCatching {
+                        if (remaining.decrementAndGet() == 0 && !winner.isDone) {
+                            winner.complete(null)
+                        }
                     }
                 }
             }, "FirefoxVpn-EdgeRace-$idx").apply {
@@ -594,6 +621,13 @@ class FirefoxVpnExitTunnel(
             }
             stopInternal()
             false
+        } catch (t: Throwable) {
+            // Errors (linkage/verify/OOM) must not escape a caller that runs on a raw
+            // thread; report them as a normal startup failure instead.
+            lastErrorMessage = "Firefox VPN startup failed: ${t.javaClass.simpleName}: ${t.message}"
+            logFirefoxThreadFailure("startup", t)
+            runCatching { stopInternal() }
+            false
         }
     }
 
@@ -616,29 +650,49 @@ class FirefoxVpnExitTunnel(
     }
 
     private fun submitWorker(task: () -> Unit, onRejected: () -> Unit = {}) {
+        // Guard every worker at the executor boundary: an uncaught Throwable on a pool
+        // thread tears down the whole Android process (and the VPN service with it).
+        val guarded: () -> Unit = {
+            try {
+                task()
+            } catch (t: Throwable) {
+                logFirefoxThreadFailure("Client worker", t)
+            }
+        }
         try {
-            executor.execute(task)
+            executor.execute(guarded)
         } catch (_: RejectedExecutionException) {
+            runCatching(onRejected)
+        } catch (t: Throwable) {
+            logFirefoxThreadFailure("Worker submit", t)
             runCatching(onRejected)
         }
     }
 
     private fun dispatchClient(client: Socket, handler: (Socket) -> Unit) {
-        activeClientSockets.add(client)
-        submitWorker(
-            task = {
-                try {
-                    if (isRunning.get()) handler(client)
-                } finally {
+        try {
+            activeClientSockets.add(client)
+            submitWorker(
+                task = {
+                    try {
+                        if (isRunning.get()) handler(client)
+                    } catch (t: Throwable) {
+                        logFirefoxThreadFailure("Client handler", t)
+                    } finally {
+                        activeClientSockets.remove(client)
+                        runCatching { client.close() }
+                    }
+                },
+                onRejected = {
                     activeClientSockets.remove(client)
                     runCatching { client.close() }
                 }
-            },
-            onRejected = {
-                activeClientSockets.remove(client)
-                runCatching { client.close() }
-            }
-        )
+            )
+        } catch (t: Throwable) {
+            activeClientSockets.remove(client)
+            runCatching { client.close() }
+            logFirefoxThreadFailure("dispatchClient", t)
+        }
     }
 
     fun stop() {
@@ -680,9 +734,13 @@ class FirefoxVpnExitTunnel(
         runCatching { warmHttp1Pool.closeAll() }
 
         Thread({
-            udpStreams.forEach { runCatching { it.close() } }
-            runCatching { h2?.close() }
-            runCatching { stoppedExecutor.awaitTermination(500L, TimeUnit.MILLISECONDS) }
+            try {
+                udpStreams.forEach { runCatching { it.close() } }
+                runCatching { h2?.close() }
+                runCatching { stoppedExecutor.awaitTermination(500L, TimeUnit.MILLISECONDS) }
+            } catch (t: Throwable) {
+                logFirefoxThreadFailure("Async stop", t)
+            }
         }, "FirefoxVpn-AsyncStop").apply { isDaemon = true; start() }
         if (wasRunning) {
             LogRepository.i("[FirefoxVpn] Exit node stopped.", "FirefoxVpn")
@@ -982,6 +1040,9 @@ class FirefoxVpnExitTunnel(
                     break
                 } catch (_: Exception) {
                     nextDelayMs = 45_000L
+                } catch (t: Throwable) {
+                    nextDelayMs = 45_000L
+                    logFirefoxThreadFailure("Pass renewal", t)
                 }
             }
         }
@@ -1061,6 +1122,8 @@ class FirefoxVpnExitTunnel(
                                         lOut.flush()
                                     }
                                 } catch (_: Exception) {
+                                } catch (t: Throwable) {
+                                    logFirefoxThreadFailure("Trace down", t)
                                 } finally {
                                     runCatching { localSock.shutdownOutput() }
                                 }
@@ -1080,6 +1143,8 @@ class FirefoxVpnExitTunnel(
                             }
                         }
                     } catch (_: Exception) {
+                    } catch (t: Throwable) {
+                        logFirefoxThreadFailure("Trace bridge", t)
                     } finally {
                         runCatching { serverRef.close() }
                     }
@@ -1139,6 +1204,9 @@ class FirefoxVpnExitTunnel(
                 if (isRunning.get()) {
                     LogRepository.w("[FirefoxVpn] [5/10] $lastProbeFailure", "FirefoxVpn")
                 }
+            } catch (t: Throwable) {
+                lastProbeFailure = "HTTPS trace via $targetHost:$targetPort crashed: ${t.javaClass.simpleName}: ${t.message}"
+                logFirefoxThreadFailure("Exit probe $targetHost:$targetPort", t)
             } finally {
                 runCatching { stream?.close() }
                 runCatching { bridgeServer?.close() }
@@ -1289,6 +1357,10 @@ class FirefoxVpnExitTunnel(
             } catch (e: Exception) {
                 runCatching { ssl.close() }
                 throw e
+            } catch (t: Throwable) {
+                runCatching { ssl.close() }
+                logFirefoxThreadFailure("HTTP/1.1 TLS dial $edgeHost:$edgePort", t)
+                throw IllegalStateException("HTTP/1.1 TLS dial failed: ${t.javaClass.simpleName}: ${t.message}")
             }
         }
 
@@ -1362,7 +1434,16 @@ class FirefoxVpnExitTunnel(
                     lastStageFailure = "TLS/Verify failed (${e.javaClass.simpleName}): ${e.message}"
                     LogRepository.w("[FirefoxVpn] Edge TLS handshake/verification to $edgeHost:$edgePort failed: ${e.javaClass.simpleName}: ${e.message}", "FirefoxVpn")
                 }
-                close()
+                runCatching { close() }
+                false
+            } catch (t: Throwable) {
+                // LinkageError / VerifyError from platform TLS classes must fail this edge,
+                // not kill the process on Android.
+                runCatching {
+                    lastStageFailure = "TLS/Verify crashed (${t.javaClass.simpleName}): ${t.message}"
+                    runCatching { close() }
+                }
+                logFirefoxThreadFailure("Edge TLS session $edgeHost:$edgePort", t)
                 false
             }
         }
@@ -1584,58 +1665,75 @@ class FirefoxVpnExitTunnel(
                         if (lastStageFailure.isNullOrBlank()) lastStageFailure = reason
                         LogRepository.w("[FirefoxVpn] Edge $edgeHost:$edgePort $reason", "FirefoxVpn")
                     }
+                } catch (t: Throwable) {
+                    runCatching {
+                        if (!closed.get()) {
+                            lastStageFailure = "H2 reader crashed (${t.javaClass.simpleName}: ${t.message})"
+                        }
+                    }
+                    logFirefoxThreadFailure("H2 reader $edgeHost:$edgePort", t)
                 } finally {
-                    close()
+                    runCatching { close() }
                 }
             }
         }
 
         private fun startH2KeepaliveLoop() {
             thread(start = true, isDaemon = true, name = "FirefoxVPN-H2Keepalive") {
-                var pingCounter = 0L
-                while (!closed.get() && runningCheck() && lifecycle.canOpenStreams()) {
-                    try {
-                        Thread.sleep(5_000L)
-                    } catch (_: InterruptedException) {
-                        break
-                    }
-                    if (closed.get() || !runningCheck() || !lifecycle.canOpenStreams()) break
-                    val now = System.currentTimeMillis()
-                    if (now - lastFrameReceivedAtMs.get() < 20_000L) continue
-
-                    val seq = ++pingCounter
-                    val pingBytes = ByteArray(8) { i -> ((seq ushr (56 - i * 8)) and 0xFF).toByte() }
-                    val ackBefore = lastPingAckAtMs.get()
-                    val sentOk = runCatching {
-                        synchronized(writeLock) {
-                            val out = rawOut ?: return@runCatching false
-                            writeFrameLocked(out, type = 0x06, flags = 0x00, streamId = 0, payload = pingBytes)
-                            out.flush()
-                            true
-                        }
-                    }.getOrDefault(false)
-                    if (!sentOk) {
-                        lastStageFailure = "H2 keepalive PING write failed"
-                        close()
-                        break
-                    }
-
-                    val ackDeadline = System.currentTimeMillis() + 5_000L
-                    while (!closed.get() && runningCheck() && System.currentTimeMillis() < ackDeadline) {
-                        if (lastPingAckAtMs.get() > ackBefore || lastFrameReceivedAtMs.get() >= now) {
+                try {
+                    var pingCounter = 0L
+                    while (!closed.get() && runningCheck() && lifecycle.canOpenStreams()) {
+                        try {
+                            Thread.sleep(5_000L)
+                        } catch (_: InterruptedException) {
                             break
                         }
-                        runCatching { Thread.sleep(200L) }
+                        if (closed.get() || !runningCheck() || !lifecycle.canOpenStreams()) break
+                        val now = System.currentTimeMillis()
+                        if (now - lastFrameReceivedAtMs.get() < 20_000L) continue
+
+                        val seq = ++pingCounter
+                        val pingBytes = ByteArray(8) { i -> ((seq ushr (56 - i * 8)) and 0xFF).toByte() }
+                        val ackBefore = lastPingAckAtMs.get()
+                        val sentOk = runCatching {
+                            synchronized(writeLock) {
+                                val out = rawOut ?: return@runCatching false
+                                writeFrameLocked(out, type = 0x06, flags = 0x00, streamId = 0, payload = pingBytes)
+                                out.flush()
+                                true
+                            }
+                        }.getOrDefault(false)
+                        if (!sentOk) {
+                            lastStageFailure = "H2 keepalive PING write failed"
+                            close()
+                            break
+                        }
+
+                        val ackDeadline = System.currentTimeMillis() + 5_000L
+                        while (!closed.get() && runningCheck() && System.currentTimeMillis() < ackDeadline) {
+                            if (lastPingAckAtMs.get() > ackBefore || lastFrameReceivedAtMs.get() >= now) {
+                                break
+                            }
+                            runCatching { Thread.sleep(200L) }
+                        }
+                        if (!closed.get() && runningCheck() &&
+                            lastPingAckAtMs.get() <= ackBefore &&
+                            (System.currentTimeMillis() - lastFrameReceivedAtMs.get()) >= 25_000L
+                        ) {
+                            lastStageFailure = "H2 keepalive PING timeout (25s idle without peer response)"
+                            LogRepository.w("[FirefoxVpn] Edge $edgeHost:$edgePort H2 keepalive timed out; closing stale session", "FirefoxVpn")
+                            close()
+                            break
+                        }
                     }
-                    if (!closed.get() && runningCheck() &&
-                        lastPingAckAtMs.get() <= ackBefore &&
-                        (System.currentTimeMillis() - lastFrameReceivedAtMs.get()) >= 25_000L
-                    ) {
-                        lastStageFailure = "H2 keepalive PING timeout (25s idle without peer response)"
-                        LogRepository.w("[FirefoxVpn] Edge $edgeHost:$edgePort H2 keepalive timed out; closing stale session", "FirefoxVpn")
-                        close()
-                        break
+                } catch (t: Throwable) {
+                    runCatching {
+                        if (!closed.get()) {
+                            lastStageFailure = "H2 keepalive crashed (${t.javaClass.simpleName}: ${t.message})"
+                            close()
+                        }
                     }
+                    logFirefoxThreadFailure("H2 keepalive $edgeHost:$edgePort", t)
                 }
             }
         }
@@ -2241,6 +2339,10 @@ class FirefoxVpnExitTunnel(
                     server.accept()
                 } catch (_: Exception) {
                     break
+                } catch (t: Throwable) {
+                    logFirefoxThreadFailure("SOCKS5 accept", t)
+                    if (!isRunning.get() || server.isClosed || t is Error) break
+                    continue
                 }
                 dispatchClient(client, ::handleSocks5Client)
             }
@@ -2376,6 +2478,8 @@ class FirefoxVpnExitTunnel(
                 }
             }
         } catch (_: Exception) {
+        } catch (t: Throwable) {
+            logFirefoxThreadFailure("SOCKS5 client", t)
         } finally {
             runCatching { client.close() }
         }
@@ -2390,6 +2494,8 @@ class FirefoxVpnExitTunnel(
                     out.flush()
                 }
             } catch (_: Exception) {
+            } catch (t: Throwable) {
+                logFirefoxThreadFailure("Client download pipe", t)
             } finally {
                 runCatching { client.shutdownOutput() }
             }
@@ -2424,6 +2530,9 @@ class FirefoxVpnExitTunnel(
                     submitWorker(task = { handleSocks5UdpDatagram(ds, clientAddr, raw) })
                 } catch (_: Exception) {
                     if (!isRunning.get() || ds.isClosed) break
+                } catch (t: Throwable) {
+                    logFirefoxThreadFailure("UDP DoH relay", t)
+                    if (!isRunning.get() || ds.isClosed || t is Error) break
                 }
             }
         }
@@ -2866,6 +2975,10 @@ class FirefoxVpnExitTunnel(
                     server.accept()
                 } catch (_: Exception) {
                     break
+                } catch (t: Throwable) {
+                    logFirefoxThreadFailure("HTTP proxy accept", t)
+                    if (!isRunning.get() || server.isClosed || t is Error) break
+                    continue
                 }
                 dispatchClient(client, ::handleHttpProxyClient)
             }
@@ -2912,6 +3025,8 @@ class FirefoxVpnExitTunnel(
             client.soTimeout = 0
             pipeClientAndH2Stream(client, ins, out, stream)
         } catch (_: Exception) {
+        } catch (t: Throwable) {
+            logFirefoxThreadFailure("HTTP proxy client", t)
         } finally {
             runCatching { client.close() }
         }
@@ -3275,6 +3390,8 @@ class FirefoxVpnExitTunnel(
             thread(start = true, isDaemon = true, name = "FirefoxVPN-RemoteSettingsRefresh") {
                 try {
                     fetchAndStoreRemoteSettings(socksHost, socksPort, workingDir, timeoutSec = 4L)
+                } catch (t: Throwable) {
+                    logFirefoxThreadFailure("Remote Settings refresh", t)
                 } finally {
                     remoteSettingsRefreshInFlight.set(false)
                 }

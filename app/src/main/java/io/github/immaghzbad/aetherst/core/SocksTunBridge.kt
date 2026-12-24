@@ -351,6 +351,11 @@ class SocksTunBridge(
                 } catch (e: Exception) {
                     LogRepository.w("TUN write error: ${e.message}")
                     if (!isRunning.get()) break
+                } catch (e: Throwable) {
+                    // An uncaught Error on a raw thread kills the whole Android process.
+                    LogRepository.e("TUN write fatal error: ${e.javaClass.simpleName}: ${e.message}")
+                    recordUpstreamAttempt(false, "TUN write fatal: ${e.javaClass.simpleName}")
+                    break
                 }
             }
         }, "Aether-TunWriter").apply {
@@ -369,6 +374,10 @@ class SocksTunBridge(
                     processPacket(buffer, n)
                 } catch (e: Exception) {
                     if (isRunning.get()) LogRepository.w("TUN read error: ${e.message}")
+                } catch (e: Throwable) {
+                    LogRepository.e("TUN read fatal error: ${e.javaClass.simpleName}: ${e.message}")
+                    if (isRunning.get()) recordUpstreamAttempt(false, "TUN read fatal: ${e.javaClass.simpleName}")
+                    break
                 }
             }
         }, "Aether-TunReader").apply {
@@ -624,6 +633,10 @@ class SocksTunBridge(
                         if (n <= 0) break
                     }
                 } catch (_: Exception) {
+                } catch (t: Throwable) {
+                    runCatching {
+                        LogRepository.e("[TunBridge] Assoc watch failed: ${t.javaClass.simpleName}: ${t.message}")
+                    }
                 } finally {
                     invalidateControlSocket(socket, epoch)
                 }

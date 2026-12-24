@@ -69,12 +69,29 @@ class LocalSocksProxyServer(
                     while (isRunning.get()) {
                         val client = serverSocket?.accept() ?: break
                         try {
-                            executor.execute { handleRelay(client) }
+                            executor.execute {
+                                try {
+                                    handleRelay(client)
+                                } catch (t: Throwable) {
+                                    runCatching {
+                                        LogRepository.e("[SockProxy] Relay worker failed: ${t.javaClass.simpleName}: ${t.message}")
+                                    }
+                                }
+                            }
                         } catch (_: Exception) {
+                            runCatching { client.close() }
+                        } catch (t: Throwable) {
+                            runCatching {
+                                LogRepository.e("[SockProxy] Worker submit failed: ${t.javaClass.simpleName}: ${t.message}")
+                            }
                             runCatching { client.close() }
                         }
                     }
                 } catch (_: Exception) {
+                } catch (t: Throwable) {
+                    runCatching {
+                        LogRepository.e("[SockProxy] Accept loop failed: ${t.javaClass.simpleName}: ${t.message}")
+                    }
                 } finally {
                     stop()
                 }
@@ -372,6 +389,10 @@ class LocalSocksProxyServer(
             }
         } catch (e: Exception) {
             LogRepository.w("[SockProxy] Relay failed: ${e.localizedMessage}")
+        } catch (t: Throwable) {
+            runCatching {
+                LogRepository.e("[SockProxy] Relay crashed: ${t.javaClass.simpleName}: ${t.message}")
+            }
         } finally {
             if (targetSocket != null) {
                 activeSockets.remove(targetSocket)
@@ -435,6 +456,11 @@ class LocalSocksProxyServer(
                         upstreamUdp.send(DatagramPacket(pkt.data, pkt.offset, pkt.length, upstreamAddr))
                     } catch (_: Exception) {
                         break
+                    } catch (t: Throwable) {
+                        runCatching {
+                            LogRepository.e("[SockProxy] UDP up thread failed: ${t.javaClass.simpleName}: ${t.message}")
+                        }
+                        break
                     }
                 }
             }, "SockProxy-UdpUp").apply { isDaemon = true; start() }
@@ -448,6 +474,11 @@ class LocalSocksProxyServer(
                         val dest = clientUdpEndpoint.get() ?: continue
                         clientUdp.send(DatagramPacket(pkt.data, pkt.offset, pkt.length, dest))
                     } catch (_: Exception) {
+                        break
+                    } catch (t: Throwable) {
+                        runCatching {
+                            LogRepository.e("[SockProxy] UDP down thread failed: ${t.javaClass.simpleName}: ${t.message}")
+                        }
                         break
                     }
                 }
@@ -514,8 +545,12 @@ class LocalSocksProxyServer(
                 out.flush()
             }
         } catch (_: Exception) {
+        } catch (t: Throwable) {
+            runCatching {
+                LogRepository.e("[SockProxy] Pipe failed: ${t.javaClass.simpleName}: ${t.message}")
+            }
         } finally {
-            onEof()
+            runCatching { onEof() }
         }
     }
 
