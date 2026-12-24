@@ -315,6 +315,13 @@ data class AetherConfig(
      * WARP endpoint scanner. Empty until the first scan registers one.
      */
     val warpAccount: String = "",
+    /**
+     * When enabled (WG / GOOL), connecting first runs a real WARP endpoint scan and, as soon as an
+     * endpoint answers under [autoWarpScanMaxMs], stores it in [wgPeer] and connects with it.
+     */
+    val autoWarpScan: Boolean = true,
+    /** Latency ceiling (milliseconds) for the automatic pre-connect endpoint scan. */
+    val autoWarpScanMaxMs: Int = 70,
     val wiwOuter: String = "",
     val wiwInner: String = "",
     val wiwScan: Boolean = true,

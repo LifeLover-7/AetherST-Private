@@ -70,6 +70,10 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
     private var lastEngineRx = 0L
     private var prevTotalTx = 0L
     private var prevTotalRx = 0L
+    /** Monotonic timestamp of the previous traffic sample, used to normalise bytes -> bytes/sec. */
+    private var lastTrafficSampleMs = 0L
+    /** Monotonic timestamp of the previous TrafficStats fallback sample. */
+    private var lastStatsSampleMs = 0L
     private var hasManualTraffic = false
     private var useTrafficStatsFallback = true
     private val proxyLock = Any()
@@ -183,7 +187,21 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
                 notifyStatusChanged(appContext, ConnectionStatus.ERROR)
                 return
             }
-            val config = AetherConfigRepository.getInstance(getSettings(PlatformContext(appContext))).config.value.effectiveZeroTrustConfig()
+            // Optional: real WARP endpoint scan before connecting (WG / GOOL). The first endpoint
+            // under autoWarpScanMaxMs is stored in wgPeer, so the config read below picks it up.
+            val preScanRepo = AetherConfigRepository.getInstance(getSettings(PlatformContext(appContext)))
+            if (io.github.immaghzbad.aetherst.shared.net.AutoWarpScan.isEligible(preScanRepo.config.value)) {
+                try {
+                    io.github.immaghzbad.aetherst.shared.net.AutoWarpScan.maybeScanAndApply(preScanRepo) { line ->
+                        LogRepository.i(line, "AutoWarpScan")
+                    }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    LogRepository.w("[AutoWarpScan] skipped: ${e.message ?: e.javaClass.simpleName}", "AutoWarpScan")
+                }
+            }
+            val config = preScanRepo.config.value.effectiveZeroTrustConfig()
             var effectiveConfig = computeMobileResourceConfig(config)
 
             if (effectiveConfig.exitNodeMode != ExitNodeMode.PSIPHON_POOL) {
@@ -2148,6 +2166,8 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
         lastEngineRx = 0L
         prevTotalTx = 0L
         prevTotalRx = 0L
+        lastTrafficSampleMs = 0L
+        lastStatsSampleMs = 0L
         baseTx = 0L
         baseRx = 0L
     }
@@ -2160,10 +2180,19 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
         val currentRx = if (rawRx < 0) 0L else rawRx
         val diffTx = (currentTx - baseTx).coerceAtLeast(0)
         val diffRx = (currentRx - baseRx).coerceAtLeast(0)
-        val uploadSpeed = (diffTx - prevTotalTx).coerceAtLeast(0).toDouble()
-        val downloadSpeed = (diffRx - prevTotalRx).coerceAtLeast(0).toDouble()
+        val deltaTx = (diffTx - prevTotalTx).coerceAtLeast(0)
+        val deltaRx = (diffRx - prevTotalRx).coerceAtLeast(0)
         prevTotalTx = diffTx
         prevTotalRx = diffRx
+        val nowMs = SystemClock.elapsedRealtime()
+        val dtMs = if (lastStatsSampleMs > 0L) nowMs - lastStatsSampleMs else 0L
+        lastStatsSampleMs = nowMs
+        // Bytes accumulated since the previous sample are averaged over the real elapsed time.
+        // TrafficStats is polled every few seconds (to save battery), so treating the delta as
+        // a one-second value used to inflate the speedometer by the polling interval (2-3x).
+        val perSecond = if (dtMs in 1L..60_000L) 1000.0 / dtMs.toDouble() else 0.0
+        val uploadSpeed = deltaTx * perSecond
+        val downloadSpeed = deltaRx * perSecond
         Bridge.trafficOverride.value = SessionTraffic(diffTx, diffRx, uploadSpeed, downloadSpeed)
     }
 
@@ -2179,6 +2208,7 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
                 accumulatedRx = 0L
                 prevTotalTx = 0L
                 prevTotalRx = 0L
+                lastTrafficSampleMs = 0L
                 Bridge.trafficOverride.value = SessionTraffic(0, 0, 0.0, 0.0)
                 return
             }
@@ -2192,10 +2222,18 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
         lastEngineRx = safeRx
         val totalTx = accumulatedTx + safeTx
         val totalRx = accumulatedRx + safeRx
-        val uploadSpeed = (totalTx - prevTotalTx).coerceAtLeast(0).toDouble()
-        val downloadSpeed = (totalRx - prevTotalRx).coerceAtLeast(0).toDouble()
+        val deltaTx = (totalTx - prevTotalTx).coerceAtLeast(0)
+        val deltaRx = (totalRx - prevTotalRx).coerceAtLeast(0)
         prevTotalTx = totalTx
         prevTotalRx = totalRx
+        val nowMs = SystemClock.elapsedRealtime()
+        val dtMs = if (lastTrafficSampleMs > 0L) nowMs - lastTrafficSampleMs else 0L
+        lastTrafficSampleMs = nowMs
+        // The tunnel stats job polls every ~3s under load and backs off when idle; normalise the
+        // byte delta by the real elapsed time so the displayed speed is bytes/sec, not bytes/tick.
+        val perSecond = if (dtMs in 1L..60_000L) 1000.0 / dtMs.toDouble() else 0.0
+        val uploadSpeed = deltaTx * perSecond
+        val downloadSpeed = deltaRx * perSecond
         Bridge.trafficOverride.value = SessionTraffic(totalTx, totalRx, uploadSpeed, downloadSpeed)
     }
 }

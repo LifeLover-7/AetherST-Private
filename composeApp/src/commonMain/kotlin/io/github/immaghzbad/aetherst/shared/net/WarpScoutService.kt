@@ -1,6 +1,7 @@
 package io.github.immaghzbad.aetherst.shared.net
 
 import io.github.immaghzbad.aetherst.shared.data.LogRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -408,6 +409,7 @@ object WarpScoutService {
         var resultProto = options.proto
         var total = 0
         try {
+            runCatching {
             process.inputStream.bufferedReader().forEachLine { line ->
                 val t = line.trim()
                 if (t.isEmpty()) return@forEachLine
@@ -449,6 +451,10 @@ object WarpScoutService {
                     }
                     "error" -> onLog("error: ${ev.str("error")}")
                 }
+            }
+            }.onFailure { t ->
+                // cancelActive() destroys the process, which closes its stdout; that is expected.
+                if (!cancelRequested) onLog("scan stream ended: ${t.javaClass.simpleName}")
             }
             runCatching { process.waitFor() }
             stderrThread.join(1500)
@@ -510,14 +516,19 @@ object WarpScoutService {
     // In-app fallback (Android / engine binary missing)
     // ---------------------------------------------------------------------------------------
 
+    /**
+     * Candidate IPv4 addresses: every pool's `.1` first (these almost always host a WARP
+     * responder), then random hosts from each /24 up to [samplePerSubnet].
+     */
     internal fun sampledTargets(samplePerSubnet: Int, random: Random = Random.Default): List<String> {
         val perSubnet = samplePerSubnet.coerceIn(1, 256)
-        val out = LinkedHashSet<String>()
-        for (prefix in POOLS_V4) {
+        val nets = POOLS_V4.mapNotNull { prefix ->
             val parts = prefix.substringBefore("/").split(".")
-            if (parts.size != 4) continue
-            val net = "${parts[0]}.${parts[1]}.${parts[2]}"
-            out.add("$net.1")
+            if (parts.size == 4) "${parts[0]}.${parts[1]}.${parts[2]}" else null
+        }
+        val out = LinkedHashSet<String>()
+        for (net in nets) out.add("$net.1")
+        for (net in nets) {
             var attempts = 0
             while (out.count { it.startsWith("$net.") } < perSubnet && attempts < 1000) {
                 attempts++
@@ -527,33 +538,67 @@ object WarpScoutService {
         return out.toList()
     }
 
-    private suspend fun scanWithInAppProbe(
+    /** Ports tried first on every address; these are the four Cloudflare WARP listens on. */
+    private val PRIMARY_FIRST: List<Int> = listOf(2408, 500, 1701, 4500)
+
+    /** Remaining ports in probing order, with 2408/500/1701/4500 removed. */
+    private val SECONDARY_PORTS: List<Int> = EXTENDED_PORTS
+
+    private const val PROBE_WORKERS = 10
+    private const val SECONDARY_CHUNK = 12
+
+    /**
+     * In-app scan used on Android (and whenever the warpscout binary is unavailable).
+     *
+     * It sends real WireGuard handshake initiations signed with the registered WARP account to
+     * every candidate address: the four primary WARP ports are probed in parallel first, then
+     * the extended port list in parallel chunks of [SECONDARY_CHUNK]. The first answering port
+     * is measured two more times to estimate packet loss. This is a handshake/data-plane-less
+     * probe: no tunnel ping, exit location or speed test (those need the native engine).
+     */
+    internal suspend fun scanWithInAppProbe(
         acc: WarpAccount,
         options: WarpScoutOptions,
-        onProgress: (WarpScoutProgress) -> Unit,
-        onEndpoint: (WarpScoutEndpoint) -> Unit,
-        onLog: (String) -> Unit
+        onProgress: (WarpScoutProgress) -> Unit = {},
+        onEndpoint: (WarpScoutEndpoint) -> Unit = {},
+        onLog: (String) -> Unit = {}
     ): WarpScoutSummary {
         val hosts = sampledTargets(options.samplePerSubnet)
         val total = hosts.size
         onLog("In-app probe: $total addresses x ${ALL_PORTS.size} ports (handshake only, no tunnel)")
         onProgress(WarpScoutProgress(phase = "ports", done = 0, total = total))
-        val timeoutMs = options.timeoutSec.coerceIn(1, 15) * 1000
+        // Primary batch is capped low so a silent (dropped) port does not stall the scan.
+        val primaryTimeoutMs = options.timeoutSec.coerceIn(1, 15).coerceAtMost(2) * 1000
+        val secondaryTimeoutMs = options.timeoutSec.coerceIn(1, 15).coerceAtMost(1) * 1000
         val hostIterator = hosts.iterator()
         val lock = Any()
         var doneHosts = 0
+        var started = 0
         val results = mutableListOf<WarpScoutEndpoint>()
         coroutineScope {
-            val workers = List(8) {
+            val workers = List(PROBE_WORKERS) {
                 async(Dispatchers.IO) {
                     while (true) {
                         val host = synchronized(lock) {
-                            if (cancelRequested || !hostIterator.hasNext()) null else hostIterator.next()
+                            if (cancelRequested || !hostIterator.hasNext()) null else hostIterator.next().also {
+                                started++
+                                onProgress(WarpScoutProgress(phase = "ports", done = doneHosts, total = total, message = "probing $it"))
+                            }
                         } ?: break
-                        val found = probeHost(acc, host, timeoutMs)
+                        val found = try {
+                            probeHost(acc, host, primaryTimeoutMs, secondaryTimeoutMs)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Throwable) {
+                            synchronized(lock) { onLog("probe $host failed: ${e.javaClass.simpleName}") }
+                            null
+                        }
                         synchronized(lock) {
                             doneHosts++
-                            if (found != null) results.add(found)
+                            if (found != null) {
+                                results.add(found)
+                                onLog("hit ${found.endpoint} rtt=${found.pingMs?.let { "${it.toLong()}ms" } ?: "?"} loss=${found.lossPct}%")
+                            }
                             onProgress(WarpScoutProgress(phase = "tunnels", done = doneHosts, total = total))
                         }
                         if (found != null) onEndpoint(found)
@@ -563,7 +608,7 @@ object WarpScoutService {
             workers.awaitAll()
         }
         val ordered = orderEndpoints(results.toList())
-        LogRepository.i("[WarpScout] in-app probe: ${ordered.size} working of $total")
+        LogRepository.i("[WarpScout] in-app probe: ${ordered.size} working of $total (started=$started)")
         return WarpScoutSummary(
             working = ordered,
             best = ordered.firstOrNull()?.endpoint,
@@ -574,34 +619,51 @@ object WarpScoutService {
     }
 
     /**
-     * Scans one address: tries the WARP port list in small parallel batches until the first port
-     * answers a real WireGuard handshake, then repeats the handshake twice to estimate loss.
+     * Probes one address: primary WARP ports in parallel, then the extended list in chunks.
+     * Stops at the first port that answers a real WireGuard handshake response.
      */
-    private suspend fun probeHost(acc: WarpAccount, host: String, timeoutMs: Int): WarpScoutEndpoint? {
+    private suspend fun probeHost(
+        acc: WarpAccount,
+        host: String,
+        primaryTimeoutMs: Int,
+        secondaryTimeoutMs: Int
+    ): WarpScoutEndpoint? {
         var workingPort = -1
         var firstRtt = -1L
-        for (batch in ALL_PORTS.chunked(4)) {
-            if (cancelRequested) return null
+
+        suspend fun probeBatch(ports: List<Int>, timeoutMs: Int): Boolean {
+            if (cancelRequested || ports.isEmpty()) return false
             val outcomes = coroutineScope {
-                batch.map { port ->
-                    async(Dispatchers.IO) { port to probeOnce(acc, host, port, timeoutMs) }
-                }.awaitAll()
+                ports.map { port -> async(Dispatchers.IO) { port to probeOnce(acc, host, port, timeoutMs) } }.awaitAll()
             }
             val hit = outcomes.filter { it.second > 0L }.minByOrNull { it.second }
             if (hit != null) {
                 workingPort = hit.first
                 firstRtt = hit.second
-                break
+                return true
             }
+            return false
+        }
+
+        if (probeBatch(PRIMARY_FIRST, primaryTimeoutMs)) {
+            // answered on a primary port
+        } else {
+            var found = false
+            for (chunk in SECONDARY_PORTS.chunked(SECONDARY_CHUNK)) {
+                if (cancelRequested) break
+                if (probeBatch(chunk, secondaryTimeoutMs)) { found = true; break }
+            }
+            if (!found) return null
         }
         if (workingPort < 0) return null
+
         // Two more handshakes to estimate packet loss on the endpoint that answered.
         var okCount = 1
         var rttSum = firstRtt
         val attempts = 3
         for (i in 1 until attempts) {
             if (cancelRequested) break
-            val rtt = probeOnce(acc, host, workingPort, timeoutMs)
+            val rtt = probeOnce(acc, host, workingPort, primaryTimeoutMs)
             if (rtt > 0L) { okCount++; rttSum += rtt }
         }
         val lossPct = ((attempts - okCount) * 1000 / attempts) / 10.0

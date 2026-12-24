@@ -80,6 +80,7 @@ actual object ConnectionController {
         private var baseRx = 0L
         private var prevTx = 0L
         private var prevRx = 0L
+        private var lastTrafficSampleNs = 0L
 
         @Volatile private var tunnelModeStarted = false
         @Volatile private var activeTargetPort = 2020
@@ -184,7 +185,21 @@ actual object ConnectionController {
             LogRepository.i("[Controller] Initializing Aether Layer-1 core connection process (attempt=$attemptId)...", "AetherSystem")
             activeTargetPort = -1
             IpInfoRepository.reset()
-            val rawConfig = AetherConfigRepository.getInstance(getSettings(context)).config.value.effectiveZeroTrustConfig()
+            // Optional: real WARP endpoint scan before connecting (WG / GOOL). The first endpoint
+            // under autoWarpScanMaxMs is stored in wgPeer, so the config read below picks it up.
+            val preScanRepo = AetherConfigRepository.getInstance(getSettings(context))
+            if (io.github.immaghzbad.aetherst.shared.net.AutoWarpScan.isEligible(preScanRepo.config.value)) {
+                try {
+                    io.github.immaghzbad.aetherst.shared.net.AutoWarpScan.maybeScanAndApply(preScanRepo) { line ->
+                        LogRepository.i(line, "AutoWarpScan")
+                    }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    LogRepository.w("[AutoWarpScan] skipped: ${e.message ?: e.javaClass.simpleName}", "AutoWarpScan")
+                }
+            }
+            val rawConfig = preScanRepo.config.value.effectiveZeroTrustConfig()
             val workDir = File(getSystemUtils(context).getFilesDir()).apply { mkdirs() }
             val isWindowsOs = System.getProperty("os.name").orEmpty().lowercase().contains("win")
 
@@ -2510,6 +2525,7 @@ actual object ConnectionController {
             _elapsedSeconds.value = 0
             prevTx = 0L
             prevRx = 0L
+            lastTrafficSampleNs = 0L
             timerJob = scope.launch {
                 var seconds = 0L
                 while (isActive) {
@@ -2584,10 +2600,17 @@ actual object ConnectionController {
             val totalTx = (currentTx - baseTx).coerceAtLeast(0L)
             val totalRx = (currentRx - baseRx).coerceAtLeast(0L)
 
-            val uploadSpeed = (totalTx - prevTx).coerceAtLeast(0L).toDouble()
-            val downloadSpeed = (totalRx - prevRx).coerceAtLeast(0L).toDouble()
+            val deltaTx = (totalTx - prevTx).coerceAtLeast(0L)
+            val deltaRx = (totalRx - prevRx).coerceAtLeast(0L)
             prevTx = totalTx
             prevRx = totalRx
+            // Normalise the byte delta by the real time since the previous sample (bytes/sec).
+            val nowNs = System.nanoTime()
+            val dtNs = if (lastTrafficSampleNs > 0L) nowNs - lastTrafficSampleNs else 0L
+            lastTrafficSampleNs = nowNs
+            val perSecond = if (dtNs in 1L..60_000_000_000L) 1_000_000_000.0 / dtNs.toDouble() else 0.0
+            val uploadSpeed = deltaTx * perSecond
+            val downloadSpeed = deltaRx * perSecond
 
             _sessionTraffic.value = SessionTraffic(
                 uploadedBytes = totalTx,

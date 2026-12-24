@@ -505,6 +505,11 @@ class AetherVpnService : VpnService() {
 
             try {
                 val config = AetherConfigRepository.getInstance(getSettings(PlatformContext(this@AetherVpnService))).config.value
+                // Fail fast before starting any core when the Firefox exit is selected without a token
+                // (covers starts from the tile/widget/auto-reconnect paths that skip the UI guard).
+                if (config.exitNodeMode == ExitNodeMode.FIREFOX_VPN && config.firefoxVpnToken.isBlank()) {
+                    throw IllegalStateException("Firefox VPN token is empty. Please sign in with Firefox WebView or enter a token.")
+                }
                 routingEngine = RoutingEngine(
                     rules = config.routingRules,
                     bypassIran = config.bypassIran,

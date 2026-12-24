@@ -202,6 +202,8 @@ interface AppStrings {
     val WARP_SCANNER: String
     val WARP_SCANNER_SUB: String
     val WARP_SCAN_SHORTCUT_SUB: String
+    val AUTO_WARP_SCAN: String
+    val AUTO_WARP_SCAN_SUB: String
     val WARP_ENGINE_NATIVE: String
     val WARP_ENGINE_FALLBACK: String
     val WARP_ACCOUNT: String

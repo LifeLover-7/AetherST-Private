@@ -168,6 +168,8 @@ class AetherConfigRepository private constructor(private val settings: Settings)
             peer = settings.getString("${prefix}peer", ""),
             wgPeer = settings.getString("${prefix}wg_peer", ""),
             warpAccount = settings.getString("${prefix}warp_account", ""),
+            autoWarpScan = settings.getBoolean("${prefix}auto_warp_scan", true),
+            autoWarpScanMaxMs = settings.getInt("${prefix}auto_warp_scan_max_ms", 70),
             wiwOuter = settings.getString("${prefix}wiw_outer", ""),
             wiwInner = settings.getString("${prefix}wiw_inner", ""),
             wiwScan = settings.getBoolean("${prefix}wiw_scan", true),
@@ -522,6 +524,8 @@ class AetherConfigRepository private constructor(private val settings: Settings)
         settings.putString("${prefix}peer", cfg.peer)
         settings.putString("${prefix}wg_peer", cfg.wgPeer)
         settings.putString("${prefix}warp_account", cfg.warpAccount)
+        settings.putBoolean("${prefix}auto_warp_scan", cfg.autoWarpScan)
+        settings.putInt("${prefix}auto_warp_scan_max_ms", cfg.autoWarpScanMaxMs)
         settings.putString("${prefix}wiw_outer", cfg.wiwOuter)
         settings.putString("${prefix}wiw_inner", cfg.wiwInner)
         settings.putBoolean("${prefix}wiw_scan", cfg.wiwScan)
@@ -1186,6 +1190,8 @@ class AetherConfigRepository private constructor(private val settings: Settings)
         settings.putString("${p}peer", cfg.peer)
         settings.putString("${p}wg_peer", cfg.wgPeer)
         settings.putString("${p}warp_account", cfg.warpAccount)
+        settings.putBoolean("${p}auto_warp_scan", cfg.autoWarpScan)
+        settings.putInt("${p}auto_warp_scan_max_ms", cfg.autoWarpScanMaxMs)
         settings.putString("${p}wiw_outer", cfg.wiwOuter)
         settings.putString("${p}wiw_inner", cfg.wiwInner)
         settings.putBoolean("${p}wiw_scan", cfg.wiwScan)
@@ -1415,6 +1421,8 @@ class AetherConfigRepository private constructor(private val settings: Settings)
             peer = settings.getString("${p}peer", ""),
             wgPeer = settings.getString("${p}wg_peer", ""),
             warpAccount = settings.getString("${p}warp_account", ""),
+            autoWarpScan = settings.getBoolean("${p}auto_warp_scan", true),
+            autoWarpScanMaxMs = settings.getInt("${p}auto_warp_scan_max_ms", 70),
             wiwOuter = settings.getString("${p}wiw_outer", ""),
             wiwInner = settings.getString("${p}wiw_inner", ""),
             wiwScan = settings.getBoolean("${p}wiw_scan", true),

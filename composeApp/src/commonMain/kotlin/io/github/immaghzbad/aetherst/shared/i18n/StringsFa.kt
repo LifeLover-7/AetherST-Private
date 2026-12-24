@@ -199,6 +199,8 @@ object StringsFa : AppStrings {
     override val WARP_SCANNER = "اسکنر Endpoint وارپ (warpscout)"
     override val WARP_SCANNER_SUB = "حساب واقعی WARP می‌سازد، با تونل واقعی AmneziaWG 3.1 اسکن می‌زند و بهترین Endpoint را ذخیره می‌کند"
     override val WARP_SCAN_SHORTCUT_SUB = "اسکن واقعی warpscout: حساب WARP، تست تونل AmneziaWG 3.1، پینگ/Loss داخل تونل و بهترین Endpoint"
+    override val AUTO_WARP_SCAN = "اسکن خودکار Endpoint قبل از اتصال"
+    override val AUTO_WARP_SCAN_SUB = "در WG و GOOL: هنگام اتصال Endpointهای واقعی WARP اسکن می‌شوند و اولین Endpoint زیر ۷۰ میلی‌ثانیه فوراً انتخاب و اتصال برقرار می‌شود"
     override val WARP_ENGINE_NATIVE = "موتور: warpscout رسمی 0.19.0 — تونل واقعی، پینگ و Loss داخل تونل، موقعیت نود و تست سرعت."
     override val WARP_ENGINE_FALLBACK = "موتور: پروب هندشیک داخلی — حساب واقعی WARP و هندشیک WireGuard واقعی، ولی پینگ داخل تونل، Loss و موقعیت سرور در این پلتفرم در دسترس نیست."
     override val WARP_ACCOUNT = "حساب WARP"

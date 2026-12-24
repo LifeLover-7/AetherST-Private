@@ -199,6 +199,8 @@ object StringsEn : AppStrings {
     override val WARP_SCANNER = "WARP Endpoint Scanner (warpscout)"
     override val WARP_SCANNER_SUB = "Registers a real WARP account, runs a real AmneziaWG 3.1 tunnel scan and saves the best endpoint"
     override val WARP_SCAN_SHORTCUT_SUB = "Real warpscout scan: WARP account, AmneziaWG 3.1 tunnel test, in-tunnel ping/loss and best endpoint"
+    override val AUTO_WARP_SCAN = "Auto-scan endpoint before connecting"
+    override val AUTO_WARP_SCAN_SUB = "On WG & GOOL: when you connect, scans real WARP endpoints and immediately uses the first one under 70 ms"
     override val WARP_ENGINE_NATIVE = "Engine: official warpscout 0.19.0 — real userspace tunnel, in-tunnel ping/loss, exit node location and speed test."
     override val WARP_ENGINE_FALLBACK = "Engine: in-app handshake probe — real WARP account and WireGuard handshakes, but no tunnel ping, packet loss or server location on this platform."
     override val WARP_ACCOUNT = "WARP account"

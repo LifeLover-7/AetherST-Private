@@ -138,7 +138,7 @@ class AetherViewModel(platformContext: PlatformContext) : ViewModel() {
 
         try {
             if ((currentState == ConnectionStatus.STOPPED) || (currentState == ConnectionStatus.ERROR)) {
-                if (isDesktop && cfg.exitNodeMode == ExitNodeMode.FIREFOX_VPN && cfg.firefoxVpnToken.isBlank()) {
+                if (cfg.exitNodeMode == ExitNodeMode.FIREFOX_VPN && cfg.firefoxVpnToken.isBlank()) {
                     val isFa = cfg.resolvedLanguage() == "fa"
                     showToast(
                         if (isFa) "لطفاً ابتدا از طریق بخش Firefox VPN وارد حساب فایرفاکس شوید یا توکن را وارد کنید."

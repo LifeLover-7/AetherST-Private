@@ -79,7 +79,6 @@ fun FirefoxVpnDialog(
         FirefoxVpnWebView(
             url = "https://accounts.firefox.com/signin",
             onTokenExtracted = { extractedEmail, rawSessionOrOAuth ->
-                showFirefoxWebView = false
                 if (extractedEmail.isNotBlank()) {
                     account = extractedEmail
                 }
@@ -94,9 +93,19 @@ fun FirefoxVpnDialog(
                     )
                     isSigningIn = false
                     result.onSuccess { fetchedToken ->
+                        // Only close the sign-in page once the native exchange succeeded, and persist
+                        // the token immediately so a later activity kill / dialog dismiss cannot lose it.
+                        showFirefoxWebView = false
                         token = fetchedToken
                         pendingSessionToken = null
                         isErrorStatus = false
+                        val savePort = port.toIntOrNull()?.takeIf { it in 1024..65535 } ?: 10810
+                        onSave(
+                            account.trim().ifBlank { extractedEmail.trim() },
+                            fetchedToken,
+                            country.trim().lowercase().ifBlank { "de" },
+                            savePort
+                        )
                         statusMessage = "✅ ورود از طریق WebView انجام شد و نشست فایرفاکس ذخیره گردید! سرور مورد نظر را از بخش پایین انتخاب و روی Save بزنید."
                     }.onFailure { err ->
                         isErrorStatus = true
@@ -337,7 +346,9 @@ fun FirefoxVpnDialog(
                                 password = ""
                                 pendingSessionToken = null
                                 isErrorStatus = false
-                                statusMessage = "✅ ProxyPass token fetched successfully! Select your server below and tap Save."
+                                val savePort = port.toIntOrNull()?.takeIf { it in 1024..65535 } ?: 10810
+                                onSave(account.trim(), fetchedToken, country.trim().lowercase().ifBlank { "de" }, savePort)
+                                statusMessage = "✅ ProxyPass token fetched and saved! Select your server below if you want to change it."
                             }.onFailure { err ->
                                 if (err is FxaVerificationRequiredException) {
                                     pendingSessionToken = err.sessionTokenHex
@@ -404,7 +415,9 @@ fun FirefoxVpnDialog(
                                         emailVerifyCode = ""
                                         password = ""
                                         isErrorStatus = false
-                                        statusMessage = "✅ کد تایید شد و توکن ProxyPass دریافت گردید!"
+                                        val savePort = port.toIntOrNull()?.takeIf { it in 1024..65535 } ?: 10810
+                                        onSave(account.trim(), fetchedToken, country.trim().lowercase().ifBlank { "de" }, savePort)
+                                        statusMessage = "✅ کد تایید شد، توکن ProxyPass دریافت و ذخیره گردید!"
                                     }.onFailure { err ->
                                         isErrorStatus = true
                                         statusMessage = err.message ?: "Code verification failed."

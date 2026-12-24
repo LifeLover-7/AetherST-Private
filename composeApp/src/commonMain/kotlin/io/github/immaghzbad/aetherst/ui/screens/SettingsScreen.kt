@@ -1121,6 +1121,7 @@ private fun NetworkPage(
         IosInputFieldRow(icon = Icons.AutoMirrored.Filled.AltRoute, iconBg = AppPalette.accentVariant, label = strings.FORCED_PEER_IP, value = config.peer, onValueChange = { onUpdateConfig(config.copy(peer = it)) }, placeholder = "e.g. 1.2.3.4:443", testTag = "peer_input"); AppDivider()
         if (config.protocol == AetherProtocol.WG || config.protocol == AetherProtocol.GOOL) {
             IosInputFieldRow(icon = Icons.AutoMirrored.Filled.AltRoute, iconBg = AppPalette.accentVariant, label = strings.WG_PEER, value = config.wgPeer, onValueChange = { onUpdateConfig(config.copy(wgPeer = it)) }, placeholder = "e.g. 162.159.192.1:2408", testTag = "wg_peer_input")
+            IosSwitchRow(icon = Icons.Default.Radar, iconBg = AppPalette.statusScanning, title = strings.AUTO_WARP_SCAN, subtitle = strings.AUTO_WARP_SCAN_SUB, checked = config.autoWarpScan, onCheckedChange = { onUpdateConfig(config.copy(autoWarpScan = it)) }, testTag = "switch_auto_warp_scan")
             IosActionRow(
                 icon = Icons.Default.Radar,
                 iconBg = AppPalette.statusConnected,

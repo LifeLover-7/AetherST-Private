@@ -107,4 +107,33 @@ class WarpScoutServiceTest {
         assertTrue(summary.usedNativeEngine)
         assertTrue(summary.working.isNotEmpty())
     }
+
+    @Test
+    fun `sampled targets probe pool gateways first`() {
+        val targets = WarpScoutService.sampledTargets(4, kotlin.random.Random(7))
+        val gateways = targets.take(WarpScoutService.POOLS_V4.size)
+        assertTrue(gateways.all { it.endsWith(".1") })
+        assertEquals(targets.size, targets.distinct().size)
+    }
+
+    @Test
+    fun `live in-app handshake probe finds real WARP endpoints`() = runBlocking {
+        Assume.assumeTrue(
+            "set AETHERST_INAPP_LIVE=1 to run the live in-app probe test",
+            System.getenv("AETHERST_INAPP_LIVE").isNullOrBlank().not()
+        )
+        val acc = io.github.immaghzbad.aetherst.shared.net.WarpAccountApi.registerOrRotate(null)
+        assertTrue(acc.isUsable())
+        assertTrue(acc.peerPublicKey.isNotBlank())
+        val started = System.nanoTime()
+        val summary = WarpScoutService.scanWithInAppProbe(
+            acc = acc,
+            options = WarpScoutOptions(proto = "awg31", samplePerSubnet = 1, timeoutSec = 2)
+        )
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000L
+        println("live in-app probe: ${summary.working.size}/${summary.total} in ${elapsedMs}ms -> ${summary.working.take(5)}")
+        assertTrue(summary.working.isNotEmpty())
+        assertTrue(summary.working.all { it.pingMs != null && it.pingMs!! > 0.0 })
+        assertTrue(elapsedMs < 60_000L)
+    }
 }

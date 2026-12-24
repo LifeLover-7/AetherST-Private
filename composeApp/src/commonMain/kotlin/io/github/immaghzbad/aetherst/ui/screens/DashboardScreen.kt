@@ -260,7 +260,7 @@ fun DashboardScreen(
                                 onToggleVpn()
                                 true
                             }
-                        } else if (isDesktop && (connectionStatus == ConnectionStatus.STOPPED || connectionStatus == ConnectionStatus.ERROR) &&
+                        } else if ((connectionStatus == ConnectionStatus.STOPPED || connectionStatus == ConnectionStatus.ERROR) &&
                             config.exitNodeMode == ExitNodeMode.FIREFOX_VPN && config.firefoxVpnToken.isBlank()
                         ) {
                             onShowToast(

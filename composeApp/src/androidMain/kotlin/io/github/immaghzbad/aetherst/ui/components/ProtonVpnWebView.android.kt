@@ -742,9 +742,12 @@ actual fun FirefoxVpnWebView(
                                 cookieManager.setAcceptThirdPartyCookies(this, true)
 
                                 val bridge = FirefoxJavascriptBridge { email, extractedToken ->
-                                    (ctx as? Activity)?.runOnUiThread {
+                                    // @JavascriptInterface callbacks arrive on the JavaBridge thread; always
+                                    // marshal to the main looper so Compose state / UI work is safe (ctx is
+                                    // often a ContextThemeWrapper, so the Activity cast could fail).
+                                    android.os.Handler(android.os.Looper.getMainLooper()).post {
                                         onTokenExtracted(email, extractedToken)
-                                    } ?: onTokenExtracted(email, extractedToken)
+                                    }
                                 }
                                 addJavascriptInterface(bridge, "FirefoxBridge")
 
@@ -838,29 +841,20 @@ actual fun FirefoxVpnWebView(
                                             if (!sessionTokenHex || !/^[0-9a-fA-F]{64}$/.test(sessionTokenHex)) return;
                                             window._fxaDelivered = true;
                                             var finalEmail = email || window._fxaPendingEmail || '';
-                                            var done = false;
-                                            var timer = setTimeout(function() {
-                                                if (!done && window.FirefoxBridge) {
-                                                    done = true;
-                                                    window.FirefoxBridge.onFxaSessionExtracted(finalEmail, sessionTokenHex);
-                                                }
-                                            }, 2500);
-                                            tryMintVpnOAuthInBrowser(sessionTokenHex).then(function(vpnOAuth) {
-                                                if (done) return;
-                                                done = true;
-                                                clearTimeout(timer);
-                                                var payload = vpnOAuth ? ('fxa:' + sessionTokenHex + ':' + vpnOAuth) : sessionTokenHex;
-                                                if (window.FirefoxBridge) {
-                                                    window.FirefoxBridge.onFxaSessionExtracted(finalEmail, payload);
-                                                }
-                                            }).catch(function() {
-                                                if (done) return;
-                                                done = true;
-                                                clearTimeout(timer);
+                                            // Hand the 64-hex FxA session token to the app immediately. The
+                                            // native exchange (FirefoxVpnExitTunnel.exchangeSessionOrOAuthForProxyPass)
+                                            // mints the OAuth/ProxyPass token itself through the SOCKS path, so we
+                                            // must not wait on an in-page crypto/fetch call or a timer here: a
+                                            // navigation/unload after login would cancel them and the token was lost.
+                                            try {
                                                 if (window.FirefoxBridge) {
                                                     window.FirefoxBridge.onFxaSessionExtracted(finalEmail, sessionTokenHex);
+                                                } else {
+                                                    window._fxaDelivered = false;
                                                 }
-                                            });
+                                            } catch (e) {
+                                                window._fxaDelivered = false;
+                                            }
                                         }
 
                                         function inspectFxaStorage() {
