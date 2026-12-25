@@ -153,6 +153,73 @@ private fun logFirefoxThreadFailure(context: String, error: Throwable) {
 }
 
 /**
+ * True when a ProxyPass acquisition diagnostic is caused by the local Layer-1 SOCKS path or
+ * network not being ready yet (for example the first SOCKS5 CONNECT right after Layer-1 starts
+ * returns rep=1 or times out), as opposed to rejected credentials or an HTTP error from Mozilla.
+ */
+internal fun isTransientProxyPassDiagnostic(diagnostic: String?): Boolean {
+    val text = diagnostic?.trim().orEmpty()
+    if (text.isEmpty()) return false
+    if (Regex("""(?i)\bHTTP\s+\d{3}\b""").containsMatchIn(text)) return false
+    return text.contains("network I/O failed", ignoreCase = true) ||
+        text.contains("timed out", ignoreCase = true) ||
+        text.contains("connection could not be established", ignoreCase = true) ||
+        text.contains("DNS lookup failed", ignoreCase = true)
+}
+
+/**
+ * Cheap end-to-end check that the Layer-1 SOCKS5 proxy actually relays traffic: performs the
+ * SOCKS5 greeting and a CONNECT for [targetHost]:[targetPort] and returns true only when the
+ * proxy answers rep=0. The socket is closed immediately after the reply (no TLS handshake).
+ */
+internal fun probeSocks5TunnelRelayReady(
+    socksHost: String,
+    socksPort: Int,
+    targetHost: String,
+    targetPort: Int,
+    timeoutMs: Int = 2500
+): Boolean = runCatching {
+    java.net.Socket().use { socket ->
+        socket.tcpNoDelay = true
+        socket.connect(java.net.InetSocketAddress(socksHost, socksPort), timeoutMs)
+        socket.soTimeout = timeoutMs
+        val out = socket.getOutputStream()
+        val ins = socket.getInputStream()
+        out.write(byteArrayOf(0x05, 0x01, 0x00))
+        out.flush()
+        val greeting = ByteArray(2)
+        var read = 0
+        while (read < 2) {
+            val n = ins.read(greeting, read, 2 - read)
+            if (n < 0) return@use false
+            read += n
+        }
+        if (greeting[0].toInt() != 0x05 || greeting[1].toInt() != 0x00) return@use false
+        val hostBytes = targetHost.toByteArray(Charsets.UTF_8)
+        if (hostBytes.size > 255) return@use false
+        val req = ByteArray(7 + hostBytes.size)
+        req[0] = 0x05
+        req[1] = 0x01
+        req[2] = 0x00
+        req[3] = 0x03
+        req[4] = hostBytes.size.toByte()
+        System.arraycopy(hostBytes, 0, req, 5, hostBytes.size)
+        req[5 + hostBytes.size] = ((targetPort ushr 8) and 0xFF).toByte()
+        req[6 + hostBytes.size] = (targetPort and 0xFF).toByte()
+        out.write(req)
+        out.flush()
+        val head = ByteArray(4)
+        var got = 0
+        while (got < 4) {
+            val n = ins.read(head, got, 4 - got)
+            if (n < 0) return@use false
+            got += n
+        }
+        head[0].toInt() == 0x05 && head[1].toInt() == 0x00
+    }
+}.getOrDefault(false)
+
+/**
  * Battery/CPU: every HTTP/1.1 CONNECT data stream dials its own TLS connection (Fastly
  * retires H2 on TUN bursts), so creating a fresh SSLContext + TrustManagerFactory +
  * SecureRandom per stream was one of the heaviest costs of an active session. Reusing one
@@ -455,17 +522,65 @@ class FirefoxVpnExitTunnel(
         }
 
         return try {
-            // [Step 1] Mint a fresh 10-minute Guardian ProxyPass JWT through Aether's Layer-1 SOCKS5 proxy
+            // [Step 1] Mint a fresh 10-minute Guardian ProxyPass JWT through Aether's Layer-1 SOCKS5 proxy.
+            // Layer-1 can be reported RUNNING/validated a moment before its data plane actually
+            // relays traffic (the first SOCKS5 CONNECT returns rep=1 or times out, while IP probes
+            // running at the same time also time out). Wait for a real SOCKS5 CONNECT to succeed
+            // and retry once when the failure is a transient transport error, instead of failing
+            // the whole connect and rolling back the VPN.
             LogRepository.i("[FirefoxVpn] [1/10] Minting Guardian ProxyPass JWT via Layer-1 SOCKS5 $primarySocksHost:$primarySocksPort...", "FirefoxVpn")
-            val proxyPass = resolveLiveProxyPassJwt(
-                rawTokenOrBundle = cleanToken,
-                socksHost = primarySocksHost,
-                socksPort = primarySocksPort,
-                diagnosticSink = { diagnostic -> lastErrorMessage = diagnostic },
-                runningCheck = { isRunning.get() },
-                clientSink = { client -> activeControlClient = client }
-            )
-            activeControlClient = null
+            var proxyPass: String? = null
+            val maxMintAttempts = 2
+            var mintAttempt = 0
+            while (mintAttempt < maxMintAttempts && isRunning.get()) {
+                mintAttempt++
+                val readyWindowMs = if (mintAttempt == 1) 10_000L else 6_000L
+                val readyDeadline = System.currentTimeMillis() + readyWindowMs
+                var relayReady = false
+                while (isRunning.get() && System.currentTimeMillis() < readyDeadline) {
+                    if (probeSocks5TunnelRelayReady(primarySocksHost, primarySocksPort, "oauth.accounts.firefox.com", 443)) {
+                        relayReady = true
+                        break
+                    }
+                    try {
+                        Thread.sleep(400L)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        break
+                    }
+                }
+                if (!isRunning.get()) break
+                if (!relayReady) {
+                    LogRepository.w(
+                        "[FirefoxVpn] [1/10] Layer-1 SOCKS5 $primarySocksHost:$primarySocksPort is not relaying traffic yet (attempt $mintAttempt/$maxMintAttempts)",
+                        "FirefoxVpn"
+                    )
+                }
+                lastErrorMessage = null
+                proxyPass = resolveLiveProxyPassJwt(
+                    rawTokenOrBundle = cleanToken,
+                    socksHost = primarySocksHost,
+                    socksPort = primarySocksPort,
+                    diagnosticSink = { diagnostic -> lastErrorMessage = diagnostic },
+                    runningCheck = { isRunning.get() },
+                    clientSink = { client -> activeControlClient = client }
+                )
+                activeControlClient = null
+                if (!proxyPass.isNullOrBlank() || !isRunning.get()) break
+                if (!isTransientProxyPassDiagnostic(lastErrorMessage)) break
+                LogRepository.w(
+                    "[FirefoxVpn] [1/10] Transient ProxyPass failure on attempt $mintAttempt/$maxMintAttempts: $lastErrorMessage",
+                    "FirefoxVpn"
+                )
+                if (mintAttempt < maxMintAttempts) {
+                    try {
+                        Thread.sleep(1500L * mintAttempt)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        break
+                    }
+                }
+            }
             if (!isRunning.get()) {
                 lastErrorMessage = "Firefox VPN startup cancelled by user"
                 stopInternal()

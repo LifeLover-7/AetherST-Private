@@ -34,6 +34,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -48,12 +49,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.github.immaghzbad.aetherst.platform.PlatformContext
 import io.github.immaghzbad.aetherst.shared.i18n.LocalAppStrings
 import io.github.immaghzbad.aetherst.shared.model.AetherConfig
 import io.github.immaghzbad.aetherst.shared.net.WarpAccount
 import io.github.immaghzbad.aetherst.shared.net.WarpScoutEndpoint
 import io.github.immaghzbad.aetherst.shared.net.WarpScoutOptions
 import io.github.immaghzbad.aetherst.shared.net.WarpScoutProgress
+import io.github.immaghzbad.aetherst.shared.net.WarpScoutScanSession
 import io.github.immaghzbad.aetherst.shared.net.WarpScoutService
 import io.github.immaghzbad.aetherst.shared.ui.theme.AppPalette
 import kotlinx.coroutines.CancellationException
@@ -69,6 +72,7 @@ import kotlinx.coroutines.launch
 @Composable
 fun WarpScoutDialog(
     config: AetherConfig,
+    platformContext: PlatformContext,
     onUpdateConfig: (AetherConfig) -> Unit,
     onShowToast: (String, Boolean) -> Unit = { _, _ -> },
     onDismiss: () -> Unit
@@ -78,23 +82,26 @@ fun WarpScoutDialog(
     val scope = rememberCoroutineScope()
     val nativeEngine = remember { WarpScoutService.hasNativeEngine() }
 
-    var isRunning by remember { mutableStateOf(false) }
-    var progress by remember { mutableStateOf(WarpScoutProgress()) }
-    var endpoints by remember { mutableStateOf<List<WarpScoutEndpoint>>(emptyList()) }
-    var logs by remember { mutableStateOf<List<String>>(emptyList()) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var proto by remember { mutableStateOf("awg31") }
-    var tunPing by remember { mutableStateOf(true) }
-    var speedTest by remember { mutableStateOf(false) }
-    var sample by remember { mutableStateOf("5") }
-    var timeoutSec by remember { mutableStateOf("3") }
-    var excludeNodes by remember { mutableStateOf("") }
-    var extraFlags by remember { mutableStateOf("") }
+    // The scan state lives in WarpScoutScanSession (process-wide), not in this composable:
+    // the scan keeps running when the dialog closes or the app is minimized, and the last
+    // results are still here when the scanner is opened again.
+    val session by WarpScoutScanSession.state.collectAsState()
+    val isRunning = session.isRunning
+    val progress = session.progress
+    val endpoints = session.endpoints
+    val logs = session.logs
+    val error = session.error
+    val proto = session.proto
+    val tunPing = session.tunPing
+    val speedTest = session.speedTest
+    val sample = session.sample
+    val timeoutSec = session.timeoutSec
+    val excludeNodes = session.excludeNodes
+    val extraFlags = session.extraFlags
     var account by remember { mutableStateOf(WarpAccount.parse(config.warpAccount)) }
-    var scanJob by remember { mutableStateOf<Job?>(null) }
 
     fun addLog(line: String) {
-        logs = (logs + line).takeLast(60)
+        WarpScoutScanSession.appendLog(line)
     }
 
     fun saveAccount(acc: WarpAccount) {
@@ -110,62 +117,16 @@ fun WarpScoutDialog(
 
     fun startScan(freshAccount: Boolean = false) {
         if (isRunning) return
-        endpoints = emptyList()
-        logs = emptyList()
-        error = null
-        progress = WarpScoutProgress(message = strings.WG_SCAN_PROGRESS)
-        isRunning = true
-        val options = WarpScoutOptions(
-            proto = proto,
-            tunPing = tunPing,
-            speedTest = speedTest,
-            samplePerSubnet = sample.toIntOrNull()?.coerceIn(1, 256) ?: 5,
-            timeoutSec = timeoutSec.toIntOrNull()?.coerceIn(1, 15) ?: 3,
-            excludeNodes = excludeNodes,
-            extraFlags = extraFlags
+        WarpScoutScanSession.start(
+            context = platformContext,
+            freshAccount = freshAccount,
+            progressMessage = strings.WG_SCAN_PROGRESS,
+            emptyMessage = strings.WG_SCAN_EMPTY
         )
-        val existing = if (freshAccount) null else WarpAccount.parse(latestConfig.warpAccount) ?: account
-        scanJob = scope.launch {
-            try {
-                if (freshAccount) {
-                    addLog(strings.WARP_ACCOUNT_NEW)
-                    val acc = WarpScoutService.ensureAccount(null, fresh = true) { addLog(it) }
-                    saveAccount(acc)
-                }
-                val summary = WarpScoutService.scan(
-                    account = existing,
-                    options = options,
-                    onProgress = { progress = it },
-                    onEndpoint = { ep ->
-                        endpoints = WarpScoutService.orderEndpoints(
-                            endpoints.filterNot { it.endpoint == ep.endpoint } + ep
-                        )
-                    },
-                    onLog = { addLog(it) },
-                    onAccount = { saveAccount(it) }
-                )
-                endpoints = summary.working
-                val best = summary.best ?: summary.working.firstOrNull()?.endpoint
-                if (best != null) {
-                    applyEndpoint(best)
-                } else {
-                    error = strings.WG_SCAN_EMPTY
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                error = e.message ?: e.javaClass.simpleName
-            } finally {
-                isRunning = false
-            }
-        }
     }
 
     fun stopScan() {
-        WarpScoutService.cancelActive()
-        scanJob?.cancel()
-        scanJob = null
-        isRunning = false
+        WarpScoutScanSession.stop()
     }
 
     AlertDialog(
@@ -208,7 +169,7 @@ fun WarpScoutDialog(
                         TextButton(
                             onClick = {
                                 if (isRunning) return@TextButton
-                                error = null
+                                WarpScoutScanSession.setError(null)
                                 scope.launch {
                                     try {
                                         val acc = WarpScoutService.ensureAccount(null, fresh = true) { addLog(it) }
@@ -217,7 +178,7 @@ fun WarpScoutDialog(
                                     } catch (e: CancellationException) {
                                         throw e
                                     } catch (e: Throwable) {
-                                        error = e.message ?: e.javaClass.simpleName
+                                        WarpScoutScanSession.setError(e.message ?: e.javaClass.simpleName)
                                     }
                                 }
                             },
@@ -247,7 +208,7 @@ fun WarpScoutDialog(
                                     if (selected) AppPalette.accent else AppPalette.divider,
                                     RoundedCornerShape(10.dp)
                                 )
-                                .clickable(enabled = !isRunning) { proto = p }
+                                .clickable(enabled = !isRunning) { WarpScoutScanSession.updateOptions { it.copy(proto = p) } }
                                 .padding(vertical = 9.dp),
                             contentAlignment = Alignment.Center
                         ) {
@@ -262,10 +223,10 @@ fun WarpScoutDialog(
                 }
 
                 // ---- Toggles ----
-                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().clickable(enabled = !isRunning) { tunPing = !tunPing }) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().clickable(enabled = !isRunning) { WarpScoutScanSession.updateOptions { it.copy(tunPing = !it.tunPing) } }) {
                     Checkbox(
                         checked = tunPing,
-                        onCheckedChange = { tunPing = it },
+                        onCheckedChange = { checked -> WarpScoutScanSession.updateOptions { it.copy(tunPing = checked) } },
                         enabled = !isRunning,
                         colors = CheckboxDefaults.colors(checkedColor = AppPalette.statusConnected)
                     )
@@ -275,10 +236,10 @@ fun WarpScoutDialog(
                     }
                 }
                 if (nativeEngine) {
-                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().clickable(enabled = !isRunning) { speedTest = !speedTest }) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().clickable(enabled = !isRunning) { WarpScoutScanSession.updateOptions { it.copy(speedTest = !it.speedTest) } }) {
                         Checkbox(
                             checked = speedTest,
-                            onCheckedChange = { speedTest = it },
+                            onCheckedChange = { checked -> WarpScoutScanSession.updateOptions { it.copy(speedTest = checked) } },
                             enabled = !isRunning,
                             colors = CheckboxDefaults.colors(checkedColor = AppPalette.statusConnected)
                         )
@@ -294,14 +255,14 @@ fun WarpScoutDialog(
                         IosInputField(
                             label = strings.WARP_SCAN_SAMPLE,
                             value = sample,
-                            onValueChange = { v -> sample = v.filter { it.isDigit() }.take(3) },
+                            onValueChange = { v -> val clean = v.filter { ch -> ch.isDigit() }.take(3); WarpScoutScanSession.updateOptions { it.copy(sample = clean) } },
                             testTag = "warp_scan_sample",
                             modifier = Modifier.weight(1f)
                         )
                         IosInputField(
                             label = strings.WARP_SCAN_TIMEOUT,
                             value = timeoutSec,
-                            onValueChange = { v -> timeoutSec = v.filter { it.isDigit() }.take(2) },
+                            onValueChange = { v -> val clean = v.filter { ch -> ch.isDigit() }.take(2); WarpScoutScanSession.updateOptions { it.copy(timeoutSec = clean) } },
                             testTag = "warp_scan_timeout",
                             modifier = Modifier.weight(1f)
                         )
@@ -309,7 +270,7 @@ fun WarpScoutDialog(
                     IosInputField(
                         label = strings.WARP_SCAN_EXCLUDE,
                         value = excludeNodes,
-                        onValueChange = { excludeNodes = it.uppercase() },
+                        onValueChange = { v -> WarpScoutScanSession.updateOptions { it.copy(excludeNodes = v.uppercase()) } },
                         testTag = "warp_scan_exclude",
                         placeholder = "DME, FRA",
                         modifier = Modifier.fillMaxWidth()
@@ -317,7 +278,7 @@ fun WarpScoutDialog(
                     IosInputField(
                         label = strings.WARP_SCAN_EXTRA,
                         value = extraFlags,
-                        onValueChange = { extraFlags = it },
+                        onValueChange = { v -> WarpScoutScanSession.updateOptions { it.copy(extraFlags = v) } },
                         testTag = "warp_scan_extra",
                         placeholder = "-f  -jt 16  -random-trailers=false",
                         modifier = Modifier.fillMaxWidth()

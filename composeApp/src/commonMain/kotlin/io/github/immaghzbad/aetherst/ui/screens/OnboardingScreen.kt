@@ -8,6 +8,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -53,7 +55,9 @@ fun OnboardingScreen(
             .background(Color.Black)
     ) {
         val screenWidth = this.maxWidth
-        val scaleFactor = (screenWidth.value / 411f).coerceIn(0.7f, 1.1f)
+        val screenHeight = this.maxHeight
+        // Scale from both axes so the onboarding also fits short/wide desktop windows.
+        val scaleFactor = minOf(screenWidth.value / 411f, screenHeight.value / 784f).coerceIn(0.62f, 1.1f)
         val horizontalPadding = (24 * scaleFactor).dp
 
         Column(
@@ -135,7 +139,7 @@ private fun OnboardingHeader(scaleFactor: Float) {
     }
 
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        Spacer(modifier = Modifier.height((48 * scaleFactor).dp))
+        Spacer(modifier = Modifier.height((28 * scaleFactor).dp))
         Text(
             text = "AetherST",
             style = MaterialTheme.typography.headlineLarge,
@@ -177,7 +181,13 @@ private fun LanguageSelectionStep(appLanguage: String, onSelectLanguage: (String
         "English",
         "فارسی"
     )
-    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(vertical = (8 * scaleFactor).dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
         Text(
             text = strings.ONBOARDING_LANGUAGE_TITLE,
             style = MaterialTheme.typography.headlineMedium,
@@ -186,7 +196,7 @@ private fun LanguageSelectionStep(appLanguage: String, onSelectLanguage: (String
             textAlign = TextAlign.Center,
             fontSize = (26 * scaleFactor).sp
         )
-        Spacer(modifier = Modifier.height((12 * scaleFactor).dp))
+        Spacer(modifier = Modifier.height((10 * scaleFactor).dp))
         Text(
             text = strings.ONBOARDING_LANGUAGE_SUBTITLE,
             style = MaterialTheme.typography.bodyMedium,
@@ -194,7 +204,7 @@ private fun LanguageSelectionStep(appLanguage: String, onSelectLanguage: (String
             textAlign = TextAlign.Center,
             fontSize = (14 * scaleFactor).sp
         )
-        Spacer(modifier = Modifier.height((32 * scaleFactor).dp))
+        Spacer(modifier = Modifier.height((22 * scaleFactor).dp))
         Column(verticalArrangement = Arrangement.spacedBy((10 * scaleFactor).dp)) {
             options.forEachIndexed { idx, (code, label) ->
                 val selected = appLanguage == code
@@ -202,7 +212,13 @@ private fun LanguageSelectionStep(appLanguage: String, onSelectLanguage: (String
                     shape = RoundedCornerShape(14.dp),
                     color = if (selected) AppPalette.accent.copy(alpha = 0.15f) else AppPalette.surfaceRaised,
                     border = if (selected) BorderStroke(1.5.dp, AppPalette.accent) else BorderStroke(1.dp, Color.White.copy(alpha = 0.08f)),
-                    modifier = Modifier.fillMaxWidth().clickable { onSelectLanguage(code) }
+                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).clickable {
+                        // Choosing a language is the confirmation: save it and move on
+                        // immediately so no separate "next" button (which can be off-screen
+                        // in small desktop windows) is needed.
+                        onSelectLanguage(code)
+                        onConfirm()
+                    }
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = (16 * scaleFactor).dp, vertical = (14 * scaleFactor).dp),
@@ -224,15 +240,6 @@ private fun LanguageSelectionStep(appLanguage: String, onSelectLanguage: (String
                     }
                 }
             }
-        }
-        Spacer(modifier = Modifier.height((28 * scaleFactor).dp))
-        Button(
-            onClick = onConfirm,
-            modifier = Modifier.fillMaxWidth().height((54 * scaleFactor).dp),
-            shape = RoundedCornerShape(16.dp),
-            colors = ButtonDefaults.buttonColors(containerColor = AppPalette.accent, contentColor = Color.White)
-        ) {
-            Text(strings.ONBOARDING_LANGUAGE_CONFIRM, fontWeight = FontWeight.Bold, fontSize = (16 * scaleFactor).sp)
         }
     }
 }
@@ -574,7 +581,7 @@ private fun SuccessStep(onFinish: () -> Unit, scaleFactor: Float) {
 @Composable
 private fun OnboardingFooter(currentStep: OnboardingStep, scaleFactor: Float) {
     Row(
-        modifier = Modifier.padding(bottom = (32 * scaleFactor).dp),
+        modifier = Modifier.padding(bottom = (20 * scaleFactor).dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {

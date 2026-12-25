@@ -299,6 +299,7 @@ private fun DashboardContent(viewModel: AetherViewModel, scaleFactor: Float, pla
                     )
                     Screen.Settings -> SettingsScreen(
                         config = config,
+                        platformContext = platformContext,
                         connectionStatus = connectionStatus,
                         isBatteryOptimized = isBatteryOptimized,
                         onUpdateConfig = { viewModel.updateConfig(it) },

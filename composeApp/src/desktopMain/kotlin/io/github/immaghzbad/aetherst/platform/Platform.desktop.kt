@@ -651,3 +651,8 @@ private fun extractExeIcon(exePath: String): androidx.compose.ui.graphics.ImageB
     javax.imageio.ImageIO.write(bufferedImage, "png", baos)
     org.jetbrains.skia.Image.makeFromEncoded(baos.toByteArray()).toComposeImageBitmap()
 }.getOrNull()
+
+actual object WarpScanKeepAlive {
+    actual fun start(context: PlatformContext) {}
+    actual fun stop(context: PlatformContext) {}
+}

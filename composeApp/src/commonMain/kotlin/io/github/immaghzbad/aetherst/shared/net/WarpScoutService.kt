@@ -544,8 +544,8 @@ object WarpScoutService {
     /** Remaining ports in probing order, with 2408/500/1701/4500 removed. */
     private val SECONDARY_PORTS: List<Int> = EXTENDED_PORTS
 
-    private const val PROBE_WORKERS = 10
-    private const val SECONDARY_CHUNK = 12
+    private const val PROBE_WORKERS = 16
+    private const val SECONDARY_CHUNK = 20
 
     /**
      * In-app scan used on Android (and whenever the warpscout binary is unavailable).
@@ -657,13 +657,20 @@ object WarpScoutService {
         }
         if (workingPort < 0) return null
 
-        // Two more handshakes to estimate packet loss on the endpoint that answered.
+        // Two more handshakes to estimate packet loss on the endpoint that answered. They are
+        // sent in parallel so a slow/lossy endpoint does not add two sequential timeouts per
+        // host (this is what made the Android in-app probe noticeably slower than desktop).
+        val attempts = 3
+        val extraRtts = coroutineScope {
+            (1 until attempts).map {
+                async(Dispatchers.IO) {
+                    if (cancelRequested) -1L else probeOnce(acc, host, workingPort, primaryTimeoutMs)
+                }
+            }.awaitAll()
+        }
         var okCount = 1
         var rttSum = firstRtt
-        val attempts = 3
-        for (i in 1 until attempts) {
-            if (cancelRequested) break
-            val rtt = probeOnce(acc, host, workingPort, primaryTimeoutMs)
+        for (rtt in extraRtts) {
             if (rtt > 0L) { okCount++; rttSum += rtt }
         }
         val lossPct = ((attempts - okCount) * 1000 / attempts) / 10.0

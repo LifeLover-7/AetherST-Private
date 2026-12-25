@@ -613,7 +613,9 @@ fun main(args: Array<String> = emptyArray()) {
             },
             title = "AetherST Tunnel",
             state = windowState,
-            resizable = false,
+            // The window is resizable/scalable; all screens scale from BoxWithConstraints
+            // and scroll where needed instead of relying on a fixed 432x784 frame.
+            resizable = true,
             undecorated = useTransparentWindow,
             transparent = useTransparentWindow,
             visible = isVisible
@@ -627,6 +629,11 @@ fun main(args: Array<String> = emptyArray()) {
             }
             LaunchedEffect(Unit) {
                 try { io.github.immaghzbad.aetherst.shared.desktop.DesktopLogger.i("Main", "Window composed undecorated=$useTransparentWindow transparent=$useTransparentWindow isWindows=$isWindows isVisible=$isVisible") } catch (_: Throwable) {}
+                // Keep the layout usable: never let the user shrink it below the reference
+                // phone width/height (the Compose UI scaleFactor floor is 0.62 / 0.7).
+                runCatching {
+                    window.minimumSize = java.awt.Dimension(360, 560)
+                }
                 kotlinx.coroutines.delay(100)
                 bringWindowToFront(window)
                 kotlinx.coroutines.delay(250)

@@ -4,6 +4,7 @@ import io.github.immaghzbad.aetherst.shared.data.LogRepository
 import io.github.immaghzbad.aetherst.shared.model.AetherLogLevel
 import io.github.immaghzbad.aetherst.shared.net.FirefoxVpnExitTunnel
 import io.github.immaghzbad.aetherst.shared.net.edgeRaceSessionIsActive
+import io.github.immaghzbad.aetherst.shared.net.isTransientProxyPassDiagnostic
 import io.github.immaghzbad.aetherst.shared.net.firefoxHttp1ConnectAuthSchemes
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -1485,5 +1486,17 @@ class FirefoxVpnTest {
         val matchOutcome = tunnel.verifyEdgeSessionConnectAndExitIp(session, listOf("1.1.1.1" to 443))
         assertEquals("198.51.100.20", matchOutcome.exitIp)
         assertEquals("US", matchOutcome.countryCode)
+    }
+
+    @Test
+    fun transientProxyPassDiagnosticsAreRetriedButCredentialFailuresAreNot() {
+        assertTrue(isTransientProxyPassDiagnostic("Firefox Account OAuth network I/O failed (SOCKS5 CONNECT to oauth.accounts.firefox.com:443 failed (rep=1))"))
+        assertTrue(isTransientProxyPassDiagnostic("Firefox Account OAuth timed out"))
+        assertTrue(isTransientProxyPassDiagnostic("Guardian ProxyPass connection could not be established"))
+        assertTrue(isTransientProxyPassDiagnostic("Firefox Account OAuth DNS lookup failed"))
+        assertFalse(isTransientProxyPassDiagnostic("Firefox Account OAuth rejected the saved Firefox Account session (HTTP 401)"))
+        assertFalse(isTransientProxyPassDiagnostic("Guardian ProxyPass service error (HTTP 503)"))
+        assertFalse(isTransientProxyPassDiagnostic(null))
+        assertFalse(isTransientProxyPassDiagnostic(""))
     }
 }

@@ -68,6 +68,15 @@
         </service>
 
         <service
+            android:name=".service.AetherScanService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keeps the WARP endpoint scanner running while the app is in the background" />
+        </service>
+
+        <service
             android:name=".service.AetherTileService"
             android:exported="true"
             android:icon="@mipmap/ic_launcher"

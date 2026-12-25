@@ -399,3 +399,29 @@ actual fun getDeviceModel(): String {
 actual fun getOsVersion(): String {
     return "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})"
 }
+
+actual object WarpScanKeepAlive {
+    private const val SERVICE_CLASS = "io.github.immaghzbad.aetherst.service.AetherScanService"
+    private const val ACTION_START = "io.github.immaghzbad.aetherst.SCAN_START"
+
+    actual fun start(context: PlatformContext) {
+        runCatching {
+            val ctx = context.context
+            val intent = Intent().apply {
+                setClassName(ctx.packageName, SERVICE_CLASS)
+                action = ACTION_START
+            }
+            ContextCompat.startForegroundService(ctx, intent)
+        }
+    }
+
+    actual fun stop(context: PlatformContext) {
+        runCatching {
+            val ctx = context.context
+            val intent = Intent().apply {
+                setClassName(ctx.packageName, SERVICE_CLASS)
+            }
+            ctx.stopService(intent)
+        }
+    }
+}

@@ -88,3 +88,12 @@ expect fun getOsVersion(): String
 
 @Composable
 expect fun AppIcon(app: AppInfo, modifier: Modifier)
+
+/**
+ * Keeps the process alive while the WARP endpoint scan runs in the background.
+ * Desktop is a no-op; Android uses a foreground service with a partial wake lock.
+ */
+expect object WarpScanKeepAlive {
+    fun start(context: PlatformContext)
+    fun stop(context: PlatformContext)
+}

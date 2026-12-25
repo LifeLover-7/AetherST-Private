@@ -115,6 +115,7 @@ import io.github.immaghzbad.aetherst.shared.ui.components.WarpScoutDialog
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import androidx.compose.foundation.lazy.rememberLazyListState
+import io.github.immaghzbad.aetherst.platform.PlatformContext
 import io.github.immaghzbad.aetherst.platform.isDesktop
 import io.github.immaghzbad.aetherst.shared.core.NetworkUtils
 import io.github.immaghzbad.aetherst.shared.model.AetherConfig
@@ -173,6 +174,7 @@ enum class SettingsPage(val title: String) {
 @Composable
 fun SettingsScreen(
     config: AetherConfig,
+    platformContext: PlatformContext,
     connectionStatus: ConnectionStatus = ConnectionStatus.STOPPED,
     isBatteryOptimized: Boolean,
     onUpdateConfig: (AetherConfig) -> Unit,
@@ -220,6 +222,7 @@ fun SettingsScreen(
         SettingsSubPage(
             page = activePage,
             config = config,
+            platformContext = platformContext,
             connectionStatus = connectionStatus,
             isBatteryOptimized = isBatteryOptimized,
             onBack = { setPage(null) },
@@ -324,6 +327,7 @@ private fun CategoryCard(icon: ImageVector, iconBg: Color, title: String, subtit
 private fun SettingsSubPage(
     page: SettingsPage,
     config: AetherConfig,
+    platformContext: PlatformContext,
     connectionStatus: ConnectionStatus = ConnectionStatus.STOPPED,
     isBatteryOptimized: Boolean,
     onBack: () -> Unit,
@@ -376,9 +380,9 @@ private fun SettingsSubPage(
             when (page) {
                 SettingsPage.PRESETS -> item { PresetPage(config, onUpdateConfig, onApplyPreset, onShowToast) }
                 SettingsPage.CONNECTION -> item { ConnectionPage(config, connectionStatus, isAndroid, onUpdateConfig, onOpenSplitTunneling, onOpenRoutingRules, onToggleBypassIran, onOpenDnsOptimizer, onShowToast = onShowToast, onOpenPresets = { onNavigatePage(SettingsPage.PRESETS) }) }
-                SettingsPage.PROTOCOL -> item { ProtocolPage(config, onUpdateConfig, onOptimizeMtu, isOptimizingMtu, onOpenZeroTrust = { onNavigatePage(SettingsPage.ZEROTRUST) }) }
+                SettingsPage.PROTOCOL -> item { ProtocolPage(config, platformContext, onUpdateConfig, onOptimizeMtu, isOptimizingMtu, onOpenZeroTrust = { onNavigatePage(SettingsPage.ZEROTRUST) }) }
                 SettingsPage.ZEROTRUST -> item { ZeroTrustPage(config, showAdvancedZt, onUpdateConfig) { showAdvancedZt = it } }
-                SettingsPage.NETWORK -> item { NetworkPage(config, onUpdateConfig, onShowToast, onOpenDnsOptimizer, includeDnsControls = true) }
+                SettingsPage.NETWORK -> item { NetworkPage(config, platformContext, onUpdateConfig, onShowToast, onOpenDnsOptimizer, includeDnsControls = true) }
                 SettingsPage.SECURITY -> item { SecurityPage(config, isAndroid, isBatteryOptimized, onUpdateConfig, onRequestBatteryOptimization, onOpenVpnSettings) }
                 SettingsPage.DIAGNOSTICS -> item { DiagnosticsPage(config, onUpdateConfig) }
                 SettingsPage.HEV_ENGINE -> item { HevEnginePage(config, onUpdateConfig) }
@@ -388,7 +392,7 @@ private fun SettingsSubPage(
                     SystemPage(onExportBackup, onImportBackup) { showResetDialog = true }
                 }
                 SettingsPage.INTERFACE -> item { InterfacePage(config, onUpdateConfig) }
-                SettingsPage.ADVANCED -> item { AdvancedCorePage(config, isAndroid, onUpdateConfig, onUpdateTunnelEngine, onShowToast, onOpenDnsOptimizer) }
+                SettingsPage.ADVANCED -> item { AdvancedCorePage(config, platformContext, isAndroid, onUpdateConfig, onUpdateTunnelEngine, onShowToast, onOpenDnsOptimizer) }
             }
             item { Spacer(modifier = Modifier.height(16.dp)) }
         }
@@ -901,6 +905,7 @@ private fun HotspotInfo(config: AetherConfig) {
 @Composable
 private fun ProtocolPage(
     config: AetherConfig,
+    platformContext: PlatformContext,
     onUpdateConfig: (AetherConfig) -> Unit,
     onOptimizeMtu: () -> Unit,
     isOptimizingMtu: Boolean,
@@ -1038,7 +1043,7 @@ private fun ProtocolPage(
         }
     }
     if (showWarpScout) {
-        WarpScoutDialog(config, onUpdateConfig, onDismiss = { showWarpScout = false })
+        WarpScoutDialog(config, platformContext, onUpdateConfig, onDismiss = { showWarpScout = false })
     }
 }
 
@@ -1090,6 +1095,7 @@ private fun ZeroTrustPage(config: AetherConfig, showAdvanced: Boolean, onUpdateC
 @Composable
 private fun NetworkPage(
     config: AetherConfig,
+    platformContext: PlatformContext,
     onUpdateConfig: (AetherConfig) -> Unit,
     onShowToast: (String, Boolean) -> Unit = { _, _ -> },
     onOpenDnsOptimizer: () -> Unit = {},
@@ -1152,7 +1158,7 @@ private fun NetworkPage(
         IosInputFieldRow(icon = Icons.Default.Memory, iconBg = IosSecondaryLabel, label = strings.NETSTACK_TCP_TX, value = if (config.netstackTcpTx > 0) config.netstackTcpTx.toString() else "", onValueChange = { onUpdateConfig(config.copy(netstackTcpTx = it.toIntOrNull()?.coerceIn(0, 67108864) ?: 0)) }, placeholder = "Auto (bytes)", keyboardType = KeyboardType.Number, testTag = "netstack_tx_input")
     } }
     if (showWarpScout) {
-        WarpScoutDialog(config, onUpdateConfig, onShowToast, onDismiss = { showWarpScout = false })
+        WarpScoutDialog(config, platformContext, onUpdateConfig, onShowToast, onDismiss = { showWarpScout = false })
     }
 }
 
@@ -1302,6 +1308,7 @@ private fun SystemPage(onExportBackup: () -> Unit, onImportBackup: () -> Unit, o
 @Composable
 private fun AdvancedCorePage(
     config: AetherConfig,
+    platformContext: PlatformContext,
     isAndroid: Boolean,
     onUpdateConfig: (AetherConfig) -> Unit,
     onUpdateTunnelEngine: (TunnelEngine) -> Unit,
@@ -1311,7 +1318,7 @@ private fun AdvancedCorePage(
     val strings = LocalAppStrings.current
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text(strings.CAT_NETWORK_PARAMETERS, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, color = IosSecondaryLabel, fontSize = 11.sp, letterSpacing = 0.5.sp, modifier = Modifier.padding(start = 8.dp))
-        NetworkPage(config, onUpdateConfig, onShowToast, onOpenDnsOptimizer, includeDnsControls = false)
+        NetworkPage(config, platformContext, onUpdateConfig, onShowToast, onOpenDnsOptimizer, includeDnsControls = false)
 
         Text(strings.CAT_DIAGNOSTICS_CORE, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, color = IosSecondaryLabel, fontSize = 11.sp, letterSpacing = 0.5.sp, modifier = Modifier.padding(start = 8.dp, top = 4.dp))
         DiagnosticsPage(config, onUpdateConfig)
