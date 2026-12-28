@@ -1068,7 +1068,10 @@ class WireGuardExitTunnel(
                 }
                 val now = System.currentTimeMillis()
                 if (now >= nextProbeAt && isPortListening("127.0.0.1", localListenPort)) {
-                    nextProbeAt = now + 1000L
+                    // Retry soon after a failed probe: the first HTTPS probe on a freshly created
+                    // WireGuard tunnel often times out while DNS inside the tunnel is still
+                    // warming up, and waiting a full second between attempts only adds latency.
+                    nextProbeAt = now + 350L
                     val probe = probeExitViaSocks(localListenPort)
                     if (probe != null && probe.ip.isNotBlank() && !probe.ip.startsWith("104.28.") &&
                         !probe.country.equals("IR", ignoreCase = true) && probe.country.length == 2) {
@@ -1905,7 +1908,9 @@ ${spec.dnsServersJson}
         return candidates.firstOrNull { it.exists() && it.isFile && it.length() > 0 }?.absolutePath
     }
 
-    private fun probeExitViaSocks(socksPort: Int, timeoutMs: Int = 8500): ExitProbeResult? {
+    // 3.5s is enough for DNS + TLS + HTTP through a warm tunnel (the working probe completes
+    // in ~2s) and bounds the wasted time when the first probe on a cold tunnel stalls.
+    private fun probeExitViaSocks(socksPort: Int, timeoutMs: Int = 3500): ExitProbeResult? {
         if (!isRunning.get()) return null
         val host = "www.cloudflare.com"
         try {
@@ -1956,7 +1961,7 @@ ${spec.dnsServersJson}
                 val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
                 val sslSocket = factory.createSocket(proxySocket, host, 443, true) as SSLSocket
                 sslSocket.use { ssl ->
-                    ssl.soTimeout = timeoutMs.coerceAtMost(5000)
+                    ssl.soTimeout = timeoutMs.coerceAtMost(3500)
                     val parameters = ssl.sslParameters
                     parameters.serverNames = listOf(SNIHostName(host))
                     parameters.endpointIdentificationAlgorithm = "HTTPS"
