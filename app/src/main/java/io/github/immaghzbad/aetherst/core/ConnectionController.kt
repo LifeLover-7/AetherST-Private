@@ -1189,7 +1189,7 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
                     internalRunnerRestarting = true
                     try {
                         runner.stop(caller = "fallback_retry", reason = "custom_wg_alt_carrier_retry")
-                        delay(400.milliseconds)
+                        delay(120.milliseconds)
                     } finally {
                         internalRunnerRestarting = false
                     }
@@ -1203,7 +1203,7 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
                     internalRunnerRestarting = true
                     try {
                         runner.stop(caller = "fallback_retry", reason = "gool_classic_fallback")
-                        delay(400.milliseconds)
+                        delay(120.milliseconds)
                     } finally {
                         internalRunnerRestarting = false
                     }
@@ -1215,7 +1215,7 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
                     internalRunnerRestarting = true
                     try {
                         runner.stop(caller = "fallback_retry", reason = "mim_to_gool_fallback")
-                        delay(400.milliseconds)
+                        delay(120.milliseconds)
                     } finally {
                         internalRunnerRestarting = false
                     }
@@ -1236,7 +1236,7 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
                         internalRunnerRestarting = true
                         try {
                             runner.stop(caller = "fallback_retry", reason = "mim_to_gool_classic_fallback")
-                            delay(400.milliseconds)
+                            delay(120.milliseconds)
                         } finally {
                             internalRunnerRestarting = false
                         }
@@ -1764,7 +1764,7 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
             if (stalledMs > maxStallMs) {
                 throw IllegalStateException("Core stalled: no data-plane validation after ${maxStallMs / 1000}s without status change")
             }
-            delay(250.milliseconds)
+            delay(120.milliseconds)
         }
         if (!dpValidated) {
             val coreStatus = runner.connectionStatus.value
@@ -1787,7 +1787,7 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
                 // A listening TCP port is not proof that the upstream tunnel can carry traffic.
                 // Require a successful SOCKS5 CONNECT probe before Layer-2/TUN startup.
                 if (probeSocksReady("127.0.0.1", proxyPort)) return@withTimeoutOrNull true
-                delay(250.milliseconds)
+                delay(120.milliseconds)
             }
             false
         } ?: false

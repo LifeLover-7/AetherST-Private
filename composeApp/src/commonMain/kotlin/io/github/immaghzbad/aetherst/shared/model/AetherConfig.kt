@@ -441,6 +441,8 @@ data class AetherConfig(
     val mockLocationEnabled: Boolean = false,
     val mockLocationLat: Double = 35.6892,
     val mockLocationLon: Double = 51.3890,
+    /** When true, mock coordinates follow the VPN exit IP (resolved through the tunnel after connect). */
+    val mockLocationAuto: Boolean = true,
     val customSocks5Host: String = "",
     val customSocks5Port: Int = 1080,
     val customSocks5Username: String = "",

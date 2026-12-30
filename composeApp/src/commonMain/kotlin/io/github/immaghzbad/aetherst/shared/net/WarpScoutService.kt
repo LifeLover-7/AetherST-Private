@@ -544,17 +544,20 @@ object WarpScoutService {
     /** Remaining ports in probing order, with 2408/500/1701/4500 removed. */
     private val SECONDARY_PORTS: List<Int> = EXTENDED_PORTS
 
-    private const val PROBE_WORKERS = 16
-    private const val SECONDARY_CHUNK = 20
+    private const val PROBE_WORKERS = 24
+    private const val SECONDARY_CHUNK = 25
+    private const val PRIMARY_TIMEOUT_CAP_MS = 1_500
+    private const val SECONDARY_TIMEOUT_CAP_MS = 800
+    private const val LOSS_PROBE_TIMEOUT_CAP_MS = 900
 
     /**
      * In-app scan used on Android (and whenever the warpscout binary is unavailable).
      *
-     * It sends real WireGuard handshake initiations signed with the registered WARP account to
-     * every candidate address: the four primary WARP ports are probed in parallel first, then
-     * the extended port list in parallel chunks of [SECONDARY_CHUNK]. The first answering port
-     * is measured two more times to estimate packet loss. This is a handshake/data-plane-less
-     * probe: no tunnel ping, exit location or speed test (those need the native engine).
+     * Phase 1 probes the four primary WARP ports on every candidate address. Only addresses
+     * that did not answer there are swept through the extended port list in phase 2, so hosts
+     * are never stalled behind another host's long-tail port scan. The first answering port is
+     * measured two more times (in parallel) to estimate packet loss. This is a handshake probe
+     * only: no tunnel ping, exit location or speed test (those need the native engine).
      */
     internal suspend fun scanWithInAppProbe(
         acc: WarpAccount,
@@ -567,48 +570,75 @@ object WarpScoutService {
         val total = hosts.size
         onLog("In-app probe: $total addresses x ${ALL_PORTS.size} ports (handshake only, no tunnel)")
         onProgress(WarpScoutProgress(phase = "ports", done = 0, total = total))
-        // Primary batch is capped low so a silent (dropped) port does not stall the scan.
-        val primaryTimeoutMs = options.timeoutSec.coerceIn(1, 15).coerceAtMost(2) * 1000
-        val secondaryTimeoutMs = options.timeoutSec.coerceIn(1, 15).coerceAtMost(1) * 1000
-        val hostIterator = hosts.iterator()
+        val requestedTimeoutMs = options.timeoutSec.coerceIn(1, 15) * 1000
+        val primaryTimeoutMs = requestedTimeoutMs.coerceAtMost(PRIMARY_TIMEOUT_CAP_MS)
+        val secondaryTimeoutMs = requestedTimeoutMs.coerceAtMost(SECONDARY_TIMEOUT_CAP_MS)
         val lock = Any()
-        var doneHosts = 0
-        var started = 0
         val results = mutableListOf<WarpScoutEndpoint>()
-        coroutineScope {
-            val workers = List(PROBE_WORKERS) {
-                async(Dispatchers.IO) {
-                    while (true) {
-                        val host = synchronized(lock) {
-                            if (cancelRequested || !hostIterator.hasNext()) null else hostIterator.next().also {
-                                started++
-                                onProgress(WarpScoutProgress(phase = "ports", done = doneHosts, total = total, message = "probing $it"))
+        val primaryMisses = mutableListOf<String>()
+
+        suspend fun runPool(
+            batch: List<String>,
+            phase: String,
+            onMiss: ((String) -> Unit)?,
+            probe: suspend (String) -> WarpScoutEndpoint?
+        ) {
+            if (batch.isEmpty()) return
+            val iterator = batch.iterator()
+            val phaseTotal = batch.size
+            var phaseDone = 0
+            coroutineScope {
+                List(minOf(PROBE_WORKERS, batch.size)) {
+                    async(Dispatchers.IO) {
+                        while (true) {
+                            val host = synchronized(lock) {
+                                if (cancelRequested || !iterator.hasNext()) null else iterator.next().also {
+                                    onProgress(
+                                        WarpScoutProgress(
+                                            phase = phase,
+                                            done = phaseDone,
+                                            total = phaseTotal,
+                                            message = "probing $it"
+                                        )
+                                    )
+                                }
+                            } ?: break
+                            val found = try {
+                                probe(host)
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Throwable) {
+                                synchronized(lock) { onLog("probe $host failed: ${e.javaClass.simpleName}") }
+                                null
                             }
-                        } ?: break
-                        val found = try {
-                            probeHost(acc, host, primaryTimeoutMs, secondaryTimeoutMs)
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Throwable) {
-                            synchronized(lock) { onLog("probe $host failed: ${e.javaClass.simpleName}") }
-                            null
-                        }
-                        synchronized(lock) {
-                            doneHosts++
-                            if (found != null) {
-                                results.add(found)
-                                onLog("hit ${found.endpoint} rtt=${found.pingMs?.let { "${it.toLong()}ms" } ?: "?"} loss=${found.lossPct}%")
+                            synchronized(lock) {
+                                phaseDone++
+                                if (found != null) {
+                                    results.add(found)
+                                    onLog("hit ${found.endpoint} rtt=${found.pingMs?.let { "${it.toLong()}ms" } ?: "?"} loss=${found.lossPct}%")
+                                    onProgress(WarpScoutProgress(phase = "tunnels", done = phaseDone, total = phaseTotal))
+                                } else {
+                                    onMiss?.invoke(host)
+                                    onProgress(WarpScoutProgress(phase = phase, done = phaseDone, total = phaseTotal))
+                                }
                             }
-                            onProgress(WarpScoutProgress(phase = "tunnels", done = doneHosts, total = total))
+                            if (found != null) onEndpoint(found)
                         }
-                        if (found != null) onEndpoint(found)
                     }
-                }
+                }.awaitAll()
             }
-            workers.awaitAll()
+        }
+
+        runPool(hosts, "ports", onMiss = { primaryMisses.add(it) }) { host ->
+            probeHostOnPorts(acc, host, PRIMARY_FIRST, primaryTimeoutMs)
+        }
+        if (primaryMisses.isNotEmpty() && !cancelRequested) {
+            runPool(primaryMisses.toList(), "secondary", onMiss = null) { host ->
+                probeHostSecondary(acc, host, secondaryTimeoutMs)
+            }
         }
         val ordered = orderEndpoints(results.toList())
-        LogRepository.i("[WarpScout] in-app probe: ${ordered.size} working of $total (started=$started)")
+        LogRepository.i("[WarpScout] in-app probe: ${ordered.size} working of $total")
         return WarpScoutSummary(
             working = ordered,
             best = ordered.firstOrNull()?.endpoint,
@@ -618,53 +648,59 @@ object WarpScoutService {
         )
     }
 
-    /**
-     * Probes one address: primary WARP ports in parallel, then the extended list in chunks.
-     * Stops at the first port that answers a real WireGuard handshake response.
-     */
-    private suspend fun probeHost(
+    /** Probes one address on a port batch and measures loss when a port answers. */
+    private suspend fun probeHostOnPorts(
         acc: WarpAccount,
         host: String,
-        primaryTimeoutMs: Int,
+        ports: List<Int>,
+        timeoutMs: Int
+    ): WarpScoutEndpoint? {
+        val working = findWorkingPort(acc, host, ports, timeoutMs) ?: return null
+        return measureEndpoint(acc, host, working, timeoutMs.coerceAtMost(LOSS_PROBE_TIMEOUT_CAP_MS))
+    }
+
+    /** Extended port sweep for hosts that did not answer on a primary WARP port. */
+    private suspend fun probeHostSecondary(
+        acc: WarpAccount,
+        host: String,
         secondaryTimeoutMs: Int
     ): WarpScoutEndpoint? {
-        var workingPort = -1
-        var firstRtt = -1L
-
-        suspend fun probeBatch(ports: List<Int>, timeoutMs: Int): Boolean {
-            if (cancelRequested || ports.isEmpty()) return false
-            val outcomes = coroutineScope {
-                ports.map { port -> async(Dispatchers.IO) { port to probeOnce(acc, host, port, timeoutMs) } }.awaitAll()
-            }
-            val hit = outcomes.filter { it.second > 0L }.minByOrNull { it.second }
-            if (hit != null) {
-                workingPort = hit.first
-                firstRtt = hit.second
-                return true
-            }
-            return false
+        for (chunk in SECONDARY_PORTS.chunked(SECONDARY_CHUNK)) {
+            if (cancelRequested) return null
+            val working = findWorkingPort(acc, host, chunk, secondaryTimeoutMs) ?: continue
+            return measureEndpoint(acc, host, working, secondaryTimeoutMs.coerceAtMost(LOSS_PROBE_TIMEOUT_CAP_MS))
         }
+        return null
+    }
 
-        if (probeBatch(PRIMARY_FIRST, primaryTimeoutMs)) {
-            // answered on a primary port
-        } else {
-            var found = false
-            for (chunk in SECONDARY_PORTS.chunked(SECONDARY_CHUNK)) {
-                if (cancelRequested) break
-                if (probeBatch(chunk, secondaryTimeoutMs)) { found = true; break }
-            }
-            if (!found) return null
+    private suspend fun findWorkingPort(
+        acc: WarpAccount,
+        host: String,
+        ports: List<Int>,
+        timeoutMs: Int
+    ): Pair<Int, Long>? {
+        if (cancelRequested || ports.isEmpty()) return null
+        val outcomes = coroutineScope {
+            ports.map { port -> async(Dispatchers.IO) { port to probeOnce(acc, host, port, timeoutMs) } }.awaitAll()
         }
+        return outcomes.filter { it.second > 0L }.minByOrNull { it.second }
+    }
+
+    private suspend fun measureEndpoint(
+        acc: WarpAccount,
+        host: String,
+        working: Pair<Int, Long>,
+        lossTimeoutMs: Int
+    ): WarpScoutEndpoint? {
+        val workingPort = working.first
+        val firstRtt = working.second
         if (workingPort < 0) return null
-
-        // Two more handshakes to estimate packet loss on the endpoint that answered. They are
-        // sent in parallel so a slow/lossy endpoint does not add two sequential timeouts per
-        // host (this is what made the Android in-app probe noticeably slower than desktop).
+        // Two more handshakes (in parallel) to estimate packet loss on the endpoint that answered.
         val attempts = 3
         val extraRtts = coroutineScope {
             (1 until attempts).map {
                 async(Dispatchers.IO) {
-                    if (cancelRequested) -1L else probeOnce(acc, host, workingPort, primaryTimeoutMs)
+                    if (cancelRequested) -1L else probeOnce(acc, host, workingPort, lossTimeoutMs)
                 }
             }.awaitAll()
         }
@@ -673,7 +709,7 @@ object WarpScoutService {
         for (rtt in extraRtts) {
             if (rtt > 0L) { okCount++; rttSum += rtt }
         }
-        val lossPct = ((attempts - okCount) * 1000 / attempts) / 10.0
+        val lossPct = ((attempts - okCount) * 100) / attempts.toDouble()
         LogRepository.i("[WarpScout] probe $host:$workingPort ok=$okCount/$attempts")
         return WarpScoutEndpoint(
             endpoint = "$host:$workingPort",

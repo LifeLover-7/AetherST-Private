@@ -1267,8 +1267,9 @@ private fun SecurityPage(config: AetherConfig, isAndroid: Boolean, isBatteryOpti
 private fun MockLocationSection(config: AetherConfig, onUpdateConfig: (AetherConfig) -> Unit) {
     val isFa = LocalAppStrings.current is io.github.immaghzbad.aetherst.shared.i18n.StringsFa
     fun t(fa: String, en: String) = if (isFa) fa else en
-    var latText by remember { mutableStateOf(config.mockLocationLat.toString()) }
-    var lonText by remember { mutableStateOf(config.mockLocationLon.toString()) }
+    // Reset the text fields whenever auto-sync updates the stored coordinates.
+    var latText by remember(config.mockLocationLat, config.mockLocationAuto) { mutableStateOf(config.mockLocationLat.toString()) }
+    var lonText by remember(config.mockLocationLon, config.mockLocationAuto) { mutableStateOf(config.mockLocationLon.toString()) }
 
     Column {
         IosSwitchRow(
@@ -1291,6 +1292,28 @@ private fun MockLocationSection(config: AetherConfig, onUpdateConfig: (AetherCon
             testTag = "switch_mock_location"
         )
         if (config.mockLocationEnabled) {
+            AppDivider()
+            IosSwitchRow(
+                icon = Icons.Default.LocationOn,
+                iconBg = Color(0xFF30D158),
+                title = t("پیروی از موقعیت IP خروجی", "Follow exit IP location"),
+                subtitle = t(
+                    "مختصات بعد از اتصال VPN و از طریق IP خروجی گرفته می‌شود؛ تا قبل از اتصال، آخرین مختصات ذخیره‌شده استفاده می‌شود",
+                    "Coordinates are fetched through the exit IP after the VPN connects; until then the last saved position is used"
+                ),
+                checked = config.mockLocationAuto,
+                onCheckedChange = { auto ->
+                    onUpdateConfig(config.copy(mockLocationAuto = auto))
+                    io.github.immaghzbad.aetherst.shared.platform.Bridge.applyMockLocation?.invoke(
+                        true,
+                        config.mockLocationLat,
+                        config.mockLocationLon
+                    )
+                },
+                testTag = "switch_mock_location_auto"
+            )
+        }
+        if (config.mockLocationEnabled && !config.mockLocationAuto) {
             Row(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically

@@ -148,6 +148,12 @@ class AetherConfigRepository private constructor(private val settings: Settings)
         return AetherConfig(
             presetId = presetId,
             simpleMode = settings.getBoolean("${prefix}simple_mode", true),
+            mockLocationEnabled = settings.getBoolean("${prefix}mock_location_enabled", false),
+            mockLocationLat = settings.getString("${prefix}mock_location_lat", "35.6892").toDoubleOrNull()
+                ?.takeIf { it in -90.0..90.0 } ?: 35.6892,
+            mockLocationLon = settings.getString("${prefix}mock_location_lon", "51.3890").toDoubleOrNull()
+                ?.takeIf { it in -180.0..180.0 } ?: 51.3890,
+            mockLocationAuto = settings.getBoolean("${prefix}mock_location_auto", true),
             protocol = protocol,
             noise = runCatching { AetherNoise.valueOf(noiseStr) }.getOrDefault(AetherNoise.FIREWALL),
             scanMode = runCatching { AetherScanMode.valueOf(scanModeStr) }.getOrDefault(AetherScanMode.BALANCED),
@@ -492,6 +498,23 @@ class AetherConfigRepository private constructor(private val settings: Settings)
         _config.value = finalConfig
     }
 
+    /**
+     * Updates only the persisted mock-location coordinates (used when auto mode syncs them from
+     * the exit IP). Returns true when the stored config changed.
+     */
+    fun updateMockLocationCoordinates(latitude: Double, longitude: Double): Boolean {
+        if (latitude !in -90.0..90.0 || longitude !in -180.0..180.0) return false
+        if (latitude == 0.0 && longitude == 0.0) return false
+        val current = _config.value
+        if (!current.mockLocationEnabled || !current.mockLocationAuto) return false
+        if (current.mockLocationLat == latitude && current.mockLocationLon == longitude) return false
+        val updated = current.copy(mockLocationLat = latitude, mockLocationLon = longitude)
+        saveToSettings("", updated)
+        saveToSettings("manual_", updated)
+        _config.value = updated
+        return true
+    }
+
     fun applyDetectedConfig(newConfig: AetherConfig) {
         val oldConfig = _config.value
         var manualConfig = enforceWireGuardConstraints(newConfig.copy(presetId = "custom"))
@@ -525,6 +548,10 @@ class AetherConfigRepository private constructor(private val settings: Settings)
     private fun saveToSettings(prefix: String, cfg: AetherConfig) {
         settings.putString("${prefix}preset_id", cfg.presetId)
         settings.putBoolean("${prefix}simple_mode", cfg.simpleMode)
+        settings.putBoolean("${prefix}mock_location_enabled", cfg.mockLocationEnabled)
+        settings.putString("${prefix}mock_location_lat", cfg.mockLocationLat.toString())
+        settings.putString("${prefix}mock_location_lon", cfg.mockLocationLon.toString())
+        settings.putBoolean("${prefix}mock_location_auto", cfg.mockLocationAuto)
         settings.putString("${prefix}protocol", cfg.protocol.name)
         settings.putString("${prefix}noise", cfg.noise.name)
         settings.putString("${prefix}scan_mode", cfg.scanMode.name)

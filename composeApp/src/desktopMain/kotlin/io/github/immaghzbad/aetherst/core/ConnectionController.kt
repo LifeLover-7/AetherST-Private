@@ -392,7 +392,7 @@ actual object ConnectionController {
                         LogRepository.w("[Controller] Layer-1 failed using cached endpoint; quarantining cache and retrying with a clean scan...", "EndpointCache")
                         runCatching { runner.stop() }
                         runner.quarantineActiveEndpoint(forceDeleteLastconn = true)
-                        delay(450.milliseconds)
+                        delay(120.milliseconds)
                         ensureAttemptActive(attemptId)
                         effectiveConfig = effectiveConfig.copy(quickReconnect = false)
                         _status.value = ConnectionStatus.STARTING
@@ -402,7 +402,7 @@ actual object ConnectionController {
                         LogRepository.w("[MIM] Dual-MASQUE Layer-1 failed/stalled; falling back to MASQUE-carried Gool...", "AetherSystem")
                         runCatching { runner.stop() }
                         clearGoolMimLastconn(workDir)
-                        delay(450.milliseconds)
+                        delay(120.milliseconds)
                         ensureAttemptActive(attemptId)
                         effectiveConfig = effectiveConfig.copy(
                             protocol = AetherProtocol.GOOL,
@@ -416,7 +416,7 @@ actual object ConnectionController {
                             LogRepository.w("[GOOL] MASQUE-carried Gool failed; falling back to Classic Gool (WireGuard-in-WireGuard)...", "AetherSystem")
                             runCatching { runner.stop() }
                             clearGoolMimLastconn(workDir)
-                            delay(450.milliseconds)
+                            delay(120.milliseconds)
                             ensureAttemptActive(attemptId)
                             effectiveConfig = effectiveConfig.copy(goolClassic = true)
                             _status.value = ConnectionStatus.STARTING
@@ -427,7 +427,7 @@ actual object ConnectionController {
                         LogRepository.w("[GOOL] MASQUE-carried Gool failed/stalled; falling back to Classic Gool (WireGuard-in-WireGuard)...", "AetherSystem")
                         runCatching { runner.stop() }
                         clearGoolMimLastconn(workDir)
-                        delay(450.milliseconds)
+                        delay(120.milliseconds)
                         ensureAttemptActive(attemptId)
                         effectiveConfig = effectiveConfig.copy(goolClassic = true)
                         _status.value = ConnectionStatus.STARTING
@@ -644,9 +644,9 @@ actual object ConnectionController {
             ensureAttemptActive(attemptId)
             val isTunnelMode = effectiveConfig.connectionMode == ConnectionMode.TUNNEL
             val (e2eOk, tunDataplaneOk) = coroutineScope {
-                val e2eDef = async { verifyEndToEndConnectivity("127.0.0.1", configuredUserSocks, timeoutMs = 6000L) }
+                val e2eDef = async { verifyEndToEndConnectivity("127.0.0.1", configuredUserSocks, timeoutMs = 4500L) }
                 val tunDef = async {
-                    if (isTunnelMode) verifyTunDataplaneConnectivity(timeoutMs = 3000L) else true
+                    if (isTunnelMode) verifyTunDataplaneConnectivity(timeoutMs = 2600L) else true
                 }
                 e2eDef.await() to tunDef.await()
             }
@@ -1207,9 +1207,12 @@ actual object ConnectionController {
                         )
                         return true
                     }
-                    if (nowElapsedMs - lastLayer1EgressProbeAtMs >= 1_200L) {
+                    // Probe egress more frequently with a shorter timeout so a healthy tunnel is
+                    // promoted to Layer-2 as soon as it carries traffic instead of waiting up to
+                    // ~1.2s cadence + 1.5s timeout per round (matters most for GOOL/MIM/MASQUE).
+                    if (nowElapsedMs - lastLayer1EgressProbeAtMs >= 550L) {
                         layer1EgressProbeAttempts++
-                        val probeOk = verifyLayer1EgressConnectivity("127.0.0.1", internalCoreSocks, timeoutMs = 1_500L)
+                        val probeOk = verifyLayer1EgressConnectivity("127.0.0.1", internalCoreSocks, timeoutMs = 1_000L)
                         lastLayer1EgressProbeAtMs = System.nanoTime() / 1_000_000L
                         if (probeOk) {
                             runner.markActiveEndpointVerified()

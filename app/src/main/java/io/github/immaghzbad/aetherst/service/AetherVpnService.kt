@@ -100,6 +100,9 @@ class AetherVpnService : VpnService() {
     private var lastReadyExitTarget: String? = null
     private var lastIpInfoFetchAtMs: Long = 0L
     private var ipInfoJob: Job? = null
+    private var lastMockLocationSyncAtMs: Long = 0L
+    private var lastMockLocationTarget: String? = null
+    private var mockLocationJob: Job? = null
     private var lastHevUpstream: String? = null
     private var lastBridgeUpstream: String? = null
     @Volatile private var activeTunMtu: Int = 1280
@@ -196,8 +199,22 @@ class AetherVpnService : VpnService() {
         }
 
         scope.launch {
-            AetherConfigRepository.getInstance(getSettings(PlatformContext(this@AetherVpnService))).config.collect {
+            AetherConfigRepository.getInstance(getSettings(PlatformContext(this@AetherVpnService))).config.collect { cfg ->
                 routingEngine?.clearCache()
+                // Enabling follow-exit-IP mock location (or switching exit while connected)
+                // should immediately refresh the spoofed coordinates from the exit IP.
+                if (cfg.mockLocationEnabled && cfg.mockLocationAuto &&
+                    ConnectionController.status.value == ConnectionStatus.RUNNING
+                ) {
+                    val target = lastReadyExitTarget
+                    val host = target?.substringBeforeLast(':').orEmpty()
+                    val port = target?.substringAfterLast(':')?.toIntOrNull() ?: 0
+                    if (host.isNotEmpty() && port > 0) {
+                        scheduleMockLocationSyncIfNeeded(
+                            cfg, host, port, force = lastMockLocationTarget != target
+                        )
+                    }
+                }
             }
         }
         registerNetworkMonitor()
@@ -474,6 +491,7 @@ class AetherVpnService : VpnService() {
         force: Boolean = false
     ) {
         val nowElapsed = android.os.SystemClock.elapsedRealtime()
+        scheduleMockLocationSyncIfNeeded(cfg, targetHost, targetPort, force = force)
         val shouldRefresh = force || lastIpInfoFetchAtMs == 0L || (nowElapsed - lastIpInfoFetchAtMs >= 5 * 60_000L)
         if (!shouldRefresh) return
         if (cfg.exitNodeMode == ExitNodeMode.CUSTOM_WG || cfg.exitNodeMode == ExitNodeMode.FIREFOX_VPN || cfg.exitNodeMode == ExitNodeMode.CUSTOM_PROXY) {
@@ -495,6 +513,51 @@ class AetherVpnService : VpnService() {
         ipInfoJob = scope.launch {
             IpInfoRepository.fetchIpInfo(
                 targetHost, targetPort, useProxy = true, provider = cfg.ipInfoProvider
+            )
+        }
+    }
+
+    /**
+     * When mock location is enabled in auto mode, fetch coordinates for the exit IP through the
+     * active SOCKS5 tunnel (never the direct ISP IP) and push them to MockLocationService.
+     */
+    private fun scheduleMockLocationSyncIfNeeded(
+        cfg: io.github.immaghzbad.aetherst.shared.model.AetherConfig,
+        targetHost: String,
+        targetPort: Int,
+        force: Boolean = false
+    ) {
+        if (!cfg.mockLocationEnabled || !cfg.mockLocationAuto) return
+        if (ConnectionController.status.value != ConnectionStatus.RUNNING) return
+        val target = "$targetHost:$targetPort"
+        val nowElapsed = android.os.SystemClock.elapsedRealtime()
+        val targetChanged = lastMockLocationTarget != target
+        val due = targetChanged || lastMockLocationSyncAtMs == 0L ||
+            (nowElapsed - lastMockLocationSyncAtMs >= 5 * 60_000L)
+        if (!force && !due) return
+        lastMockLocationSyncAtMs = nowElapsed
+        lastMockLocationTarget = target
+        mockLocationJob?.cancel()
+        mockLocationJob = scope.launch {
+            val coords = io.github.immaghzbad.aetherst.shared.data.MockLocationRepository
+                .resolveFromExitIp(targetHost, targetPort) ?: return@launch
+            if (ConnectionController.status.value != ConnectionStatus.RUNNING) return@launch
+            if (lastReadyExitTarget != target) return@launch
+            val repo = AetherConfigRepository.getInstance(getSettings(PlatformContext(this@AetherVpnService)))
+            val latest = repo.config.value
+            if (!latest.mockLocationEnabled || !latest.mockLocationAuto) return@launch
+            val changed = latest.mockLocationLat != coords.latitude || latest.mockLocationLon != coords.longitude
+            if (changed) {
+                repo.updateMockLocationCoordinates(coords.latitude, coords.longitude)
+            }
+            // Always re-push so a restarted mock service picks up the latest exit fix.
+            io.github.immaghzbad.aetherst.shared.platform.Bridge.applyMockLocation?.invoke(
+                true, coords.latitude, coords.longitude
+            )
+            LogRepository.i(
+                "[MockLocation] Exit coordinates ${coords.latitude}, ${coords.longitude} via $target" +
+                    if (changed) " (updated)" else "",
+                "MockLocation"
             )
         }
     }
@@ -1027,6 +1090,10 @@ class AetherVpnService : VpnService() {
                 lastIpInfoFetchAtMs = 0L
                 ipInfoJob?.cancel()
                 ipInfoJob = null
+                lastMockLocationSyncAtMs = 0L
+                lastMockLocationTarget = null
+                mockLocationJob?.cancel()
+                mockLocationJob = null
                 DnsMap.clear()
             }
             runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
