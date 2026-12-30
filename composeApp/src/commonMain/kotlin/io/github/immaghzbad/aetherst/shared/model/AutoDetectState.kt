@@ -77,6 +77,8 @@ data class AutoDetectResult(
     val recommendedEch: Boolean = false,
     val recommendedFragment: Boolean = false,
     val recommendedNoDataCheck: Boolean = false,
+    val recommendedExitNodeMode: ExitNodeMode = ExitNodeMode.DIRECT,
+    val recommendedAutoWarpScan: Boolean = true,
     val confidence: Float = 0f,
     val networkFingerprint: NetworkFingerprint = NetworkFingerprint()
 )

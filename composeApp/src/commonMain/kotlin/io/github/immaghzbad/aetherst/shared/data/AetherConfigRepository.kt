@@ -120,7 +120,7 @@ class AetherConfigRepository private constructor(private val settings: Settings)
     }
 
     private fun readFromSettings(prefix: String): AetherConfig {
-        val protocolStr = settings.getString("${prefix}protocol", AetherProtocol.MASQUE.name)
+        val protocolStr = settings.getString("${prefix}protocol", AetherProtocol.WG.name)
         val noiseStr = settings.getString("${prefix}noise", AetherNoise.FIREWALL.name)
         val scanModeStr = settings.getString("${prefix}scan_mode", AetherScanMode.BALANCED.name)
         val ipModeStr = settings.getString("${prefix}ip_mode", AetherIpMode.AUTO.name)
@@ -130,13 +130,15 @@ class AetherConfigRepository private constructor(private val settings: Settings)
         val connectionModeStr = settings.getString("${prefix}connection_mode", "")
         val legacyProxyOnly = settings.getBoolean("${prefix}proxy_only", false)
         
+        // Fresh installs default to full TUN mode on every platform; the legacy proxy-only flag
+        // is still honoured for upgraded installs.
         val connectionMode = if (connectionModeStr.isNotEmpty()) {
             runCatching { ConnectionMode.valueOf(connectionModeStr) }.getOrDefault(ConnectionMode.TUNNEL)
         } else {
-            if (legacyProxyOnly) ConnectionMode.PROXY_ONLY else if (isWindows) ConnectionMode.SYSTEM_PROXY else ConnectionMode.TUNNEL
+            if (legacyProxyOnly) ConnectionMode.PROXY_ONLY else ConnectionMode.TUNNEL
         }
 
-        val protocol = runCatching { AetherProtocol.valueOf(protocolStr) }.getOrDefault(AetherProtocol.MASQUE)
+        val protocol = runCatching { AetherProtocol.valueOf(protocolStr) }.getOrDefault(AetherProtocol.WG)
         val finalConnectionMode = connectionMode
 
         val presetId = settings.getString("${prefix}preset_id", "custom")
@@ -145,6 +147,7 @@ class AetherConfigRepository private constructor(private val settings: Settings)
         
         return AetherConfig(
             presetId = presetId,
+            simpleMode = settings.getBoolean("${prefix}simple_mode", true),
             protocol = protocol,
             noise = runCatching { AetherNoise.valueOf(noiseStr) }.getOrDefault(AetherNoise.FIREWALL),
             scanMode = runCatching { AetherScanMode.valueOf(scanModeStr) }.getOrDefault(AetherScanMode.BALANCED),
@@ -185,7 +188,7 @@ class AetherConfigRepository private constructor(private val settings: Settings)
             wgEndpointCooldownSecs = settings.getInt("${prefix}wg_endpoint_cooldown_secs", 300),
             noProfileRetry = settings.getBoolean("${prefix}no_profile_retry", false),
             tlsGroups = settings.getString("${prefix}tls_groups", ""),
-            mtu = settings.getInt("${prefix}mtu", 1100),
+            mtu = settings.getInt("${prefix}mtu", 1440),
             connectionMode = finalConnectionMode,
             routingRules = settings.getString("${prefix}routing_rules", "").let {
                 if (it.isEmpty()) emptyList() else runCatching { Json.decodeFromString<List<RoutingRule>>(it) }.getOrDefault(emptyList())
@@ -456,7 +459,27 @@ class AetherConfigRepository private constructor(private val settings: Settings)
         
         val finalConfig = if (oldConfig.protocol != manualConfig.protocol) {
             saveProtocolSettings(oldConfig)
-            loadProtocolSettings(manualConfig.protocol, manualConfig)
+            val loaded = loadProtocolSettings(manualConfig.protocol, manualConfig)
+            // Switching into a protocol that was never configured applies its defaults. Keep any
+            // field the user edited together with the switch (e.g. picking MASQUE and typing a
+            // custom SNI in the same step) instead of silently overwriting it with the default.
+            val targetInitialized = settings.getBoolean("protocol_${manualConfig.protocol.name}_initialized", false)
+            if (!targetInitialized) {
+                loaded.copy(
+                    noise = if (manualConfig.noise != oldConfig.noise) manualConfig.noise else loaded.noise,
+                    scanMode = if (manualConfig.scanMode != oldConfig.scanMode) manualConfig.scanMode else loaded.scanMode,
+                    ipMode = if (manualConfig.ipMode != oldConfig.ipMode) manualConfig.ipMode else loaded.ipMode,
+                    masqueSni = if (manualConfig.masqueSni != oldConfig.masqueSni) manualConfig.masqueSni else loaded.masqueSni,
+                    peer = if (manualConfig.peer != oldConfig.peer) manualConfig.peer else loaded.peer,
+                    wgPeer = if (manualConfig.wgPeer != oldConfig.wgPeer) manualConfig.wgPeer else loaded.wgPeer,
+                    autoWarpScan = if (manualConfig.autoWarpScan != oldConfig.autoWarpScan) manualConfig.autoWarpScan else loaded.autoWarpScan,
+                    fragmentSize = if (manualConfig.fragmentSize != oldConfig.fragmentSize) manualConfig.fragmentSize else loaded.fragmentSize,
+                    fragmentDelay = if (manualConfig.fragmentDelay != oldConfig.fragmentDelay) manualConfig.fragmentDelay else loaded.fragmentDelay,
+                    mtu = if (manualConfig.mtu != oldConfig.mtu) manualConfig.mtu else loaded.mtu
+                )
+            } else {
+                loaded
+            }
         } else {
             saveProtocolSettings(manualConfig)
             manualConfig
@@ -501,6 +524,7 @@ class AetherConfigRepository private constructor(private val settings: Settings)
 
     private fun saveToSettings(prefix: String, cfg: AetherConfig) {
         settings.putString("${prefix}preset_id", cfg.presetId)
+        settings.putBoolean("${prefix}simple_mode", cfg.simpleMode)
         settings.putString("${prefix}protocol", cfg.protocol.name)
         settings.putString("${prefix}noise", cfg.noise.name)
         settings.putString("${prefix}scan_mode", cfg.scanMode.name)
@@ -1291,7 +1315,7 @@ class AetherConfigRepository private constructor(private val settings: Settings)
                 wgEndpointCooldownSecs = 300,
                 noProfileRetry = false,
                 tlsGroups = "",
-                mtu = 1280
+                mtu = 1440
             )
             AetherProtocol.GOOL -> base.copy(
                 protocol = protocol,

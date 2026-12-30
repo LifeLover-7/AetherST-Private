@@ -270,43 +270,57 @@ fun SettingsScreen(
                     subtitle = strings.AUTO_DETECT_SUBTITLE,
                     onClick = onOpenAutoDetect
                 )
+                AppDivider()
+                IosSwitchRow(
+                    icon = Icons.Default.Tune,
+                    iconBg = AppPalette.accentVariantAlt,
+                    title = if (strings is io.github.immaghzbad.aetherst.shared.i18n.StringsFa) "نمایش تنظیمات پیشرفته" else "Show advanced settings",
+                    subtitle = if (strings is io.github.immaghzbad.aetherst.shared.i18n.StringsFa) "خاموش = حالت ساده؛ فقط گزینه‌های ضروری نمایش داده می‌شود" else "Off = Simple Mode; only essential options are shown",
+                    checked = !config.simpleMode,
+                    onCheckedChange = { onUpdateConfig(config.copy(simpleMode = !it)) },
+                    testTag = "switch_simple_mode"
+                )
             }
         }
-        item(key = "connection") { CategoryCard(icon = Icons.Default.VpnLock, iconBg = AppPalette.statusConnected, title = strings.CAT_CONNECTION_TUNNELING, subtitle = strings.CAT_CONNECTION_TUNNELING_SUB, onClick = { setPage(SettingsPage.CONNECTION) }) }
         item(key = "protocol") { CategoryCard(icon = Icons.Default.Shield, iconBg = IosActiveBlue, title = strings.CAT_PROTOCOL_TRANSPORT, subtitle = strings.CAT_PROTOCOL_TRANSPORT_SUB, onClick = { setPage(SettingsPage.PROTOCOL) }) }
+        item(key = "connection") { CategoryCard(icon = Icons.Default.VpnLock, iconBg = AppPalette.statusConnected, title = strings.CAT_CONNECTION_TUNNELING, subtitle = strings.CAT_CONNECTION_TUNNELING_SUB, onClick = { setPage(SettingsPage.CONNECTION) }) }
         if (config.protocol == AetherProtocol.ZERO_TRUST) {
             item(key = "zt") { CategoryCard(icon = Icons.Default.Business, iconBg = AppPalette.accentVariant, title = strings.CAT_ZEROTRUST, subtitle = strings.CAT_ZEROTRUST_SUB, onClick = { setPage(SettingsPage.ZEROTRUST) }) }
         }
         item(key = "security") { CategoryCard(icon = Icons.Default.Lock, iconBg = AppPalette.statusError, title = strings.CAT_SECURITY_RELIABILITY, subtitle = strings.CAT_SECURITY_RELIABILITY_SUB, onClick = { setPage(SettingsPage.SECURITY) }) }
+        if (!config.simpleMode) {
+            item(key = "advanced") { CategoryCard(icon = Icons.Default.Tune, iconBg = AppPalette.textSecondary, title = strings.CAT_ADVANCED_CORE, subtitle = strings.CAT_ADVANCED_CORE_SUB, onClick = { setPage(SettingsPage.ADVANCED) }) }
+        }
         item(key = "system") { CategoryCard(icon = Icons.Default.PhoneAndroid, iconBg = AppPalette.accentVariant, title = strings.CAT_GENERAL_BACKUP, subtitle = strings.CAT_GENERAL_BACKUP_SUB, onClick = { setPage(SettingsPage.SYSTEM) }) }
-        item(key = "advanced") { CategoryCard(icon = Icons.Default.Tune, iconBg = AppPalette.textSecondary, title = strings.CAT_ADVANCED_CORE, subtitle = strings.CAT_ADVANCED_CORE_SUB, onClick = { setPage(SettingsPage.ADVANCED) }) }
-        item(key = "speed_tools") {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(
-                    text = strings.CAT_NETWORK_TOOLS,
-                    style = MaterialTheme.typography.labelSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    color = IosSecondaryLabel,
-                    fontSize = 11.sp,
-                    letterSpacing = 0.5.sp,
-                    modifier = Modifier.padding(start = 8.dp, top = 4.dp)
-                )
-                IosGroupCard {
-                    IosActionRow(
-                        icon = Icons.Default.Speed,
-                        iconBg = AppPalette.statusScanning,
-                        title = strings.SPEED_TEST_TITLE,
-                        subtitle = strings.SPEED_TEST_SUBTITLE,
-                        onClick = onOpenSpeedTest
+        if (!config.simpleMode) {
+            item(key = "speed_tools") {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = strings.CAT_NETWORK_TOOLS,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = IosSecondaryLabel,
+                        fontSize = 11.sp,
+                        letterSpacing = 0.5.sp,
+                        modifier = Modifier.padding(start = 8.dp, top = 4.dp)
                     )
-                    AppDivider()
-                    IosActionRow(
-                        icon = Icons.Default.DataUsage,
-                        iconBg = AppPalette.accent,
-                        title = strings.NETMON_TITLE,
-                        subtitle = strings.NETMON_SUBTITLE,
-                        onClick = onOpenNetworkMonitor
-                    )
+                    IosGroupCard {
+                        IosActionRow(
+                            icon = Icons.Default.Speed,
+                            iconBg = AppPalette.statusScanning,
+                            title = strings.SPEED_TEST_TITLE,
+                            subtitle = strings.SPEED_TEST_SUBTITLE,
+                            onClick = onOpenSpeedTest
+                        )
+                        AppDivider()
+                        IosActionRow(
+                            icon = Icons.Default.DataUsage,
+                            iconBg = AppPalette.accent,
+                            title = strings.NETMON_TITLE,
+                            subtitle = strings.NETMON_SUBTITLE,
+                            onClick = onOpenNetworkMonitor
+                        )
+                    }
                 }
             }
         }
@@ -512,14 +526,16 @@ private fun ConnectionPage(
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         IosGroupCard {
             Column {
-                IosActionRow(
-                    icon = Icons.Default.Tune,
-                    iconBg = AppPalette.textSecondary,
-                    title = strings.CAT_CONFIGURATION_PROFILES,
-                    subtitle = "${strings.CAT_CONFIGURATION_PROFILES_SUB} (${config.presetId.uppercase()})",
-                    onClick = onOpenPresets
-                )
-                AppDivider()
+                if (!config.simpleMode) {
+                    IosActionRow(
+                        icon = Icons.Default.Tune,
+                        iconBg = AppPalette.textSecondary,
+                        title = strings.CAT_CONFIGURATION_PROFILES,
+                        subtitle = "${strings.CAT_CONFIGURATION_PROFILES_SUB} (${config.presetId.uppercase()})",
+                        onClick = onOpenPresets
+                    )
+                    AppDivider()
+                }
                 val opts = if (isAndroid) {
                     listOf(strings.TUN_MODE, strings.PROXY_ONLY)
                 } else {
@@ -550,7 +566,7 @@ private fun ConnectionPage(
                         onUpdateConfig(config.copy(connectionMode = m))
                     }
                 )
-                Text(strings.CAT_CONNECTION_TUNNELING, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = IosSecondaryLabel, letterSpacing = 0.5.sp, modifier = Modifier.padding(start = 16.dp, top = 10.dp, bottom = 4.dp))
+                Text(if (strings is io.github.immaghzbad.aetherst.shared.i18n.StringsFa) "اتصال" else "Connection", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = IosSecondaryLabel, letterSpacing = 0.5.sp, modifier = Modifier.padding(start = 16.dp, top = 10.dp, bottom = 4.dp))
                 if (config.connectionMode.isFullSystemTun()) {
                     AppDivider()
                     IosSwitchRow(icon = Icons.Default.AllInclusive, iconBg = IosActiveBlue, title = strings.TUNNEL_WHOLE_DEVICE, subtitle = strings.TUNNEL_WHOLE_DEVICE_SUB, checked = config.tunnelAllApps, onCheckedChange = { onUpdateConfig(config.copy(tunnelAllApps = it)) }, testTag = "switch_tunnel_all")
@@ -574,57 +590,17 @@ private fun ConnectionPage(
                     onCheckedChange = { onToggleBypassIran(it) },
                     testTag = "switch_bypass_iran"
                 )
-            }
-        }
-
-        IosGroupCard {
-            Column {
-                Text(strings.CAT_NETWORK_PARAMETERS, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = IosSecondaryLabel, letterSpacing = 0.5.sp, modifier = Modifier.padding(start = 16.dp, top = 10.dp, bottom = 4.dp))
-                IosSwitchRow(icon = Icons.Default.Dns, iconBg = IosActiveBlue, title = strings.CUSTOM_DNS, subtitle = strings.CUSTOM_DNS_SUB, checked = config.dnsEnabled, onCheckedChange = { onUpdateConfig(config.copy(dnsEnabled = it, dnsList = if (it) config.dnsList.ifBlank { "1.1.1.1,1.0.0.1" } else config.dnsList)) }, testTag = "switch_custom_dns")
-                if (config.dnsEnabled) {
+                if (isAndroid) {
                     AppDivider()
-                    Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.Bottom) {
-                        Row(modifier = Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
-                            IosIconBadge(icon = Icons.Default.Dns, backgroundColor = IosActiveBlue)
-                            Spacer(modifier = Modifier.width(12.dp))
-                            IosInputField(label = if (isDesktop) strings.TUNNEL_DNS_DESKTOP else strings.TUNNEL_DNS, value = config.dnsList, onValueChange = { onUpdateConfig(config.copy(dnsList = it.replace(Regex("\\s*,\\s*"), ","))) }, modifier = Modifier.weight(1f), placeholder = "1.1.1.1,1.0.0.1", testTag = "dns_list_input")
-                        }
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Button(onClick = onOpenDnsOptimizer, modifier = Modifier.height(46.dp), shape = RoundedCornerShape(10.dp), colors = ButtonDefaults.buttonColors(containerColor = IosActiveBlue.copy(alpha = 0.15f), contentColor = IosActiveBlue), contentPadding = PaddingValues(horizontal = 16.dp)) {
-                            Text(strings.DNS_OPTIMIZE, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                        }
-                    }
-                    if (isDesktop) {
-                        AppDivider()
-                        Row(modifier = Modifier.fillMaxWidth().background(AppPalette.statusConnected.copy(alpha = 0.08f)).padding(10.dp), verticalAlignment = Alignment.Top) {
-                            Icon(Icons.Default.Info, null, tint = AppPalette.statusConnected, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text("Windows: Uses 127.0.0.1 local DNS relay via SOCKS (port 53 when Admin, otherwise falls back to ${config.dnsList}).", color = AppPalette.statusConnected, fontSize = 11.sp, lineHeight = 14.sp)
-                        }
-                    }
+                    IosSwitchRow(icon = Icons.Default.Share, iconBg = AppPalette.accentVariantAlt, title = strings.SHARE_HOTSPOT, subtitle = strings.SHARE_HOTSPOT_SUB, checked = config.shareHotspot, onCheckedChange = { onUpdateConfig(config.copy(shareHotspot = it)) }, testTag = "switch_share_hotspot")
+                    if (config.shareHotspot) HotspotInfo(config)
                 }
             }
         }
 
         IosGroupCard {
             Column {
-                Text(strings.CAT_PSIPHON_CHAIN, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = IosSecondaryLabel, letterSpacing = 0.5.sp, modifier = Modifier.padding(start = 16.dp, top = 10.dp, bottom = 4.dp))
-                val providerOptions = listOf("Psiphon", "Tor")
-                val providerIdx = if (config.chainProvider == ChainProvider.TOR) 1 else 0
-                IosPickerRow(icon = Icons.Default.Shield, iconBg = AppPalette.accentVariant, title = strings.CHAIN_PROVIDER, value = providerOptions[providerIdx], options = providerOptions, onOptionSelected = { idx ->
-                    val provider = if (idx == 1) ChainProvider.TOR else ChainProvider.PSIPHON
-                    onUpdateConfig(config.copy(
-                        chainProvider = provider,
-                        psiphonEnabled = provider == ChainProvider.PSIPHON,
-                        torEnabled = provider == ChainProvider.TOR
-                    ))
-                })
-                if (config.chainProvider == ChainProvider.PSIPHON) {
-                    AppDivider()
-                    IosSwitchRow(icon = Icons.Default.Shield, iconBg = IosActiveGreen, title = strings.PSIPHON_ONLY, subtitle = strings.PSIPHON_ONLY_SUB, checked = config.psiphonOnly, onCheckedChange = { onUpdateConfig(config.copy(psiphonOnly = it)) }, testTag = "switch_psiphon_only")
-                }
-
-                AppDivider()
+                Text(if (strings is io.github.immaghzbad.aetherst.shared.i18n.StringsFa) "مسیریابی و خروج" else "Routing & Exit", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = IosSecondaryLabel, letterSpacing = 0.5.sp, modifier = Modifier.padding(start = 16.dp, top = 10.dp, bottom = 4.dp))
                 val exitOptions = listOf(
                     strings.EXIT_NODE_DIRECT,
                     strings.EXIT_NODE_PSIPHON_POOL,
@@ -768,10 +744,54 @@ private fun ConnectionPage(
                     )
                 }
 
-                if (isAndroid) {
+            }
+        }
+
+        if (!config.simpleMode) IosGroupCard {
+            Column {
+                Text(strings.CAT_NETWORK_PARAMETERS, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = IosSecondaryLabel, letterSpacing = 0.5.sp, modifier = Modifier.padding(start = 16.dp, top = 10.dp, bottom = 4.dp))
+                IosSwitchRow(icon = Icons.Default.Dns, iconBg = IosActiveBlue, title = strings.CUSTOM_DNS, subtitle = strings.CUSTOM_DNS_SUB, checked = config.dnsEnabled, onCheckedChange = { onUpdateConfig(config.copy(dnsEnabled = it, dnsList = if (it) config.dnsList.ifBlank { "1.1.1.1,1.0.0.1" } else config.dnsList)) }, testTag = "switch_custom_dns")
+                if (config.dnsEnabled) {
                     AppDivider()
-                    IosSwitchRow(icon = Icons.Default.Share, iconBg = AppPalette.accentVariantAlt, title = strings.SHARE_HOTSPOT, subtitle = strings.SHARE_HOTSPOT_SUB, checked = config.shareHotspot, onCheckedChange = { onUpdateConfig(config.copy(shareHotspot = it)) }, testTag = "switch_share_hotspot")
-                    if (config.shareHotspot) HotspotInfo(config)
+                    Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.Bottom) {
+                        Row(modifier = Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                            IosIconBadge(icon = Icons.Default.Dns, backgroundColor = IosActiveBlue)
+                            Spacer(modifier = Modifier.width(12.dp))
+                            IosInputField(label = if (isDesktop) strings.TUNNEL_DNS_DESKTOP else strings.TUNNEL_DNS, value = config.dnsList, onValueChange = { onUpdateConfig(config.copy(dnsList = it.replace(Regex("\\s*,\\s*"), ","))) }, modifier = Modifier.weight(1f), placeholder = "1.1.1.1,1.0.0.1", testTag = "dns_list_input")
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Button(onClick = onOpenDnsOptimizer, modifier = Modifier.height(46.dp), shape = RoundedCornerShape(10.dp), colors = ButtonDefaults.buttonColors(containerColor = IosActiveBlue.copy(alpha = 0.15f), contentColor = IosActiveBlue), contentPadding = PaddingValues(horizontal = 16.dp)) {
+                            Text(strings.DNS_OPTIMIZE, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                    if (isDesktop) {
+                        AppDivider()
+                        Row(modifier = Modifier.fillMaxWidth().background(AppPalette.statusConnected.copy(alpha = 0.08f)).padding(10.dp), verticalAlignment = Alignment.Top) {
+                            Icon(Icons.Default.Info, null, tint = AppPalette.statusConnected, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Windows: Uses 127.0.0.1 local DNS relay via SOCKS (port 53 when Admin, otherwise falls back to ${config.dnsList}).", color = AppPalette.statusConnected, fontSize = 11.sp, lineHeight = 14.sp)
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!config.simpleMode) IosGroupCard {
+            Column {
+                Text(strings.CAT_PSIPHON_CHAIN, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = IosSecondaryLabel, letterSpacing = 0.5.sp, modifier = Modifier.padding(start = 16.dp, top = 10.dp, bottom = 4.dp))
+                val providerOptions = listOf("Psiphon", "Tor")
+                val providerIdx = if (config.chainProvider == ChainProvider.TOR) 1 else 0
+                IosPickerRow(icon = Icons.Default.Shield, iconBg = AppPalette.accentVariant, title = strings.CHAIN_PROVIDER, value = providerOptions[providerIdx], options = providerOptions, onOptionSelected = { idx ->
+                    val provider = if (idx == 1) ChainProvider.TOR else ChainProvider.PSIPHON
+                    onUpdateConfig(config.copy(
+                        chainProvider = provider,
+                        psiphonEnabled = provider == ChainProvider.PSIPHON,
+                        torEnabled = provider == ChainProvider.TOR
+                    ))
+                })
+                if (config.chainProvider == ChainProvider.PSIPHON) {
+                    AppDivider()
+                    IosSwitchRow(icon = Icons.Default.Shield, iconBg = IosActiveGreen, title = strings.PSIPHON_ONLY, subtitle = strings.PSIPHON_ONLY_SUB, checked = config.psiphonOnly, onCheckedChange = { onUpdateConfig(config.copy(psiphonOnly = it)) }, testTag = "switch_psiphon_only")
                 }
             }
         }
@@ -1017,6 +1037,14 @@ private fun ProtocolPage(
             IosPickerRow(icon = Icons.AutoMirrored.Filled.AltRoute, iconBg = AppPalette.accentVariant, title = strings.NETWORK_STACK, value = config.ipMode.rawValue, options = AetherIpMode.entries.map { it.displayName }, onOptionSelected = { onUpdateConfig(config.copy(ipMode = AetherIpMode.entries[it])) }); AppDivider()
             Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.Bottom) { Row(modifier = Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) { IosIconBadge(icon = Icons.Default.Tune, backgroundColor = IosActiveGreen); Spacer(modifier = Modifier.width(12.dp)); IosInputField(label = strings.CUSTOM_MTU, value = config.mtu.toString(), onValueChange = { onUpdateConfig(config.copy(mtu = it.toIntOrNull() ?: 1100)) }, modifier = Modifier.weight(1f), placeholder = "1100", keyboardType = KeyboardType.Number, testTag = "mtu_input") }; Spacer(modifier = Modifier.width(8.dp)); Button(onClick = onOptimizeMtu, enabled = !isOptimizingMtu, modifier = Modifier.height(46.dp), shape = RoundedCornerShape(10.dp), colors = ButtonDefaults.buttonColors(containerColor = IosActiveBlue.copy(alpha = 0.15f), contentColor = IosActiveBlue, disabledContainerColor = IosActiveBlue.copy(alpha = 0.05f), disabledContentColor = IosActiveBlue.copy(alpha = 0.3f)), contentPadding = PaddingValues(horizontal = 16.dp)) { if (isOptimizingMtu) CircularProgressIndicator(modifier = Modifier.size(18.dp), color = IosActiveBlue, strokeWidth = 2.dp) else Text(strings.OPTIMIZE, fontSize = 13.sp, fontWeight = FontWeight.Bold) } }
             AppDivider()
+            IosInputFieldRow(icon = Icons.AutoMirrored.Filled.AltRoute, iconBg = AppPalette.accentVariant, label = strings.FORCED_PEER_IP, value = config.peer, onValueChange = { onUpdateConfig(config.copy(peer = it)) }, placeholder = "e.g. 1.2.3.4:443", testTag = "peer_input")
+            if (config.protocol == AetherProtocol.WG || config.protocol == AetherProtocol.GOOL) {
+                AppDivider()
+                IosInputFieldRow(icon = Icons.AutoMirrored.Filled.AltRoute, iconBg = AppPalette.accentVariant, label = strings.WG_PEER, value = config.wgPeer, onValueChange = { onUpdateConfig(config.copy(wgPeer = it)) }, placeholder = "e.g. 162.159.192.1:2408", testTag = "wg_peer_input")
+                AppDivider()
+                IosSwitchRow(icon = Icons.Default.Radar, iconBg = AppPalette.statusScanning, title = strings.AUTO_WARP_SCAN, subtitle = strings.AUTO_WARP_SCAN_SUB, checked = config.autoWarpScan, onCheckedChange = { onUpdateConfig(config.copy(autoWarpScan = it)) }, testTag = "switch_auto_warp_scan")
+            }
+            AppDivider()
             IosActionRow(
                 icon = Icons.Default.Radar,
                 iconBg = AppPalette.statusConnected,
@@ -1026,7 +1054,7 @@ private fun ProtocolPage(
             )
         } }
 
-        IosGroupCard {
+        if (!config.simpleMode) IosGroupCard {
             Column {
                 Row(
                     modifier = Modifier.fillMaxWidth().clickable { showAdvancedTransport = !showAdvancedTransport }.padding(horizontal = 16.dp, vertical = 14.dp),
@@ -1173,7 +1201,6 @@ private fun NetworkPage(
     val httpLocked = config.isPsiphonActive() || config.isTorActive()
     val httpLockToast = if (config.isTorActive()) strings.TOAST_DISABLE_TOR_FIRST else strings.TOAST_DISABLE_PSIPHON_FIRST
     val httpLockSub = if (config.isTorActive()) strings.INTERNAL_HTTP_PROXY_LOCKED_BY_TOR else strings.INTERNAL_HTTP_PROXY_LOCKED_BY_PSIPHON
-    var showWarpScout by remember { mutableStateOf(false) }
     IosGroupCard { Column {
         Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) { IosIconBadge(icon = Icons.Default.Language, backgroundColor = IosActiveBlue); Spacer(modifier = Modifier.width(12.dp)); IosInputField(label = strings.SOCKS5_HOST, value = config.socksHost, onValueChange = { onUpdateConfig(config.copy(socksHost = it)) }, modifier = Modifier.weight(1f), placeholder = "127.0.0.1", testTag = "socks_host_input"); Spacer(modifier = Modifier.width(10.dp)); IosInputField(label = strings.SOCKS_PORT, value = config.socksPort, onValueChange = { onUpdateConfig(config.copy(socksPort = it)) }, modifier = Modifier.width(75.dp), placeholder = "2020", keyboardType = KeyboardType.Number, testTag = "socks_port_input"); Spacer(modifier = Modifier.width(8.dp)); IosInputField(label = strings.HTTP_PORT, value = config.httpPort, onValueChange = { onUpdateConfig(config.copy(httpPort = it)) }, modifier = Modifier.width(75.dp), placeholder = "2021", keyboardType = KeyboardType.Number, testTag = "http_port_input") }
         AppDivider(); Box(modifier = if (httpLocked) Modifier.fillMaxWidth().clickable { onShowToast(httpLockToast, true) } else Modifier.fillMaxWidth()) { IosSwitchRow(icon = Icons.Default.Http, iconBg = IosActiveBlue, title = strings.INTERNAL_HTTP_PROXY, subtitle = if (httpLocked) httpLockSub else strings.INTERNAL_HTTP_PROXY_SUB, checked = config.httpProxyEnabled, enabled = !httpLocked, onCheckedChange = { if (httpLocked && !it) { onShowToast(httpLockToast, true); return@IosSwitchRow }; onUpdateConfig(config.copy(httpProxyEnabled = it)) }, testTag = "switch_http_proxy_enabled") }; AppDivider()
@@ -1191,20 +1218,6 @@ private fun NetworkPage(
             placeholder = "consumer-masque.cloudflareclient.com",
             testTag = "masque_sni_input"
         )
-        AppDivider()
-        IosInputFieldRow(icon = Icons.AutoMirrored.Filled.AltRoute, iconBg = AppPalette.accentVariant, label = strings.FORCED_PEER_IP, value = config.peer, onValueChange = { onUpdateConfig(config.copy(peer = it)) }, placeholder = "e.g. 1.2.3.4:443", testTag = "peer_input"); AppDivider()
-        if (config.protocol == AetherProtocol.WG || config.protocol == AetherProtocol.GOOL) {
-            IosInputFieldRow(icon = Icons.AutoMirrored.Filled.AltRoute, iconBg = AppPalette.accentVariant, label = strings.WG_PEER, value = config.wgPeer, onValueChange = { onUpdateConfig(config.copy(wgPeer = it)) }, placeholder = "e.g. 162.159.192.1:2408", testTag = "wg_peer_input")
-            IosSwitchRow(icon = Icons.Default.Radar, iconBg = AppPalette.statusScanning, title = strings.AUTO_WARP_SCAN, subtitle = strings.AUTO_WARP_SCAN_SUB, checked = config.autoWarpScan, onCheckedChange = { onUpdateConfig(config.copy(autoWarpScan = it)) }, testTag = "switch_auto_warp_scan")
-            IosActionRow(
-                icon = Icons.Default.Radar,
-                iconBg = AppPalette.statusConnected,
-                title = strings.WARP_SCANNER,
-                subtitle = strings.WARP_SCANNER_SUB,
-                onClick = { showWarpScout = true }
-            )
-            AppDivider()
-        }
         if (config.protocol == AetherProtocol.GOOL) {
             IosSwitchRow(icon = Icons.AutoMirrored.Filled.AltRoute, iconBg = AppPalette.accent, title = strings.GOOL_CLASSIC_MODE, subtitle = strings.GOOL_CLASSIC_MODE_SUB, checked = config.goolClassic, onCheckedChange = { onUpdateConfig(config.copy(goolClassic = it)) }, testTag = "switch_gool_classic"); AppDivider()
             IosInputFieldRow(icon = Icons.AutoMirrored.Filled.AltRoute, iconBg = AppPalette.accentVariant, label = strings.WIW_OUTER, value = config.wiwOuter, onValueChange = { onUpdateConfig(config.copy(wiwOuter = it)) }, placeholder = "e.g. 162.159.192.1:2408", testTag = "wiw_outer_input"); AppDivider()
@@ -1225,9 +1238,6 @@ private fun NetworkPage(
         IosInputFieldRow(icon = Icons.Default.Memory, iconBg = IosSecondaryLabel, label = strings.NETSTACK_TCP_RX, value = if (config.netstackTcpRx > 0) config.netstackTcpRx.toString() else "", onValueChange = { onUpdateConfig(config.copy(netstackTcpRx = it.toIntOrNull()?.coerceIn(0, 67108864) ?: 0)) }, placeholder = "Auto (bytes)", keyboardType = KeyboardType.Number, testTag = "netstack_rx_input"); AppDivider()
         IosInputFieldRow(icon = Icons.Default.Memory, iconBg = IosSecondaryLabel, label = strings.NETSTACK_TCP_TX, value = if (config.netstackTcpTx > 0) config.netstackTcpTx.toString() else "", onValueChange = { onUpdateConfig(config.copy(netstackTcpTx = it.toIntOrNull()?.coerceIn(0, 67108864) ?: 0)) }, placeholder = "Auto (bytes)", keyboardType = KeyboardType.Number, testTag = "netstack_tx_input")
     } }
-    if (showWarpScout) {
-        WarpScoutDialog(config, platformContext, onUpdateConfig, onShowToast, onDismiss = { showWarpScout = false })
-    }
 }
 
 @Composable

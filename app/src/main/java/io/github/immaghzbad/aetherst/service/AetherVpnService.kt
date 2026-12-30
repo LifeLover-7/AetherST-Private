@@ -476,17 +476,21 @@ class AetherVpnService : VpnService() {
         val nowElapsed = android.os.SystemClock.elapsedRealtime()
         val shouldRefresh = force || lastIpInfoFetchAtMs == 0L || (nowElapsed - lastIpInfoFetchAtMs >= 5 * 60_000L)
         if (!shouldRefresh) return
-        lastIpInfoFetchAtMs = nowElapsed
         if (cfg.exitNodeMode == ExitNodeMode.CUSTOM_WG || cfg.exitNodeMode == ExitNodeMode.FIREFOX_VPN || cfg.exitNodeMode == ExitNodeMode.CUSTOM_PROXY) {
             val verifiedExitIp = exitCoordinator.activeHandle()?.verifiedExitIp?.trim().orEmpty()
             if (verifiedExitIp.isNotEmpty()) {
+                lastIpInfoFetchAtMs = nowElapsed
                 LogRepository.i(
                     "[IpWhois] Keeping verified ${cfg.exitNodeMode} exit IP $verifiedExitIp; skipping a competing provider lookup",
                     "IpWhois"
                 )
                 return
             }
+            // The Firefox exit tunnel seeds IpInfoRepository itself once the exit is proven; do not
+            // race it with a provider lookup that would briefly show the user's real IP.
+            if (cfg.exitNodeMode == ExitNodeMode.FIREFOX_VPN) return
         }
+        lastIpInfoFetchAtMs = nowElapsed
         ipInfoJob?.cancel()
         ipInfoJob = scope.launch {
             IpInfoRepository.fetchIpInfo(

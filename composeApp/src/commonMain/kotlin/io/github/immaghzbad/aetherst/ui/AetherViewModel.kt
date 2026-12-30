@@ -633,7 +633,15 @@ private fun hasActiveNetworkInterface(): Boolean {
             protocol = result.recommendedProtocol,
             noise = result.recommendedNoise,
             scanMode = result.recommendedScanMode,
-            mtu = if (result.recommendedMtu > 0) result.recommendedMtu else oldConfig.mtu,
+            mtu = when {
+                result.recommendedMtu > 0 -> result.recommendedMtu
+                result.recommendedProtocol == AetherProtocol.WG -> 1440
+                result.recommendedProtocol == AetherProtocol.MASQUE || result.recommendedProtocol == AetherProtocol.MIM -> 1100
+                result.recommendedProtocol == AetherProtocol.GOOL -> 1280
+                else -> oldConfig.mtu
+            },
+            exitNodeMode = result.recommendedExitNodeMode,
+            autoWarpScan = result.recommendedAutoWarpScan,
             ipMode = result.recommendedIpMode,
             h2Mode = result.recommendedH2Mode,
             echEnabled = result.recommendedEch,
@@ -646,6 +654,8 @@ private fun hasActiveNetworkInterface(): Boolean {
         val needsRestart = oldConfig.connectionMode != newConfig.connectionMode ||
                 oldConfig.tunnelAllApps != newConfig.tunnelAllApps ||
                 oldConfig.protocol != newConfig.protocol ||
+                oldConfig.exitNodeMode != newConfig.exitNodeMode ||
+                oldConfig.autoWarpScan != newConfig.autoWarpScan ||
                 oldConfig.ipMode != newConfig.ipMode ||
                 oldConfig.mtu != newConfig.mtu ||
                 oldConfig.tunnelEngine != newConfig.tunnelEngine ||

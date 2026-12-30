@@ -718,6 +718,12 @@ class FirefoxVpnExitTunnel(
             val exitIp = probedExitIp ?: preVerifiedExitIp
             if (exitIp != null) {
                 verifiedExitIp = exitIp
+                // Seed the shared IP card with the verified exit immediately so the UI never
+                // displays the user's real IP while the first provider lookup is still in flight.
+                runCatching {
+                    val cc = strictExpectedCountryCodeOrNull() ?: connectedEdge?.countryCode?.trim().orEmpty()
+                    io.github.immaghzbad.aetherst.shared.data.IpInfoRepository.updateFromExitLine(exitIp, cc, "")
+                }
                 LogRepository.i("[FirefoxVpn] [10/10] Firefox VPN tunnel ACTIVE & VERIFIED! Exit IP: $exitIp", "FirefoxVpn")
                 true
             } else {

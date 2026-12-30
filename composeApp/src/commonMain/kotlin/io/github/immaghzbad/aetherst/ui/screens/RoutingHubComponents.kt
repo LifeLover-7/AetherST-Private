@@ -357,7 +357,8 @@ fun RoutingModalDialog(
                                 color = Color(0xFFE2E8F0),
                                 fontSize = (12 * scaleFactor).sp
                             )
-                            IosConnectionModeSegmentedControl(
+                            if (!config.simpleMode && io.github.immaghzbad.aetherst.platform.isDesktop && io.github.immaghzbad.aetherst.platform.isWindows) {
+                                IosConnectionModeSegmentedControl(
                                 selectedMode = config.connectionMode,
                                 onModeSelected = { onUpdateConfig(config.copy(connectionMode = it)) },
                                 enabled = connectionStatus == ConnectionStatus.STOPPED ||
@@ -365,6 +366,7 @@ fun RoutingModalDialog(
                                     connectionStatus == ConnectionStatus.FAILED,
                                 scaleFactor = scaleFactor
                             )
+                            }
                             if (config.connectionMode == ConnectionMode.HOTSPOT_TUNNEL) {
                                 HotspotTunnelDiagnosticsPanel(
                                     config = config,

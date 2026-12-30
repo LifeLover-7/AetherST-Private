@@ -2078,7 +2078,7 @@ ${spec.dnsServersJson}
             val valid = profiles.filter { it.isValid() }
             if (valid.isEmpty()) return profiles
 
-            val perPathTimeout = timeoutMs.coerceIn(700, 4000)
+            val perPathTimeout = timeoutMs.coerceIn(1200, 4500)
             // Proton WireGuard endpoints usually drop direct handshakes from Iran, so when the
             // primary WARP/Aether tunnel is up every profile is probed through the Layer-1 SOCKS5
             // proxy first. Layer-2 exit listeners come next (the unified frontend port forwards TCP

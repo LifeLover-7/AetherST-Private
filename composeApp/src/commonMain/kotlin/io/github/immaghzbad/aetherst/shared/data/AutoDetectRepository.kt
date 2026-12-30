@@ -188,7 +188,7 @@ object AutoDetectRepository {
                         progressPercent = 95
                     )
                 )
-                val result = analyzeResults(protocolResults, mtuResult, noiseResults, scanModeResults, fingerprint)
+                val result = analyzeResults(protocolResults, mtuResult, noiseResults, scanModeResults, fingerprint, currentConfig = runCatching { AetherConfigRepository.getInstance(getSettings(platformContext)).config.value }.getOrDefault(AetherConfig()))
                 updateState(
                     _state.value.copy(
                         phase = AutoDetectPhase.COMPLETE,
@@ -830,7 +830,17 @@ object AutoDetectRepository {
         noiseResults: List<NoiseProbeResult>,
         scanModeResults: List<ScanModeProbeResult>,
         fingerprint: NetworkFingerprint
-    ): AutoDetectResult {
+    , currentConfig: AetherConfig? = null): AutoDetectResult {
+        val preferredExitMode = when {
+            currentConfig == null -> ExitNodeMode.DIRECT
+            currentConfig.exitNodeMode == ExitNodeMode.FIREFOX_VPN && currentConfig.firefoxVpnToken.isNotBlank() -> ExitNodeMode.FIREFOX_VPN
+            currentConfig.exitNodeMode == ExitNodeMode.CUSTOM_WG && (currentConfig.customWgProfiles.isNotEmpty() || currentConfig.customWgConfig.isValid()) -> ExitNodeMode.CUSTOM_WG
+            currentConfig.exitNodeMode == ExitNodeMode.CUSTOM_PROXY && currentConfig.singBoxProfiles.isNotEmpty() -> ExitNodeMode.CUSTOM_PROXY
+            currentConfig.exitNodeMode == ExitNodeMode.CUSTOM_SOCKS5 && currentConfig.customSocks5Host.isNotBlank() -> ExitNodeMode.CUSTOM_SOCKS5
+            else -> ExitNodeMode.DIRECT
+        }
+        val recommendedAutoWarp = currentConfig?.autoWarpScan ?: true
+
         val e2eProtocols = protocolResults.filter { it.status == ProbeStatus.SUCCESS && it.e2eVerified }
         val successfulProtocols = e2eProtocols.ifEmpty { protocolResults.filter { it.status == ProbeStatus.SUCCESS } }
         val recommendedProtocol = if (successfulProtocols.isNotEmpty()) {
@@ -868,7 +878,7 @@ object AutoDetectRepository {
             recommendedNoDataCheck = recommendedProtocol != AetherProtocol.MASQUE,
             confidence = confidence,
             networkFingerprint = fingerprint
-        )
+        , recommendedExitNodeMode = preferredExitMode, recommendedAutoWarpScan = recommendedAutoWarp)
     }
 
     private fun calculateConfidence(

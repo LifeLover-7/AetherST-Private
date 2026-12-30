@@ -163,7 +163,7 @@ fun CustomWireGuardDialog(
         coroutineScope.launch {
             try {
                 val probed = withContext(Dispatchers.Default) {
-                    WireGuardExitTunnel.probeProfilesFast(profileList, timeoutMs = 1500, preferredSocksPort = preferredSocksPort)
+                    WireGuardExitTunnel.probeProfilesFast(profileList, timeoutMs = 2600, preferredSocksPort = preferredSocksPort)
                 }
                 profileList = probed
                 val activeKey = ProtonConfigImportPolicy.identityKey(activeConfig)

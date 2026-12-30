@@ -289,7 +289,13 @@ data class RoutingRule(
 @Serializable
 data class AetherConfig(
     val presetId: String = "turbo",
-    val protocol: AetherProtocol = AetherProtocol.MASQUE,
+    /**
+     * Beginner-friendly mode: hides advanced settings pages and advanced transport/chain
+     * controls so only the essentials (protocol, exit, connect mode, kill-switch basics) are
+     * visible. Off reveals every advanced page and option again.
+     */
+    val simpleMode: Boolean = true,
+    val protocol: AetherProtocol = AetherProtocol.WG,
     val noise: AetherNoise = AetherNoise.GFW,
     val scanMode: AetherScanMode = AetherScanMode.TURBO,
     val ipMode: AetherIpMode = AetherIpMode.AUTO,
@@ -342,8 +348,10 @@ data class AetherConfig(
     val wgEndpointCooldownSecs: Int = 300,
     val noProfileRetry: Boolean = false,
     val tlsGroups: String = "",
-    val mtu: Int = 1280,
-    val connectionMode: ConnectionMode = if (isWindows) ConnectionMode.SYSTEM_PROXY else ConnectionMode.TUNNEL,
+    val mtu: Int = 1440,
+    // Default to full TUN mode on every desktop platform (previously Windows defaulted to the
+    // system proxy); users who need the old behaviour can still pick it in Connection settings.
+    val connectionMode: ConnectionMode = ConnectionMode.TUNNEL,
     val tunnelEngine: TunnelEngine = TunnelEngine.HEV_TUN2SOCKS,
     val excludedPackages: Set<String> = emptySet(),
     val blockedPackages: Set<String> = emptySet(),

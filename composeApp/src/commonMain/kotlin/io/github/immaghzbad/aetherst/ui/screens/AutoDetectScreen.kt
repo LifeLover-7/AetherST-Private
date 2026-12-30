@@ -847,6 +847,8 @@ private fun AutoDetectFinalResult(
                     RecommendationRow(strings.AUTODETECT_LABEL_SCAN_MODE, result.recommendedScanMode.name.lowercase().replaceFirstChar { it.uppercase() }, scaleFactor)
                     HorizontalDivider(color = Color.White.copy(alpha = 0.06f), modifier = Modifier.padding(vertical = 4.dp))
                     RecommendationRow(strings.AUTODETECT_LABEL_MTU, "${result.recommendedMtu} bytes", scaleFactor)
+                    RecommendationRow(if (strings is io.github.immaghzbad.aetherst.shared.i18n.StringsFa) "گرهٔ خروج" else "Exit Node", result.recommendedExitNodeMode.name.replace("_", " ").lowercase().replaceFirstChar { it.uppercase() }, scaleFactor)
+                    RecommendationRow(if (strings is io.github.immaghzbad.aetherst.shared.i18n.StringsFa) "اسکن خودکار WARP" else "Auto WARP scan", if (result.recommendedAutoWarpScan) "On" else "Off", scaleFactor)
                     HorizontalDivider(color = Color.White.copy(alpha = 0.06f), modifier = Modifier.padding(vertical = 4.dp))
                     RecommendationRow(strings.AUTODETECT_LABEL_NETWORK_STACK, result.recommendedIpMode.displayName, scaleFactor)
                     if (result.recommendedH2Mode) {
