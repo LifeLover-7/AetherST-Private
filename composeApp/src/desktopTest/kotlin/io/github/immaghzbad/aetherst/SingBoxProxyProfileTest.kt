@@ -1,6 +1,8 @@
 package io.github.immaghzbad.aetherst
 
+import io.github.immaghzbad.aetherst.shared.model.AetherConfig
 import io.github.immaghzbad.aetherst.shared.model.ExitNodeMode
+import io.github.immaghzbad.aetherst.shared.net.Layer2ExitResolver
 import io.github.immaghzbad.aetherst.shared.model.SingBoxProxyLinks
 import io.github.immaghzbad.aetherst.shared.model.SingBoxProxyProfile
 import kotlinx.serialization.encodeToString
@@ -57,8 +59,9 @@ class SingBoxProxyProfileTest {
         assertEquals(2020, layer1["server_port"]!!.jsonPrimitive.content.toInt())
         assertEquals("proxy", config["route"]!!.jsonObject["final"]!!.jsonPrimitive.content)
         val inbounds = config["inbounds"]!!.jsonArray
+        assertEquals(1, inbounds.size)
+        assertEquals("socks", inbounds[0].jsonObject["type"]!!.jsonPrimitive.content)
         assertEquals(10807, inbounds[0].jsonObject["listen_port"]!!.jsonPrimitive.content.toInt())
-        assertEquals(10806, inbounds[1].jsonObject["listen_port"]!!.jsonPrimitive.content.toInt())
     }
 
     @Test
@@ -177,5 +180,71 @@ class SingBoxProxyProfileTest {
         val decoded = json.decodeFromString<SingBoxProxyProfile>(profileJson)
         assertEquals(profile, decoded)
         assertTrue(decoded.isValid())
+    }
+
+    @Test
+    fun decodesBase64AndPlainSubscriptionBodies() {
+        val links = "vless://11111111-2222-3333-4444-555555555555@a.example.com:443?security=tls#A\ntrojan://pw@b.example.com:443#B"
+        val encoded = Base64.getEncoder().encodeToString(links.toByteArray(Charsets.UTF_8))
+        assertEquals(links, SingBoxProxyLinks.decodeSubscriptionBody(encoded))
+        assertEquals(links, SingBoxProxyLinks.decodeSubscriptionBody(links))
+        // URL-safe base64 without padding should also decode
+        val urlSafe = Base64.getUrlEncoder().withoutPadding().encodeToString(links.toByteArray(Charsets.UTF_8))
+        assertEquals(links, SingBoxProxyLinks.decodeSubscriptionBody(urlSafe))
+        assertEquals("", SingBoxProxyLinks.decodeSubscriptionBody("   "))
+        // Garbage that contains no link stays unchanged and parseBatch drops it
+        assertTrue(SingBoxProxyLinks.parseBatch(SingBoxProxyLinks.decodeSubscriptionBody("not-a-sub")).isEmpty())
+    }
+
+    @Test
+    fun proxyFailoverOrderHonorsSelectedLastGoodAndAutoSelect() {
+        val p1 = SingBoxProxyLinks.parse("trojan://pw@a.example.com:443#A")!!
+        val p2 = SingBoxProxyLinks.parse("trojan://pw@b.example.com:443#B")!!
+        val p3 = SingBoxProxyLinks.parse("trojan://pw@c.example.com:443#C")!!
+        val base = AetherConfig(
+            exitNodeMode = ExitNodeMode.CUSTOM_PROXY,
+            singBoxProfiles = listOf(p1, p2, p3),
+            singBoxProfileId = p2.id
+        )
+        try {
+            io.github.immaghzbad.aetherst.shared.data.ActiveProxyProvider.lastGoodProxyProfileId = null
+            assertEquals(listOf(p2.id, p1.id, p3.id), Layer2ExitResolver.orderedProxyProfiles(base).map { it.id })
+
+            io.github.immaghzbad.aetherst.shared.data.ActiveProxyProvider.lastGoodProxyProfileId = p3.id
+            assertEquals(listOf(p2.id, p3.id, p1.id), Layer2ExitResolver.orderedProxyProfiles(base).map { it.id })
+
+            val auto = base.copy(
+                singBoxAutoSelect = true,
+                singBoxProfiles = listOf(
+                    p1.copy(lastPingMs = -1L),
+                    p2.copy(lastPingMs = 420L),
+                    p3.copy(lastPingMs = 120L)
+                )
+            )
+            assertEquals(listOf(p3.id, p2.id, p1.id), Layer2ExitResolver.orderedProxyProfiles(auto).map { it.id })
+        } finally {
+            io.github.immaghzbad.aetherst.shared.data.ActiveProxyProvider.lastGoodProxyProfileId = null
+        }
+    }
+
+    @Test
+    fun mockLocationAndAutoSelectFieldsRoundTripInConfig() {
+        val cfg = AetherConfig(
+            exitNodeMode = ExitNodeMode.CUSTOM_PROXY,
+            singBoxAutoSelect = true,
+            mockLocationEnabled = true,
+            mockLocationLat = 51.5074,
+            mockLocationLon = -0.1278
+        )
+        val restored = json.decodeFromString<AetherConfig>(json.encodeToString(cfg))
+        assertTrue(restored.singBoxAutoSelect)
+        assertTrue(restored.mockLocationEnabled)
+        assertEquals(51.5074, restored.mockLocationLat, 1e-6)
+        assertEquals(-0.1278, restored.mockLocationLon, 1e-6)
+        assertEquals(ExitNodeMode.CUSTOM_PROXY, restored.exitNodeMode)
+        // Old configs without the new fields still decode with defaults
+        val legacy = json.decodeFromString<AetherConfig>("{\"exitNodeMode\":\"CUSTOM_PROXY\"}")
+        assertFalse(legacy.singBoxAutoSelect)
+        assertFalse(legacy.mockLocationEnabled)
     }
 }

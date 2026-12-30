@@ -428,6 +428,11 @@ data class AetherConfig(
     val customWgFavoritesOnly: Boolean = false,
     val singBoxProfiles: List<SingBoxProxyProfile> = emptyList(),
     val singBoxProfileId: String = "",
+    val singBoxAutoSelect: Boolean = false,
+    /** Experimental Android-only mock location (requires AetherST to be selected as mock location app). */
+    val mockLocationEnabled: Boolean = false,
+    val mockLocationLat: Double = 35.6892,
+    val mockLocationLon: Double = 51.3890,
     val customSocks5Host: String = "",
     val customSocks5Port: Int = 1080,
     val customSocks5Username: String = "",

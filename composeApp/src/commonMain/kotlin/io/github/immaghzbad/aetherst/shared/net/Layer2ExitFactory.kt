@@ -175,6 +175,7 @@ object Layer2ExitResolver {
                             runCatching { tunnel.stop() }
                             throw IllegalStateException(tunnel.lastErrorMessage ?: "Layer-2 proxy connection failed")
                         }
+                        tunnel.selectedProfile?.id?.let { ActiveProxyProvider.lastGoodProxyProfileId = it }
                         handle
                     }
                     ExitNodeMode.FIREFOX_VPN -> {
@@ -258,11 +259,22 @@ object Layer2ExitResolver {
         }
     }
 
-    /** Selected profile first, then the remaining valid profiles as a simple failover order. */
+    /**
+     * Failover order for sing-box proxy profiles:
+     * - [AetherConfig.singBoxAutoSelect]: fastest measured profile first (unmeasured ones keep input order at the end);
+     * - otherwise the selected profile, then the last profile that verified successfully, then the rest.
+     */
     fun orderedProxyProfiles(config: AetherConfig): List<SingBoxProxyProfile> {
         val valid = config.singBoxProfiles.filter { it.isValid() }
+        if (valid.isEmpty()) return emptyList()
+        if (config.singBoxAutoSelect) {
+            return valid.sortedBy { if (it.lastPingMs > 0) it.lastPingMs else Long.MAX_VALUE }
+        }
         val selected = valid.firstOrNull { it.id == config.singBoxProfileId }
-        return if (selected != null) listOf(selected) + valid.filter { it.id != selected.id } else valid
+        val lastGood = ActiveProxyProvider.lastGoodProxyProfileId
+            ?.let { id -> valid.firstOrNull { it.id == id && it.id != selected?.id } }
+        val head = listOfNotNull(selected, lastGood)
+        return head + valid.filter { p -> head.none { it.id == p.id } }
     }
 
     private fun effectiveWgConfig(config: AetherConfig) =

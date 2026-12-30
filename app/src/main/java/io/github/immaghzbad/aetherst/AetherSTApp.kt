@@ -25,6 +25,29 @@ class AetherSTApp : Application() {
         io.github.immaghzbad.aetherst.shared.platform.Bridge.submitLoginCode = { code ->
             ConnectionController.getInstance(this).submitLoginCode(code)
         }
+        io.github.immaghzbad.aetherst.shared.platform.Bridge.applyMockLocation = { enabled, lat, lon ->
+            try {
+                val intent = android.content.Intent(this, io.github.immaghzbad.aetherst.service.MockLocationService::class.java).apply {
+                    action = if (enabled) {
+                        io.github.immaghzbad.aetherst.service.MockLocationService.ACTION_START
+                    } else {
+                        io.github.immaghzbad.aetherst.service.MockLocationService.ACTION_STOP
+                    }
+                    putExtra(io.github.immaghzbad.aetherst.service.MockLocationService.EXTRA_LAT, lat)
+                    putExtra(io.github.immaghzbad.aetherst.service.MockLocationService.EXTRA_LON, lon)
+                }
+                if (enabled) {
+                    androidx.core.content.ContextCompat.startForegroundService(this, intent)
+                } else {
+                    startService(intent)
+                }
+            } catch (e: Throwable) {
+                io.github.immaghzbad.aetherst.shared.data.LogRepository.w(
+                    "[MockLocation] Could not ${if (enabled) "start" else "stop"} service: ${e.javaClass.simpleName}: ${e.message}",
+                    "MockLocation"
+                )
+            }
+        }
     }
 
     private fun observeStatusForWidgets() {

@@ -64,6 +64,18 @@ object SingBoxProxyLinks {
             .mapNotNull { parse(it) }
             .distinctBy { it.rawLink }
 
+    /**
+     * Subscription bodies are usually a base64 blob of newline-separated links; plain-text bodies
+     * are returned unchanged. Tries standard/URL-safe base64 with or without padding.
+     */
+    fun decodeSubscriptionBody(body: String): String {
+        val trimmed = body.trim()
+        if (trimmed.isEmpty()) return ""
+        if (trimmed.contains("://")) return trimmed
+        val decoded = decodeBase64(trimmed) ?: return trimmed
+        return if (decoded.contains("://")) decoded else trimmed
+    }
+
     fun parseOutbound(json: String): JsonObject? {
         val trimmed = json.trim()
         if (!trimmed.startsWith("{")) return null
@@ -116,18 +128,15 @@ object SingBoxProxyLinks {
                 })
                 put("final", "dns-local")
             }
+            // SOCKS5-only inbound: an HTTP inbound on listenPort-1 could collide with other
+            // Layer-2 exit listeners (e.g. the custom SOCKS5 relay's default port) and nothing
+            // consumes an HTTP port for this exit.
             put("inbounds", buildJsonArray {
                 add(buildJsonObject {
                     put("type", "socks")
                     put("tag", "socks-proxy-exit-in")
                     put("listen", "127.0.0.1")
                     put("listen_port", listenPort)
-                })
-                add(buildJsonObject {
-                    put("type", "http")
-                    put("tag", "http-proxy-exit-in")
-                    put("listen", "127.0.0.1")
-                    put("listen_port", (listenPort - 1).coerceAtLeast(1024))
                 })
             })
             put("outbounds", outbounds)

@@ -46,4 +46,9 @@ object Bridge : BridgeContract {
      * never captured by the TUN device while the tunnel is active.
      */
     @Volatile var protectSocket: ((java.net.Socket) -> Boolean)? = null
+    /**
+     * Android-only hook that starts/stops the experimental mock location foreground service.
+     * No-op on desktop (left as null).
+     */
+    @Volatile var applyMockLocation: ((enabled: Boolean, latitude: Double, longitude: Double) -> Unit)? = null
 }

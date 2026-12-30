@@ -97,10 +97,20 @@ class SingBoxProfileExitTunnel(
                 lastFailure = "Profile '${candidate.name}' has invalid outbound configuration"
                 continue
             }
+            // Stop any previous attempt first: stopChildProcessOnly() deletes the last config
+            // file, so it must run BEFORE the new config is written (otherwise sing-box is
+            // launched with a path that no longer exists).
+            stopChildProcessOnly()
             val file = File(workDir, "singbox-proxy-${candidate.id}.json")
-            file.writeText(cfgJson)
+            try {
+                file.writeText(cfgJson)
+            } catch (e: Exception) {
+                lastFailure = "Could not write sing-box config (${e.javaClass.simpleName}): ${e.message}"
+                LogRepository.e("[ProxyExit] $lastFailure", "ProxyExit")
+                continue
+            }
             configFile = file
-            LogRepository.i("[ProxyExit] Trying profile '${candidate.name}' (${candidate.protocol} ${candidate.host}:${candidate.port})", "ProxyExit")
+            LogRepository.i("[ProxyExit] Trying profile '${candidate.name}' (${candidate.protocol} ${candidate.host}:${candidate.port}) config=${file.absolutePath}", "ProxyExit")
             val startedNs = System.nanoTime()
             if (launchAndVerify(singBoxBin, file, workDir, candidate)) {
                 LogRepository.i(
@@ -120,8 +130,11 @@ class SingBoxProfileExitTunnel(
 
     private fun launchAndVerify(singBoxBin: String, cfgFile: File, workDir: File, profile: SingBoxProxyProfile): Boolean {
         return try {
-            stopChildProcessOnly()
             if (!isRunning.get()) return false
+            if (!cfgFile.exists()) {
+                lastErrorMessage = "sing-box config file is missing: ${cfgFile.absolutePath}"
+                return false
+            }
             val pb = ProcessBuilder(listOf(singBoxBin, "run", "-c", cfgFile.absolutePath))
             pb.directory(workDir)
             pb.redirectErrorStream(true)

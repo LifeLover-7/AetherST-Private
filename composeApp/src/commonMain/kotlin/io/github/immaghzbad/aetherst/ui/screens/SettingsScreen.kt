@@ -51,6 +51,7 @@ import androidx.compose.material.icons.filled.Http
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.VpnKey
@@ -687,7 +688,10 @@ private fun ConnectionPage(
                         val failoverNote = if (config.singBoxProfiles.size > 1) {
                             if (isFaProxy) " • ${config.singBoxProfiles.size - 1} پروفایل پشتیبان" else " • ${config.singBoxProfiles.size - 1} failover"
                         } else ""
-                        "${selectedProxy.name} (${selectedProxy.protocol}) • ${selectedProxy.host}:${selectedProxy.port}$failoverNote"
+                        val autoNote = if (config.singBoxAutoSelect) {
+                            if (isFaProxy) " • خودکار (سریع‌ترین)" else " • auto (fastest)"
+                        } else ""
+                        "${selectedProxy.name} (${selectedProxy.protocol}) • ${selectedProxy.host}:${selectedProxy.port}$autoNote$failoverNote"
                     } else {
                         strings.EXIT_NODE_CONFIGURE
                     }
@@ -865,11 +869,13 @@ private fun ConnectionPage(
         SingBoxProxyDialog(
             initialProfiles = config.singBoxProfiles,
             initialSelectedId = config.singBoxProfileId,
-            onSave = { updatedProfiles, selectedId ->
+            initialAutoSelect = config.singBoxAutoSelect,
+            onSave = { updatedProfiles, selectedId, autoSelect ->
                 onUpdateConfig(
                     config.copy(
                         singBoxProfiles = updatedProfiles,
-                        singBoxProfileId = selectedId
+                        singBoxProfileId = selectedId,
+                        singBoxAutoSelect = autoSelect
                     )
                 )
             },
@@ -1237,8 +1243,101 @@ private fun SecurityPage(config: AetherConfig, isAndroid: Boolean, isBatteryOpti
         if (isAndroid) {
             AppDivider(); IosActionRow(icon = Icons.Default.Lock, iconBg = Color(0xFF0A84FF), title = strings.ALWAYS_ON_VPN, subtitle = strings.ALWAYS_ON_VPN_SUB, onClick = onOpenVpnSettings)
             AppDivider(); IosSwitchRow(icon = Icons.Default.BatteryAlert, iconBg = AppPalette.statusError, title = strings.BATTERY_OPTIMIZATION, subtitle = strings.BATTERY_OPTIMIZATION_SUB, checked = isBatteryOptimized, enabled = !isBatteryOptimized, onCheckedChange = { if (it) onRequestBatteryOptimization() }, testTag = "switch_battery_opt")
+            AppDivider(); MockLocationSection(config, onUpdateConfig)
         }
     } }
+}
+
+/**
+ * Android-only experimental GPS mock location controls. Effective only after the user selects
+ * AetherST under Developer options -> Select mock location app; affects apps that read device
+ * location but does not change IP/account region (see README_FA.md for the limitations).
+ */
+@Composable
+private fun MockLocationSection(config: AetherConfig, onUpdateConfig: (AetherConfig) -> Unit) {
+    val isFa = LocalAppStrings.current is io.github.immaghzbad.aetherst.shared.i18n.StringsFa
+    fun t(fa: String, en: String) = if (isFa) fa else en
+    var latText by remember { mutableStateOf(config.mockLocationLat.toString()) }
+    var lonText by remember { mutableStateOf(config.mockLocationLon.toString()) }
+
+    Column {
+        IosSwitchRow(
+            icon = Icons.Default.LocationOn,
+            iconBg = Color(0xFF0A84FF),
+            title = t("جعل موقعیت مکانی GPS (آزمایشی)", "Mock GPS location (experimental)"),
+            subtitle = t(
+                "نیاز به انتخاب AetherST در «گزینه‌های برنامه‌نویس ← برنامهٔ موقعیت مکانی جعلی» دارد",
+                "Requires selecting AetherST in Developer options → Select mock location app"
+            ),
+            checked = config.mockLocationEnabled,
+            onCheckedChange = { enabled ->
+                onUpdateConfig(config.copy(mockLocationEnabled = enabled))
+                io.github.immaghzbad.aetherst.shared.platform.Bridge.applyMockLocation?.invoke(
+                    enabled,
+                    config.mockLocationLat,
+                    config.mockLocationLon
+                )
+            },
+            testTag = "switch_mock_location"
+        )
+        if (config.mockLocationEnabled) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IosInputField(
+                    label = t("عرض جغرافیایی (Latitude)", "Latitude"),
+                    value = latText,
+                    onValueChange = { raw ->
+                        latText = raw
+                        val parsed = raw.trim().replace(',', '.').toDoubleOrNull()
+                        if (parsed != null && parsed in -90.0..90.0) {
+                            onUpdateConfig(config.copy(mockLocationLat = parsed))
+                            io.github.immaghzbad.aetherst.shared.platform.Bridge.applyMockLocation?.invoke(
+                                true,
+                                parsed,
+                                config.mockLocationLon
+                            )
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                    placeholder = "35.6892",
+                    keyboardType = KeyboardType.Decimal,
+                    testTag = "mock_location_lat"
+                )
+                Spacer(modifier = Modifier.width(12.dp))
+                IosInputField(
+                    label = t("طول جغرافیایی (Longitude)", "Longitude"),
+                    value = lonText,
+                    onValueChange = { raw ->
+                        lonText = raw
+                        val parsed = raw.trim().replace(',', '.').toDoubleOrNull()
+                        if (parsed != null && parsed in -180.0..180.0) {
+                            onUpdateConfig(config.copy(mockLocationLon = parsed))
+                            io.github.immaghzbad.aetherst.shared.platform.Bridge.applyMockLocation?.invoke(
+                                true,
+                                config.mockLocationLat,
+                                parsed
+                            )
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                    placeholder = "51.3890",
+                    keyboardType = KeyboardType.Decimal,
+                    testTag = "mock_location_lon"
+                )
+            }
+            Text(
+                text = t(
+                    "فقط اپ‌هایی که موقعیت را از سیستم می‌خوانند فریب می‌خورند؛ گوگل و اپ‌های بانکی معمولاً موقعیت جعلی را تشخیص می‌دهند و این کار کشور حساب/پرداخت یا IP را عوض نمی‌کند.",
+                    "Only apps reading system location see this; Google and banking apps usually detect mock fixes, and it does not change your account/payment region or IP."
+                ),
+                color = AppPalette.textSecondary,
+                fontSize = 11.sp,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+            )
+        }
+    }
 }
 
 private data class ParsedUpstreamProxy(val scheme: String, val host: String, val port: String, val user: String, val pass: String)

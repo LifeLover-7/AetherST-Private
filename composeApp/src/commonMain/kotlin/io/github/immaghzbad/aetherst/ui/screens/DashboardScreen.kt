@@ -501,11 +501,13 @@ fun DashboardScreen(
             SingBoxProxyDialog(
                 initialProfiles = config.singBoxProfiles,
                 initialSelectedId = config.singBoxProfileId,
-                onSave = { updatedProfiles, selectedId ->
+                initialAutoSelect = config.singBoxAutoSelect,
+                onSave = { updatedProfiles, selectedId, autoSelect ->
                     onUpdateConfig(
                         config.copy(
                             singBoxProfiles = updatedProfiles,
-                            singBoxProfileId = selectedId
+                            singBoxProfileId = selectedId,
+                            singBoxAutoSelect = autoSelect
                         )
                     )
                 },
