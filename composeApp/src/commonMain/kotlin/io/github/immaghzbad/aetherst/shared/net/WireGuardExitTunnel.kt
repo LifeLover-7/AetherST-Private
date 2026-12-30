@@ -2079,20 +2079,24 @@ ${spec.dnsServersJson}
             if (valid.isEmpty()) return profiles
 
             val perPathTimeout = timeoutMs.coerceIn(700, 4000)
-            // Prefer the real Layer-2 exit listener (Firefox 10810 / WireGuard 10805 /
-            // custom SOCKS5 10806) over the unified frontend port, because the frontend
-            // forwards TCP but does not relay UDP to the exit's UDP ASSOCIATE server.
+            // Proton WireGuard endpoints usually drop direct handshakes from Iran, so when the
+            // primary WARP/Aether tunnel is up every profile is probed through the Layer-1 SOCKS5
+            // proxy first. Layer-2 exit listeners come next (the unified frontend port forwards TCP
+            // but does not relay UDP to the exit's UDP ASSOCIATE server) and a direct handshake is
+            // only the last resort. Every reachable local SOCKS port is tried, not just the first.
             val socksCandidates = listOfNotNull(
+                ActiveProxyProvider.layer1SocksPort,
                 ActiveProxyProvider.firefoxVpnPort,
                 ActiveProxyProvider.customWgPort,
                 ActiveProxyProvider.customSocks5Port,
-                ActiveProxyProvider.layer1SocksPort,
+                ActiveProxyProvider.customProxyPort,
                 preferredSocksPort
             ).filter { it in 1..65535 }.distinct()
-            val socksPort = socksCandidates.firstOrNull { port ->
+            val openSocksPorts = socksCandidates.filter { port ->
                 runCatching { Socket().use { it.connect(InetSocketAddress("127.0.0.1", port), 120); true } }
                     .getOrDefault(false)
             }
+            val pathCount = openSocksPorts.size + 1
 
             val executor = Executors.newFixedThreadPool(valid.size.coerceIn(1, 16))
             val updated = ConcurrentHashMap<String, Long>()
@@ -2108,7 +2112,8 @@ ${spec.dnsServersJson}
                     val failures = mutableListOf<String>()
                     var rtt = -1L
                     var usedPath = ""
-                    if (socksPort != null) {
+                    for (socksPort in openSocksPorts) {
+                        if (rtt > 0) break
                         val viaSocks = WireGuardHandshakeProbe.measureOutcome(
                             privateKeyBase64 = cfg.privateKey,
                             peerPublicKeyBase64 = cfg.publicKey,
@@ -2121,7 +2126,7 @@ ${spec.dnsServersJson}
                             rtt = viaSocks.rttMs
                             usedPath = viaSocks.path
                         } else {
-                            failures.add("${viaSocks.path} ${viaSocks.detail ?: "timeout"}")
+                            failures.add("socks$socksPort ${viaSocks.path} ${viaSocks.detail ?: "timeout"}")
                         }
                     }
                     if (rtt <= 0) {
@@ -2153,8 +2158,8 @@ ${spec.dnsServersJson}
             }
 
             for (f in futures) {
-                // Each profile may try two paths (socks + direct), each bounded by perPathTimeout.
-                runCatching { f.get(perPathTimeout.toLong() * 2 + 1500, TimeUnit.MILLISECONDS) }
+                // Each profile may try every open SOCKS path plus one direct handshake.
+                runCatching { f.get(perPathTimeout.toLong() * pathCount + 1500, TimeUnit.MILLISECONDS) }
             }
             executor.shutdownNow()
 

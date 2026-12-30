@@ -256,6 +256,7 @@ class LocalHttpToSocks5Bridge(
                 ExitNodeMode.FIREFOX_VPN -> ActiveProxyProvider.firefoxVpnPort ?: config.firefoxVpnPort
                 ExitNodeMode.CUSTOM_WG -> ActiveProxyProvider.customWgPort ?: 10805
                 ExitNodeMode.CUSTOM_SOCKS5 -> ActiveProxyProvider.customSocks5Port ?: 10806
+                ExitNodeMode.CUSTOM_PROXY -> ActiveProxyProvider.customProxyPort ?: 10807
                 ExitNodeMode.PSIPHON_POOL -> {
                     parseUrlPort(ActiveProxyProvider.psiphonProxyUrl)
                         ?: config.psiphonSocksPort.toIntOrNull()
@@ -292,6 +293,7 @@ class LocalHttpToSocks5Bridge(
                 ExitNodeMode.FIREFOX_VPN -> ActiveProxyProvider.firefoxVpnPort ?: fallbackLayer1Port
                 ExitNodeMode.CUSTOM_WG -> ActiveProxyProvider.customWgPort ?: fallbackLayer1Port
                 ExitNodeMode.CUSTOM_SOCKS5 -> ActiveProxyProvider.customSocks5Port ?: 10806
+                ExitNodeMode.CUSTOM_PROXY -> ActiveProxyProvider.customProxyPort ?: 10807
                 ExitNodeMode.PSIPHON_POOL -> parseUrlPort(ActiveProxyProvider.psiphonProxyUrl) ?: fallbackLayer1Port
                 ExitNodeMode.DIRECT -> {
                     parseUrlPort(ActiveProxyProvider.psiphonProxyUrl)

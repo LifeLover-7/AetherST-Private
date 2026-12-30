@@ -95,6 +95,7 @@ enum class ExitNodeMode(val rawValue: String, val displayName: String) {
     PSIPHON_POOL("psiphon_pool", "Psiphon Multi-Core"),
     CUSTOM_WG("custom_wg", "Custom WireGuard Exit"),
     CUSTOM_SOCKS5("custom_socks5", "Custom SOCKS5"),
+    CUSTOM_PROXY("custom_proxy", "Custom Proxy (sing-box)"),
     FIREFOX_VPN("firefox_vpn", "Firefox VPN (Mozilla / Fastly)")
 }
 
@@ -425,6 +426,8 @@ data class AetherConfig(
     val customWgAutoSelect: Boolean = false,
     val customWgSortOrder: ProtonProfileSortOrder = ProtonProfileSortOrder.MANUAL,
     val customWgFavoritesOnly: Boolean = false,
+    val singBoxProfiles: List<SingBoxProxyProfile> = emptyList(),
+    val singBoxProfileId: String = "",
     val customSocks5Host: String = "",
     val customSocks5Port: Int = 1080,
     val customSocks5Username: String = "",

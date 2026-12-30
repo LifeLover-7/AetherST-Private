@@ -477,7 +477,7 @@ class AetherVpnService : VpnService() {
         val shouldRefresh = force || lastIpInfoFetchAtMs == 0L || (nowElapsed - lastIpInfoFetchAtMs >= 5 * 60_000L)
         if (!shouldRefresh) return
         lastIpInfoFetchAtMs = nowElapsed
-        if (cfg.exitNodeMode == ExitNodeMode.CUSTOM_WG || cfg.exitNodeMode == ExitNodeMode.FIREFOX_VPN) {
+        if (cfg.exitNodeMode == ExitNodeMode.CUSTOM_WG || cfg.exitNodeMode == ExitNodeMode.FIREFOX_VPN || cfg.exitNodeMode == ExitNodeMode.CUSTOM_PROXY) {
             val verifiedExitIp = exitCoordinator.activeHandle()?.verifiedExitIp?.trim().orEmpty()
             if (verifiedExitIp.isNotEmpty()) {
                 LogRepository.i(
@@ -518,6 +518,9 @@ class AetherVpnService : VpnService() {
                 // (covers starts from the tile/widget/auto-reconnect paths that skip the UI guard).
                 if (config.exitNodeMode == ExitNodeMode.FIREFOX_VPN && config.firefoxVpnToken.isBlank()) {
                     throw IllegalStateException("Firefox VPN token is empty. Please sign in with Firefox WebView or enter a token.")
+                }
+                if (config.exitNodeMode == ExitNodeMode.CUSTOM_PROXY && config.singBoxProfiles.none { it.isValid() }) {
+                    throw IllegalStateException("No valid Layer-2 proxy profile saved. Add a VLESS/VMess/Trojan/Shadowsocks/Hysteria2/TUIC link in Settings.")
                 }
                 routingEngine = RoutingEngine(
                     rules = config.routingRules,
@@ -1213,7 +1216,7 @@ class AetherVpnService : VpnService() {
                     ?: 3080
                 return "127.0.0.1" to poolPort
             }
-            ExitNodeMode.CUSTOM_WG, ExitNodeMode.CUSTOM_SOCKS5, ExitNodeMode.FIREFOX_VPN -> {
+            ExitNodeMode.CUSTOM_WG, ExitNodeMode.CUSTOM_SOCKS5, ExitNodeMode.FIREFOX_VPN, ExitNodeMode.CUSTOM_PROXY -> {
                 val primaryPort = ActiveProxyProvider.layer1SocksPort ?: config.socksPort.toIntOrNull() ?: 2020
                 val singBoxBin = if (config.exitNodeMode == ExitNodeMode.CUSTOM_SOCKS5) {
                     null

@@ -122,6 +122,7 @@ fun RoutingHubCard(
                                 }
                                 ExitNodeMode.CUSTOM_WG -> Triple(if (isFa) "وایرگارد" else "WireGuard", Color(0xFF143825), Color(0xFF4ADE80))
                                 ExitNodeMode.CUSTOM_SOCKS5 -> Triple(if (isFa) "ساکس ۵" else "SOCKS5", Color(0xFF3D2E14), Color(0xFFFACC15))
+                                ExitNodeMode.CUSTOM_PROXY -> Triple(if (isFa) "پروکسی" else "Proxy", Color(0xFF1E2A45), Color(0xFF60A5FA))
                                 ExitNodeMode.FIREFOX_VPN -> Triple(if (isFa) "فایرفاکس" else "Firefox", Color(0xFF381E14), Color(0xFFFF944D))
                             }
                             HubBadge(
@@ -214,6 +215,7 @@ fun RoutingModalDialog(
     onOpenWgDialog: () -> Unit,
     onOpenSocks5Dialog: () -> Unit,
     onOpenFirefoxVpnDialog: () -> Unit = {},
+    onOpenProxyDialog: () -> Unit = {},
     onDismiss: () -> Unit,
     scaleFactor: Float = 1f
 ) {
@@ -339,6 +341,7 @@ fun RoutingModalDialog(
                             onOpenWgDialog = onOpenWgDialog,
                             onOpenSocks5Dialog = onOpenSocks5Dialog,
                             onOpenFirefoxVpnDialog = onOpenFirefoxVpnDialog,
+                            onOpenProxyDialog = onOpenProxyDialog,
                             scaleFactor = scaleFactor
                         )
                     }

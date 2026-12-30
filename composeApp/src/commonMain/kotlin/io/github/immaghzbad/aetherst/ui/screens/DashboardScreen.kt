@@ -85,6 +85,7 @@ fun DashboardScreen(
     var showCustomWgDialog by remember { mutableStateOf(false) }
     var showCustomSocks5Dialog by remember { mutableStateOf(false) }
     var showFirefoxVpnDialog by remember { mutableStateOf(false) }
+    var showSingBoxProxyDialog by remember { mutableStateOf(false) }
     var showRoutingModal by remember { mutableStateOf(false) }
     val strings = LocalAppStrings.current
     val settings = platformContext?.let { getSettings(it) }
@@ -390,6 +391,10 @@ fun DashboardScreen(
                     showRoutingModal = false
                     showFirefoxVpnDialog = true
                 },
+                onOpenProxyDialog = {
+                    showRoutingModal = false
+                    showSingBoxProxyDialog = true
+                },
                 onDismiss = { showRoutingModal = false },
                 scaleFactor = scaleFactor
             )
@@ -490,6 +495,21 @@ fun DashboardScreen(
                     )
                 },
                 onDismiss = { showFirefoxVpnDialog = false }
+            )
+        }
+        if (showSingBoxProxyDialog) {
+            SingBoxProxyDialog(
+                initialProfiles = config.singBoxProfiles,
+                initialSelectedId = config.singBoxProfileId,
+                onSave = { updatedProfiles, selectedId ->
+                    onUpdateConfig(
+                        config.copy(
+                            singBoxProfiles = updatedProfiles,
+                            singBoxProfileId = selectedId
+                        )
+                    )
+                },
+                onDismiss = { showSingBoxProxyDialog = false }
             )
         }
     }
@@ -1264,6 +1284,7 @@ fun ExitNodeCard(
     onOpenWgDialog: () -> Unit,
     onOpenSocks5Dialog: () -> Unit,
     onOpenFirefoxVpnDialog: () -> Unit = {},
+    onOpenProxyDialog: () -> Unit = {},
     enabled: Boolean = true,
     scaleFactor: Float = 1f
 ) {
@@ -1315,6 +1336,7 @@ fun ExitNodeCard(
                 ExitNodeMode.PSIPHON_POOL to (if (strings is StringsFa) "سایفون" else "Psiphon"),
                 ExitNodeMode.CUSTOM_WG to (if (strings is StringsFa) "وایرگارد" else "WireGuard"),
                 ExitNodeMode.CUSTOM_SOCKS5 to (if (strings is StringsFa) "ساکس ۵" else "SOCKS5"),
+                ExitNodeMode.CUSTOM_PROXY to (if (strings is StringsFa) "پروکسی" else "Proxy"),
                 ExitNodeMode.FIREFOX_VPN to (if (strings is StringsFa) "فایرفاکس" else "Firefox")
             )
 
@@ -1501,6 +1523,43 @@ fun ExitNodeCard(
                             Icons.Default.Edit,
                             contentDescription = null,
                             tint = IosActiveBlue,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+                ExitNodeMode.CUSTOM_PROXY -> {
+                    val isFaProxy = strings is StringsFa
+                    val selectedProxy = config.singBoxProfiles.firstOrNull { it.id == config.singBoxProfileId }
+                        ?: config.singBoxProfiles.firstOrNull()
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color(0xFF0D0F17))
+                            .border(BorderStroke(1.dp, Color(0xFF262C3D)), RoundedCornerShape(10.dp))
+                            .clickable { onOpenProxyDialog() }
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (isFaProxy) "پروکسی لایهٔ دوم (sing-box)" else "Layer-2 Proxy (sing-box)",
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.White,
+                                fontSize = (11 * scaleFactor).sp
+                            )
+                            Text(
+                                text = selectedProxy?.let { "${it.name} · ${it.host}:${it.port}" } ?: strings.EXIT_NODE_CONFIGURE,
+                                color = if (selectedProxy != null) Color(0xFF60A5FA) else Color(0xFFFACC15),
+                                fontSize = (10 * scaleFactor).sp,
+                                maxLines = 1
+                            )
+                        }
+                        Icon(
+                            Icons.Default.Edit,
+                            contentDescription = null,
+                            tint = Color(0xFF60A5FA),
                             modifier = Modifier.size(16.dp)
                         )
                     }

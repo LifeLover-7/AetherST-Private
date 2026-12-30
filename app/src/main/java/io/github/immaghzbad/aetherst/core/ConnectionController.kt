@@ -1561,7 +1561,7 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
                 val psiphonPort = parseUrlPort(ActiveProxyProvider.psiphonProxyUrl)
                 "127.0.0.1" to (psiphonPort ?: layer1SocksPort)
             }
-            ExitNodeMode.CUSTOM_WG, ExitNodeMode.FIREFOX_VPN, ExitNodeMode.CUSTOM_SOCKS5 -> {
+            ExitNodeMode.CUSTOM_WG, ExitNodeMode.FIREFOX_VPN, ExitNodeMode.CUSTOM_SOCKS5, ExitNodeMode.CUSTOM_PROXY -> {
                 val singBoxBin = if (userConfig.exitNodeMode == ExitNodeMode.CUSTOM_SOCKS5) {
                     null
                 } else {
@@ -1614,7 +1614,7 @@ class ConnectionController private constructor(context: Context) : ConnectionCon
                         startTimer()
                     }
                 }
-                ExitNodeMode.CUSTOM_WG, ExitNodeMode.FIREFOX_VPN, ExitNodeMode.CUSTOM_SOCKS5 -> {
+                ExitNodeMode.CUSTOM_WG, ExitNodeMode.FIREFOX_VPN, ExitNodeMode.CUSTOM_SOCKS5, ExitNodeMode.CUSTOM_PROXY -> {
                     // AetherVpnService launches Layer-2, establishes TUN, calls ensureFrontendProxy(..., vpnService), then promoteToRunning().
                 }
             }

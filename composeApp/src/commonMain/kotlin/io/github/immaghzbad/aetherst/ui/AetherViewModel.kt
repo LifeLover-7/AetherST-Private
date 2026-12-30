@@ -815,6 +815,7 @@ private fun hasActiveNetworkInterface(): Boolean {
                                 while (waitLoops < 20 && connectionStatus.value == ConnectionStatus.RUNNING) {
                                     val ready = when (cfg.exitNodeMode) {
                                         ExitNodeMode.CUSTOM_WG -> ActiveProxyProvider.customWgPort != null
+                                        ExitNodeMode.CUSTOM_PROXY -> ActiveProxyProvider.customProxyPort != null
                                         ExitNodeMode.FIREFOX_VPN -> ActiveProxyProvider.firefoxVpnPort != null
                                         else -> true
                                     }

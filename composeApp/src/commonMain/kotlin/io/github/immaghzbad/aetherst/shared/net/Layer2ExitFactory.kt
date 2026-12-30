@@ -5,12 +5,13 @@ import io.github.immaghzbad.aetherst.shared.data.LogRepository
 import io.github.immaghzbad.aetherst.shared.model.AetherConfig
 import io.github.immaghzbad.aetherst.shared.model.AetherIpMode
 import io.github.immaghzbad.aetherst.shared.model.ExitNodeMode
+import io.github.immaghzbad.aetherst.shared.model.SingBoxProxyProfile
 import java.net.DatagramSocket
 import java.security.MessageDigest
 
 /**
  * Shared parameterized resolver/launcher for Layer-2 exits (`CUSTOM_WG`, `CUSTOM_SOCKS5`,
- * `FIREFOX_VPN`) backed by [Layer2ExitCoordinator] so both VPN service and Unified Proxy mode
+ * `CUSTOM_PROXY`, `FIREFOX_VPN`) backed by [Layer2ExitCoordinator] so both VPN service and Unified Proxy mode
  * reuse healthy listeners on their actual bound ports and verify SOCKS5 readiness before switching.
  */
 object Layer2ExitResolver {
@@ -34,6 +35,10 @@ object Layer2ExitResolver {
             ExitNodeMode.CUSTOM_SOCKS5 -> {
                 val passDigest = sha256Short("${config.customSocks5Username}|${config.customSocks5Password}")
                 "s5|p=$primarySocksPort|h=${config.customSocks5Host.trim()}|rp=${config.customSocks5Port}|pd=$passDigest"
+            }
+            ExitNodeMode.CUSTOM_PROXY -> {
+                val profiles = orderedProxyProfiles(config)
+                "px|p=$primarySocksPort|sel=${config.singBoxProfileId}|pd=${sha256Short(profiles.joinToString("|") { it.id })}"
             }
             ExitNodeMode.FIREFOX_VPN -> {
                 val tokDigest = sha256Short(config.firefoxVpnToken.trim())
@@ -63,6 +68,7 @@ object Layer2ExitResolver {
         val preferredPort = when (mode) {
             ExitNodeMode.CUSTOM_WG -> 10805
             ExitNodeMode.CUSTOM_SOCKS5 -> 10806
+            ExitNodeMode.CUSTOM_PROXY -> 10807
             ExitNodeMode.FIREFOX_VPN -> config.firefoxVpnPort.takeIf { it in 1024..65535 } ?: 10810
             else -> throw IllegalArgumentException("Unsupported Layer-2 exit mode: $mode")
         }
@@ -141,6 +147,36 @@ object Layer2ExitResolver {
                         }
                         handle
                     }
+                    ExitNodeMode.CUSTOM_PROXY -> {
+                        val profiles = orderedProxyProfiles(config)
+                        if (profiles.isEmpty()) {
+                            throw IllegalStateException("No valid proxy profile saved")
+                        }
+                        val tunnel = SingBoxProfileExitTunnel(
+                            profiles = profiles,
+                            binaryPath = singBoxBinaryPath,
+                            workingDir = workingDir,
+                            primarySocksHost = "127.0.0.1",
+                            primarySocksPort = primarySocksPort,
+                            localListenPort = listenPort,
+                            onUnhealthy = onUnhealthy
+                        )
+                        val handle = object : Layer2ExitCoordinator.ManagedExitTunnel {
+                            override val configKey: String = configKey
+                            override val boundPort: Int = listenPort
+                            override val monitorsHealth: Boolean = true
+                            override val verifiedExitIp: String? get() = tunnel.verifiedExitIp
+                            override fun isHealthy(): Boolean = tunnel.isHealthy()
+                            override fun stop() = tunnel.stop()
+                        }
+                        registerInFlight(handle)
+                        val started = runCatching { tunnel.start() }.getOrDefault(false)
+                        if (!started || isCancelled()) {
+                            runCatching { tunnel.stop() }
+                            throw IllegalStateException(tunnel.lastErrorMessage ?: "Layer-2 proxy connection failed")
+                        }
+                        handle
+                    }
                     ExitNodeMode.FIREFOX_VPN -> {
                         val tunnel = FirefoxVpnExitTunnel(
                             token = config.firefoxVpnToken,
@@ -181,6 +217,7 @@ object Layer2ExitResolver {
                 when (mode) {
                     ExitNodeMode.CUSTOM_WG -> ActiveProxyProvider.customWgPort = port
                     ExitNodeMode.CUSTOM_SOCKS5 -> ActiveProxyProvider.customSocks5Port = port
+                    ExitNodeMode.CUSTOM_PROXY -> ActiveProxyProvider.customProxyPort = port
                     ExitNodeMode.FIREFOX_VPN -> ActiveProxyProvider.firefoxVpnPort = port
                     else -> Unit
                 }
@@ -195,6 +232,7 @@ object Layer2ExitResolver {
             val exitLabel = when (mode) {
                 ExitNodeMode.CUSTOM_WG -> "WireGuard exit node"
                 ExitNodeMode.CUSTOM_SOCKS5 -> "Custom SOCKS5 relay"
+                ExitNodeMode.CUSTOM_PROXY -> "sing-box proxy exit node"
                 ExitNodeMode.FIREFOX_VPN -> "Firefox VPN exit node"
                 else -> mode.name
             }
@@ -208,14 +246,23 @@ object Layer2ExitResolver {
         when (mode) {
             ExitNodeMode.CUSTOM_WG -> ActiveProxyProvider.customWgPort = null
             ExitNodeMode.CUSTOM_SOCKS5 -> ActiveProxyProvider.customSocks5Port = null
+            ExitNodeMode.CUSTOM_PROXY -> ActiveProxyProvider.customProxyPort = null
             ExitNodeMode.FIREFOX_VPN -> ActiveProxyProvider.firefoxVpnPort = null
             null -> {
                 ActiveProxyProvider.customWgPort = null
                 ActiveProxyProvider.customSocks5Port = null
+                ActiveProxyProvider.customProxyPort = null
                 ActiveProxyProvider.firefoxVpnPort = null
             }
             else -> Unit
         }
+    }
+
+    /** Selected profile first, then the remaining valid profiles as a simple failover order. */
+    fun orderedProxyProfiles(config: AetherConfig): List<SingBoxProxyProfile> {
+        val valid = config.singBoxProfiles.filter { it.isValid() }
+        val selected = valid.firstOrNull { it.id == config.singBoxProfileId }
+        return if (selected != null) listOf(selected) + valid.filter { it.id != selected.id } else valid
     }
 
     private fun effectiveWgConfig(config: AetherConfig) =

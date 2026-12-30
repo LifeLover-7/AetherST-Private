@@ -136,6 +136,16 @@ object ProtocolRegistry {
                         cfg.customSocks5Host.isNotBlank() && cfg.customSocks5Port in 1..65535
                     }
                 )
+                ExitNodeMode.CUSTOM_PROXY -> ExitModeDescriptor(
+                    id = mode.rawValue,
+                    mode = mode,
+                    displayName = mode.displayName,
+                    supportsUdp = true,
+                    requiresManualConfig = true,
+                    isConfigAvailable = { cfg ->
+                        cfg.singBoxProfiles.any { it.isValid() }
+                    }
+                )
                 ExitNodeMode.FIREFOX_VPN -> ExitModeDescriptor(
                     id = mode.rawValue,
                     mode = mode,

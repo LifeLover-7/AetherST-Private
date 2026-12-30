@@ -136,6 +136,7 @@ import io.github.immaghzbad.aetherst.shared.ui.components.AppDivider
 import io.github.immaghzbad.aetherst.shared.ui.components.CustomSocks5Dialog
 import io.github.immaghzbad.aetherst.shared.ui.components.CustomWireGuardDialog
 import io.github.immaghzbad.aetherst.shared.ui.components.FirefoxVpnDialog
+import io.github.immaghzbad.aetherst.shared.ui.components.SingBoxProxyDialog
 import io.github.immaghzbad.aetherst.shared.ui.components.IosActionRow
 import io.github.immaghzbad.aetherst.shared.ui.components.IosConfirmationDialog
 import io.github.immaghzbad.aetherst.shared.ui.components.IosGroupCard
@@ -505,6 +506,7 @@ private fun ConnectionPage(
     var showCustomWgDialog by remember { mutableStateOf(false) }
     var showCustomSocks5Dialog by remember { mutableStateOf(false) }
     var showFirefoxVpnDialog by remember { mutableStateOf(false) }
+    var showSingBoxProxyDialog by remember { mutableStateOf(false) }
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         IosGroupCard {
@@ -627,6 +629,7 @@ private fun ConnectionPage(
                     strings.EXIT_NODE_PSIPHON_POOL,
                     strings.EXIT_NODE_CUSTOM_WG,
                     strings.EXIT_NODE_CUSTOM_SOCKS5,
+                    if (strings is io.github.immaghzbad.aetherst.shared.i18n.StringsFa) "پروکسی (sing-box)" else "Proxy (sing-box)",
                     strings.EXIT_NODE_FIREFOX_VPN
                 )
                 val exitIdx = when (config.exitNodeMode) {
@@ -634,7 +637,8 @@ private fun ConnectionPage(
                     ExitNodeMode.PSIPHON_POOL -> 1
                     ExitNodeMode.CUSTOM_WG -> 2
                     ExitNodeMode.CUSTOM_SOCKS5 -> 3
-                    ExitNodeMode.FIREFOX_VPN -> 4
+                    ExitNodeMode.CUSTOM_PROXY -> 4
+                    ExitNodeMode.FIREFOX_VPN -> 5
                 }
                 IosPickerRow(
                     icon = Icons.AutoMirrored.Filled.AltRoute,
@@ -647,7 +651,8 @@ private fun ConnectionPage(
                             1 -> ExitNodeMode.PSIPHON_POOL
                             2 -> ExitNodeMode.CUSTOM_WG
                             3 -> ExitNodeMode.CUSTOM_SOCKS5
-                            4 -> ExitNodeMode.FIREFOX_VPN
+                            4 -> ExitNodeMode.CUSTOM_PROXY
+                            5 -> ExitNodeMode.FIREFOX_VPN
                             else -> ExitNodeMode.DIRECT
                         }
                         onUpdateConfig(config.copy(exitNodeMode = mode))
@@ -672,6 +677,26 @@ private fun ConnectionPage(
                         title = strings.EXIT_NODE_CUSTOM_SOCKS5,
                         subtitle = socksSummary,
                         onClick = { showCustomSocks5Dialog = true }
+                    )
+                } else if (config.exitNodeMode == ExitNodeMode.CUSTOM_PROXY) {
+                    AppDivider()
+                    val isFaProxy = strings is io.github.immaghzbad.aetherst.shared.i18n.StringsFa
+                    val selectedProxy = config.singBoxProfiles.firstOrNull { it.id == config.singBoxProfileId }
+                        ?: config.singBoxProfiles.firstOrNull()
+                    val proxySummary = if (selectedProxy != null) {
+                        val failoverNote = if (config.singBoxProfiles.size > 1) {
+                            if (isFaProxy) " • ${config.singBoxProfiles.size - 1} پروفایل پشتیبان" else " • ${config.singBoxProfiles.size - 1} failover"
+                        } else ""
+                        "${selectedProxy.name} (${selectedProxy.protocol}) • ${selectedProxy.host}:${selectedProxy.port}$failoverNote"
+                    } else {
+                        strings.EXIT_NODE_CONFIGURE
+                    }
+                    IosActionRow(
+                        icon = Icons.Default.Tune,
+                        iconBg = Color(0xFF1E2A45),
+                        title = if (isFaProxy) "پروکسی لایهٔ دوم (sing-box)" else "Layer-2 Proxy (sing-box)",
+                        subtitle = proxySummary,
+                        onClick = { showSingBoxProxyDialog = true }
                     )
                 } else if (config.exitNodeMode == ExitNodeMode.FIREFOX_VPN) {
                     AppDivider()
@@ -699,6 +724,27 @@ private fun ConnectionPage(
                         title = strings.PROTON_MANAGE_TITLE,
                         subtitle = protonManageSub,
                         onClick = { showCustomWgDialog = true }
+                    )
+                }
+
+                if (config.exitNodeMode != ExitNodeMode.CUSTOM_PROXY) {
+                    AppDivider()
+                    val isFaProxyRow = strings is io.github.immaghzbad.aetherst.shared.i18n.StringsFa
+                    val proxyRowSub = if (config.singBoxProfiles.isNotEmpty()) {
+                        val selName = config.singBoxProfiles.firstOrNull { it.id == config.singBoxProfileId }?.name
+                            ?: config.singBoxProfiles.first().name
+                        if (isFaProxyRow) "${config.singBoxProfiles.size} پروفایل ذخیره‌شده • $selName"
+                        else "${config.singBoxProfiles.size} saved profile(s) • $selName"
+                    } else {
+                        if (isFaProxyRow) "افزودن لینک VLESS · VMess · Trojan · Shadowsocks · Hysteria2 · TUIC"
+                        else "Import VLESS · VMess · Trojan · Shadowsocks · Hysteria2 · TUIC links"
+                    }
+                    IosActionRow(
+                        icon = Icons.Default.Tune,
+                        iconBg = Color(0xFF1E2A45),
+                        title = if (isFaProxyRow) "پروکسی لایهٔ دوم (sing-box)" else "Layer-2 Proxy (sing-box)",
+                        subtitle = proxyRowSub,
+                        onClick = { showSingBoxProxyDialog = true }
                     )
                 }
 
@@ -812,6 +858,22 @@ private fun ConnectionPage(
                 )
             },
             onDismiss = { showFirefoxVpnDialog = false }
+        )
+    }
+
+    if (showSingBoxProxyDialog) {
+        SingBoxProxyDialog(
+            initialProfiles = config.singBoxProfiles,
+            initialSelectedId = config.singBoxProfileId,
+            onSave = { updatedProfiles, selectedId ->
+                onUpdateConfig(
+                    config.copy(
+                        singBoxProfiles = updatedProfiles,
+                        singBoxProfileId = selectedId
+                    )
+                )
+            },
+            onDismiss = { showSingBoxProxyDialog = false }
         )
     }
 }
