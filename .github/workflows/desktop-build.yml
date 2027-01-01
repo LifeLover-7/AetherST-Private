@@ -167,7 +167,7 @@ jobs:
       - name: Upload EXE Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: AetherST-Tunnel-2.6.1-Windows-EXE
+          name: AetherST-Tunnel-2.6.2-Windows-EXE
           path: composeApp/build/compose/binaries/main-release/exe/*.exe
           compression-level: 9
           if-no-files-found: error
@@ -176,7 +176,7 @@ jobs:
       - name: Upload MSI Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: AetherST-Tunnel-2.6.1-Windows-MSI
+          name: AetherST-Tunnel-2.6.2-Windows-MSI
           path: composeApp/build/compose/binaries/main-release/msi/*.msi
           compression-level: 9
           if-no-files-found: error
@@ -194,7 +194,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           path: dist
-          pattern: AetherST-Tunnel-2.6.1-Windows-*
+          pattern: AetherST-Tunnel-2.6.2-Windows-*
           merge-multiple: true
 
       - name: Publish EXE/MSI to GitHub Release
@@ -204,11 +204,11 @@ jobs:
         run: |
           set -euo pipefail
           SHA_SHORT="$(echo "${GITHUB_SHA}" | cut -c1-7)"
-          TAG="v2.6.1-${SHA_SHORT}"
+          TAG="v2.6.2-${SHA_SHORT}"
           ls -l dist
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" --target "$GITHUB_SHA" \
-              --title "AetherST 2.6.1 (${SHA_SHORT})" \
+              --title "AetherST 2.6.2 (${SHA_SHORT})" \
               --notes "Automated build of ${GITHUB_REF_NAME} at ${SHA_SHORT}." || true
             sleep 3
           fi

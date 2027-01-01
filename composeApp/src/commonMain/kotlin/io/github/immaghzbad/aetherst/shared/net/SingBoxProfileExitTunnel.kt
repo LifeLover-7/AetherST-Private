@@ -106,48 +106,60 @@ class SingBoxProfileExitTunnel(
             // sees the real client IP), then direct as a fallback. QUIC-based protocols (Hysteria2,
             // TUIC) cannot use the TCP SOCKS chain and always dial directly.
             val transports = transportPlan(candidate, layer1Ready)
+            val outbound = candidate.outboundObject()
+            val configuredSni = outbound?.let { SingBoxProxyLinks.tlsServerName(it) }
+            val sniVariants = sniVariantsFor(outbound?.let { SingBoxProxyLinks.suggestedAltSni(it) })
+            LogRepository.i(
+                "[ProxyExit] Profile '${candidate.name}' outbound=${outbound?.let { SingBoxProxyLinks.describeOutboundForLog(it) } ?: "(invalid)"}",
+                "ProxyExit"
+            )
             for (chainViaLayer1 in transports) {
-                if (!isRunning.get()) break
-                val transportLabel = if (chainViaLayer1) "layer1" else "direct"
-                val cfgJson = SingBoxProxyLinks.buildSingBoxConfig(
-                    localListenPort, primarySocksHost, primarySocksPort, candidate, chainViaLayer1
-                )
-                if (cfgJson == null) {
-                    lastFailure = "Profile '${candidate.name}' has invalid outbound configuration"
-                    continue
-                }
-                // Stop any previous attempt first: stopChildProcessOnly() deletes the last config
-                // file, so it must run BEFORE the new config is written (otherwise sing-box is
-                // launched with a path that no longer exists).
-                stopChildProcessOnly()
-                val file = File(workDir, "singbox-proxy-${candidate.id}-$transportLabel.json")
-                try {
-                    file.writeText(cfgJson)
-                } catch (e: Exception) {
-                    lastFailure = "Could not write sing-box config (${e.javaClass.simpleName}): ${e.message}"
-                    LogRepository.e("[ProxyExit] $lastFailure", "ProxyExit")
-                    continue
-                }
-                configFile = file
-                LogRepository.i(
-                    "[ProxyExit] Trying profile '${candidate.name}' (${candidate.protocol} ${candidate.host}:${candidate.port}) " +
-                        "transport=$transportLabel config=${file.absolutePath}",
-                    "ProxyExit"
-                )
-                val startedNs = System.nanoTime()
-                val budgetMs = if (chainViaLayer1) verifyBudgetMs else directVerifyBudgetMs
-                if (launchAndVerify(singBoxBin, file, workDir, candidate, transportLabel, budgetMs)) {
+                for (sniVariant in sniVariants) {
+                    if (!isRunning.get()) break
+                    val transportLabel = if (chainViaLayer1) "layer1" else "direct"
+                    val sniLabel = sniVariant.label
+                    val cfgJson = SingBoxProxyLinks.buildSingBoxConfig(
+                        localListenPort, primarySocksHost, primarySocksPort, candidate, chainViaLayer1,
+                        sniOverride = sniVariant.serverName
+                    )
+                    if (cfgJson == null) {
+                        lastFailure = "Profile '${candidate.name}' has invalid outbound configuration"
+                        continue
+                    }
+                    // Stop any previous attempt first: stopChildProcessOnly() deletes the last config
+                    // file, so it must run BEFORE the new config is written (otherwise sing-box is
+                    // launched with a path that no longer exists).
+                    stopChildProcessOnly()
+                    val file = File(workDir, "singbox-proxy-${candidate.id}-$transportLabel-$sniLabel.json")
+                    try {
+                        file.writeText(cfgJson)
+                    } catch (e: Exception) {
+                        lastFailure = "Could not write sing-box config (${e.javaClass.simpleName}): ${e.message}"
+                        LogRepository.e("[ProxyExit] $lastFailure", "ProxyExit")
+                        continue
+                    }
+                    configFile = file
                     LogRepository.i(
-                        "[ProxyExit] Layer-2 proxy connected via '${candidate.name}' (transport=$transportLabel) " +
-                            "-> Exit IP: $verifiedExitIp in ${(System.nanoTime() - startedNs) / 1_000_000}ms",
+                        "[ProxyExit] Trying profile '${candidate.name}' (${candidate.protocol} ${candidate.host}:${candidate.port}) " +
+                            "transport=$transportLabel sni=$sniLabel (${sniVariant.serverName ?: configuredSni ?: candidate.host}) " +
+                            "config=${file.absolutePath}",
                         "ProxyExit"
                     )
-                    return true
+                    val startedNs = System.nanoTime()
+                    val budgetMs = if (chainViaLayer1) verifyBudgetMs else directVerifyBudgetMs
+                    if (launchAndVerify(singBoxBin, file, workDir, candidate, "$transportLabel/$sniLabel", budgetMs)) {
+                        LogRepository.i(
+                            "[ProxyExit] Layer-2 proxy connected via '${candidate.name}' (transport=$transportLabel, sni=$sniLabel) " +
+                                "-> Exit IP: $verifiedExitIp in ${(System.nanoTime() - startedNs) / 1_000_000}ms",
+                            "ProxyExit"
+                        )
+                        return true
+                    }
+                    lastFailure = (lastErrorMessage ?: "Profile '${candidate.name}' failed") +
+                        " (transport=$transportLabel, sni=$sniLabel)"
+                    LogRepository.w("[ProxyExit] Profile '${candidate.name}' failed: $lastFailure", "ProxyExit")
+                    stopChildProcessOnly()
                 }
-                lastFailure = (lastErrorMessage ?: "Profile '${candidate.name}' failed") +
-                    " (transport=$transportLabel)"
-                LogRepository.w("[ProxyExit] Profile '${candidate.name}' failed: $lastFailure", "ProxyExit")
-                stopChildProcessOnly()
             }
         }
         lastErrorMessage = lastFailure
@@ -359,5 +371,21 @@ class SingBoxProfileExitTunnel(
             layer1Ready -> listOf(true, false)
             else -> listOf(false)
         }
+
+        /**
+         * SNI attempts for a profile: the TLS server name stored in the outbound first (the
+         * server address when the link has no explicit `sni`), then the WS/HTTP `Host` value as
+         * an alternate. Some servers close the TLS handshake when SNI is an unknown CDN host,
+         * while CDN-fronted ones close it when SNI is the bare server address — trying both
+         * covers either kind of link.
+         */
+        internal fun sniVariantsFor(altSni: String?): List<SniVariant> {
+            val variants = ArrayList<SniVariant>(2)
+            variants.add(SniVariant("default", null))
+            altSni?.takeIf { it.isNotBlank() }?.let { variants.add(SniVariant("host", it)) }
+            return variants
+        }
     }
+
+    internal data class SniVariant(val label: String, val serverName: String?)
 }

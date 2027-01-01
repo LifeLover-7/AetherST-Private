@@ -5,6 +5,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
 import java.net.URLDecoder
@@ -97,9 +98,12 @@ object SingBoxProxyLinks {
         primarySocksHost: String,
         primarySocksPort: Int,
         profile: SingBoxProxyProfile,
-        chainViaLayer1: Boolean = true
+        chainViaLayer1: Boolean = true,
+        sniOverride: String? = null
     ): String? {
-        val outbound = profile.outboundObject() ?: return null
+        val baseOutbound = profile.outboundObject() ?: return null
+        // Optional alternate TLS server name (e.g. the link's `host` parameter) for retries.
+        val outbound = if (sniOverride.isNullOrBlank()) baseOutbound else withServerName(baseOutbound, sniOverride)
         val useDetour = chainViaLayer1 && profile.supportsLayer1Detour()
         val outbounds = buildJsonArray {
             add(buildJsonObject {
@@ -160,6 +164,66 @@ object SingBoxProxyLinks {
         return config.toString()
     }
 
+    /** Returns a copy of [outbound] whose TLS `server_name` is replaced with [serverName]. */
+    private fun withServerName(outbound: JsonObject, serverName: String): JsonObject {
+        val tls = outbound["tls"] as? JsonObject ?: return outbound
+        val patchedTls = JsonObject(tls.toMutableMap().apply { put("server_name", JsonPrimitive(serverName)) })
+        return JsonObject(outbound.toMutableMap().apply { put("tls", patchedTls) })
+    }
+
+    /** TLS `server_name` of the outbound, or null when TLS is not enabled. */
+    fun tlsServerName(outbound: JsonObject): String? {
+        val tls = outbound["tls"] as? JsonObject ?: return null
+        return (tls["server_name"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+    }
+
+    /**
+     * Alternate TLS server name taken from the transport's `Host` header (WS/CDN `host` link
+     * parameter) when it differs from the configured TLS `server_name`. CDN-fronted links want
+     * this value as SNI, while plain relays want the server address that is already configured;
+     * the tunnel tries the configured one first and this value as a fallback.
+     */
+    fun suggestedAltSni(outbound: JsonObject): String? {
+        val transport = outbound["transport"] as? JsonObject ?: return null
+        val type = (transport["type"] as? JsonPrimitive)?.contentOrNull
+        val hostHeader = when (type) {
+            "ws" -> ((transport["headers"] as? JsonObject)?.get("Host") as? JsonPrimitive)?.contentOrNull
+            "http", "httpupgrade" -> when (val hostValue = transport["host"]) {
+                is JsonPrimitive -> hostValue.contentOrNull
+                is kotlinx.serialization.json.JsonArray -> (hostValue.firstOrNull() as? JsonPrimitive)?.contentOrNull
+                else -> null
+            }
+            else -> null
+        }?.substringBefore(",")?.trim()?.takeIf { it.isNotBlank() } ?: return null
+        val current = tlsServerName(outbound)
+        return if (hostHeader.equals(current, ignoreCase = true)) null else hostHeader
+    }
+
+    /**
+     * Human-readable outbound description for logs with all credentials masked
+     * (uuid/password/public_key/short_id), so the user's link secrets never reach the log file.
+     */
+    fun describeOutboundForLog(outbound: JsonObject): String {
+        val masked = outbound.toMutableMap()
+        for (secret in listOf("uuid", "password", "public_key", "short_id")) {
+            if (masked.containsKey(secret)) masked[secret] = JsonPrimitive("***")
+        }
+        val tls = outbound["tls"] as? JsonObject
+        if (tls != null) {
+            val tlsCopy = tls.toMutableMap()
+            if (tlsCopy.containsKey("reality")) {
+                val reality = (tlsCopy["reality"] as? JsonObject)?.toMutableMap()
+                if (reality != null) {
+                    if (reality.containsKey("public_key")) reality["public_key"] = JsonPrimitive("***")
+                    if (reality.containsKey("short_id")) reality["short_id"] = JsonPrimitive("***")
+                    tlsCopy["reality"] = JsonObject(reality)
+                }
+            }
+            masked["tls"] = JsonObject(tlsCopy)
+        }
+        return JsonObject(masked).toString()
+    }
+
     // ---- link parsers ---------------------------------------------------------------------
 
     private fun parseVless(link: String): SingBoxProxyProfile? {
@@ -172,8 +236,10 @@ object SingBoxProxyLinks {
 
         val security = query["security"].orEmpty().lowercase()
         val network = query["type"].orEmpty().lowercase().ifBlank { "tcp" }
-        // Many WS/gRPC links only carry `host`; fall back to it for SNI so TLS still verifies.
-        val sni = query["sni"] ?: query["serverName"] ?: query["peer"] ?: query["host"]?.substringBefore(",")
+        // Only explicit SNI fields are used by default. Falling back to `host` (the WS/CDN host
+        // header) breaks links whose TLS endpoint expects the server name/address instead, so the
+        // `host` value is tried separately as an alternate SNI variant when the first try fails.
+        val sni = query["sni"] ?: query["serverName"] ?: query["peer"]
         val fp = query["fp"]
         val pbk = query["pbk"]
         val sid = query["sid"]
@@ -234,7 +300,7 @@ object SingBoxProxyLinks {
         val (host, port) = splitHostPort(hostPort) ?: return null
         val password = decode(userInfo).substringBefore(":").ifBlank { return null }
         val network = query["type"].orEmpty().lowercase().ifBlank { "tcp" }
-        val sni = query["sni"] ?: query["peer"] ?: query["serverName"] ?: query["host"]?.substringBefore(",")
+        val sni = query["sni"] ?: query["peer"] ?: query["serverName"]
         val insecure = isTrue(query["allowInsecure"]) || isTrue(query["allow_insecure"]) || isTrue(query["insecure"])
         val outbound = buildJsonObject {
             put("type", "trojan")

@@ -254,9 +254,24 @@ class SingBoxProxyProfileTest {
         val profile = SingBoxProxyLinks.parse(
             "vless://11111111-2222-3333-4444-555555555555@31.76.119.17:443?security=tls&type=ws&host=cdn.example.com&path=%2Fx#UK"
         )!!
-        // SNI falls back to the `host` query parameter when the link has no explicit sni.
+        // Without an explicit `sni` the TLS server name stays the server address (the way the link
+        // worked before); `host` is only tried as an alternate SNI variant on a retry.
         val tls = profile.outboundObject()!!["tls"]!!.jsonObject
-        assertEquals("cdn.example.com", tls["server_name"]!!.jsonPrimitive.content)
+        assertEquals("31.76.119.17", tls["server_name"]!!.jsonPrimitive.content)
+        val altSni = SingBoxProxyLinks.suggestedAltSni(profile.outboundObject()!!)
+        assertEquals("cdn.example.com", altSni)
+        val variants = SingBoxProfileExitTunnel.sniVariantsFor(altSni)
+        assertEquals(listOf("default", "host"), variants.map { it.label })
+        val hostVariant = Json.parseToJsonElement(
+            SingBoxProxyLinks.buildSingBoxConfig(
+                10807, "127.0.0.1", 2028, profile, chainViaLayer1 = false, sniOverride = "cdn.example.com"
+            )!!
+        ).jsonObject
+        val variantTls = hostVariant["outbounds"]!!.jsonArray[0].jsonObject["tls"]!!.jsonObject
+        assertEquals("cdn.example.com", variantTls["server_name"]!!.jsonPrimitive.content)
+        // The original outbound keeps its SNI (withServerName works on a copy).
+        assertEquals("31.76.119.17", profile.outboundObject()!!["tls"]!!.jsonObject["server_name"]!!.jsonPrimitive.content)
+        assertEquals(listOf("default"), SingBoxProfileExitTunnel.sniVariantsFor(null).map { it.label })
 
         val chained = Json.parseToJsonElement(
             SingBoxProxyLinks.buildSingBoxConfig(10807, "127.0.0.1", 2028, profile, chainViaLayer1 = true)!!
@@ -278,11 +293,79 @@ class SingBoxProxyProfileTest {
     }
 
     @Test
+    fun outboundLogDescriptionMasksCredentials() {
+        val profile = SingBoxProxyLinks.parse(
+            "vless://11111111-2222-3333-4444-555555555555@a.example.com:443?security=reality&sni=www.example.com&pbk=PUBLICKEYVALUE&sid=abcd&fp=chrome&flow=xtls-rprx-vision#R"
+        )!!
+        val outbound = profile.outboundObject()!!
+        val description = SingBoxProxyLinks.describeOutboundForLog(outbound)
+        assertFalse(description.contains("11111111-2222-3333"))
+        assertFalse(description.contains("PUBLICKEYVALUE"))
+        assertFalse(description.contains("abcd"))
+        assertTrue(description.contains("www.example.com"))
+        assertTrue(description.contains("xtls-rprx-vision"))
+    }
+
+    @Test
     fun transportPlanFallsBackToDirectOnlyForTcpProtocols() {
         val vless = SingBoxProxyLinks.parse("vless://11111111-2222-3333-4444-555555555555@a.example.com:443?security=tls#A")!!
         val hy2 = SingBoxProxyLinks.parse("hy2://pw@hy.example.com:443?sni=hy.example.com#HY2")!!
         assertEquals(listOf(true, false), SingBoxProfileExitTunnel.transportPlan(vless, layer1Ready = true))
         assertEquals(listOf(false), SingBoxProfileExitTunnel.transportPlan(vless, layer1Ready = false))
         assertEquals(listOf(false), SingBoxProfileExitTunnel.transportPlan(hy2, layer1Ready = true))
+    }
+
+    private class MapSettings : io.github.immaghzbad.aetherst.platform.Settings {
+        val strings = mutableMapOf<String, String>()
+        val booleans = mutableMapOf<String, Boolean>()
+        val ints = mutableMapOf<String, Int>()
+        val sets = mutableMapOf<String, Set<String>>()
+        override fun getString(key: String, defaultValue: String): String = strings[key] ?: defaultValue
+        override fun putString(key: String, value: String) { strings[key] = value }
+        override fun getBoolean(key: String, defaultValue: Boolean): Boolean = booleans[key] ?: defaultValue
+        override fun putBoolean(key: String, value: Boolean) { booleans[key] = value }
+        override fun getInt(key: String, defaultValue: Int): Int = ints[key] ?: defaultValue
+        override fun putInt(key: String, value: Int) { ints[key] = value }
+        override fun getStringSet(key: String, defaultValue: Set<String>): Set<String> = sets[key] ?: defaultValue
+        override fun putStringSet(key: String, value: Set<String>) { sets[key] = value }
+    }
+
+    @Test
+    fun singBoxProfilesSurviveRestart() {
+        val settings = MapSettings()
+        val link = "vless://11111111-2222-3333-4444-555555555555@31.76.119.17:443?security=tls&type=ws&path=%2Fx#UK"
+        val profile = SingBoxProxyLinks.parse(link)!!
+        val first = io.github.immaghzbad.aetherst.shared.data.AetherConfigRepository.createForTest(settings)
+        first.updateConfig(
+            first.config.value.copy(
+                exitNodeMode = ExitNodeMode.CUSTOM_PROXY,
+                singBoxProfiles = listOf(profile),
+                singBoxProfileId = profile.id,
+                singBoxAutoSelect = true
+            )
+        )
+        // A fresh repository reading the same settings simulates an app restart.
+        val second = io.github.immaghzbad.aetherst.shared.data.AetherConfigRepository.createForTest(settings)
+        val restored = second.config.value
+        assertEquals(1, restored.singBoxProfiles.size)
+        assertEquals(profile.id, restored.singBoxProfiles.first().id)
+        assertEquals(profile.rawLink, restored.singBoxProfiles.first().rawLink)
+        assertEquals(profile.outboundJson, restored.singBoxProfiles.first().outboundJson)
+        assertEquals(profile.id, restored.singBoxProfileId)
+        assertTrue(restored.singBoxAutoSelect)
+        assertEquals(ExitNodeMode.CUSTOM_PROXY, restored.exitNodeMode)
+    }
+
+    @Test
+    fun damagedSavedProfileEntryDoesNotDropTheRest() {
+        val settings = MapSettings()
+        val link = "vless://11111111-2222-3333-4444-555555555555@31.76.119.17:443?security=tls#UK"
+        val profile = SingBoxProxyLinks.parse(link)!!
+        val encoded = Json.encodeToString(profile)
+        // Simulate a hand-edited/corrupt settings value: one good object, one broken object.
+        settings.strings["sing_box_profiles_json"] = "[$encoded,{\"id\":\"broken\"}]"
+        val repo = io.github.immaghzbad.aetherst.shared.data.AetherConfigRepository.createForTest(settings)
+        assertEquals(1, repo.config.value.singBoxProfiles.size)
+        assertEquals(profile.id, repo.config.value.singBoxProfiles.first().id)
     }
 }

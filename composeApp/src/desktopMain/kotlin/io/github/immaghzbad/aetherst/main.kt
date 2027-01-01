@@ -280,6 +280,7 @@ fun main(args: Array<String> = emptyArray()) {
                     ConnectionController.getImpl(PlatformContext()).stopBlocking(30_000L)
                 }.getOrDefault(false)
                 runCatching { io.github.immaghzbad.aetherst.shared.desktop.DesktopLogger.flush() }
+                runCatching { io.github.immaghzbad.aetherst.platform.DesktopSettings.getInstance().flushNow() }
                 AetherTray.uninstall()
                 if (networkRestored) {
                     SingleInstanceLock.release()
