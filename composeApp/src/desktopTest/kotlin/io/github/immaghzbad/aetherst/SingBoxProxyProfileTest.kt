@@ -3,6 +3,7 @@ package io.github.immaghzbad.aetherst
 import io.github.immaghzbad.aetherst.shared.model.AetherConfig
 import io.github.immaghzbad.aetherst.shared.model.ExitNodeMode
 import io.github.immaghzbad.aetherst.shared.net.Layer2ExitResolver
+import io.github.immaghzbad.aetherst.shared.net.SingBoxProfileExitTunnel
 import io.github.immaghzbad.aetherst.shared.model.SingBoxProxyLinks
 import io.github.immaghzbad.aetherst.shared.model.SingBoxProxyProfile
 import kotlinx.serialization.encodeToString
@@ -246,5 +247,42 @@ class SingBoxProxyProfileTest {
         val legacy = json.decodeFromString<AetherConfig>("{\"exitNodeMode\":\"CUSTOM_PROXY\"}")
         assertFalse(legacy.singBoxAutoSelect)
         assertFalse(legacy.mockLocationEnabled)
+    }
+
+    @Test
+    fun directConfigDropsLayer1DetourAndSocksOutbound() {
+        val profile = SingBoxProxyLinks.parse(
+            "vless://11111111-2222-3333-4444-555555555555@31.76.119.17:443?security=tls&type=ws&host=cdn.example.com&path=%2Fx#UK"
+        )!!
+        // SNI falls back to the `host` query parameter when the link has no explicit sni.
+        val tls = profile.outboundObject()!!["tls"]!!.jsonObject
+        assertEquals("cdn.example.com", tls["server_name"]!!.jsonPrimitive.content)
+
+        val chained = Json.parseToJsonElement(
+            SingBoxProxyLinks.buildSingBoxConfig(10807, "127.0.0.1", 2028, profile, chainViaLayer1 = true)!!
+        ).jsonObject
+        val chainedOutbounds = chained["outbounds"]!!.jsonArray
+        assertEquals(3, chainedOutbounds.size)
+        assertEquals("layer1", chainedOutbounds[0].jsonObject["detour"]!!.jsonPrimitive.content)
+        assertEquals("info", chained["log"]!!.jsonObject["level"]!!.jsonPrimitive.content)
+
+        val direct = Json.parseToJsonElement(
+            SingBoxProxyLinks.buildSingBoxConfig(10807, "127.0.0.1", 2028, profile, chainViaLayer1 = false)!!
+        ).jsonObject
+        val directOutbounds = direct["outbounds"]!!.jsonArray
+        assertEquals(2, directOutbounds.size)
+        assertNull(directOutbounds[0].jsonObject["detour"])
+        assertEquals("proxy", directOutbounds[0].jsonObject["tag"]!!.jsonPrimitive.content)
+        assertEquals("direct", directOutbounds[1].jsonObject["type"]!!.jsonPrimitive.content)
+        assertEquals("proxy", direct["route"]!!.jsonObject["final"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun transportPlanFallsBackToDirectOnlyForTcpProtocols() {
+        val vless = SingBoxProxyLinks.parse("vless://11111111-2222-3333-4444-555555555555@a.example.com:443?security=tls#A")!!
+        val hy2 = SingBoxProxyLinks.parse("hy2://pw@hy.example.com:443?sni=hy.example.com#HY2")!!
+        assertEquals(listOf(true, false), SingBoxProfileExitTunnel.transportPlan(vless, layer1Ready = true))
+        assertEquals(listOf(false), SingBoxProfileExitTunnel.transportPlan(vless, layer1Ready = false))
+        assertEquals(listOf(false), SingBoxProfileExitTunnel.transportPlan(hy2, layer1Ready = true))
     }
 }

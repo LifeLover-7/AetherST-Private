@@ -84,15 +84,23 @@ object SingBoxProxyLinks {
         }.getOrNull()
     }
 
-    /** Builds the complete sing-box config: local SOCKS/HTTP inbound -> profile outbound (-> Layer-1 SOCKS5). */
+    /**
+     * Builds the complete sing-box config: local SOCKS5 inbound -> profile outbound.
+     *
+     * When [chainViaLayer1] is true (the default), TCP-based outbounds carry a `detour` to a
+     * `layer1` SOCKS5 outbound pointing at the primary tunnel so the proxy server never sees the
+     * real client IP. When false the profile dials its server directly (how a normal Xray/VLESS
+     * client behaves); this is used as a fallback when the chained path cannot establish.
+     */
     fun buildSingBoxConfig(
         listenPort: Int,
         primarySocksHost: String,
         primarySocksPort: Int,
-        profile: SingBoxProxyProfile
+        profile: SingBoxProxyProfile,
+        chainViaLayer1: Boolean = true
     ): String? {
         val outbound = profile.outboundObject() ?: return null
-        val useDetour = profile.supportsLayer1Detour()
+        val useDetour = chainViaLayer1 && profile.supportsLayer1Detour()
         val outbounds = buildJsonArray {
             add(buildJsonObject {
                 outbound.forEach { (key, value) ->
@@ -102,13 +110,15 @@ object SingBoxProxyLinks {
                 if (useDetour) put("detour", "layer1")
                 put("tag", "proxy")
             })
-            add(buildJsonObject {
-                put("type", "socks")
-                put("tag", "layer1")
-                put("server", primarySocksHost)
-                put("server_port", primarySocksPort)
-                put("version", "5")
-            })
+            if (useDetour) {
+                add(buildJsonObject {
+                    put("type", "socks")
+                    put("tag", "layer1")
+                    put("server", primarySocksHost)
+                    put("server_port", primarySocksPort)
+                    put("version", "5")
+                })
+            }
             add(buildJsonObject {
                 put("type", "direct")
                 put("tag", "direct")
@@ -116,7 +126,9 @@ object SingBoxProxyLinks {
         }
         val config = buildJsonObject {
             putJsonObject("log") {
-                put("level", "warn")
+                // "info" (same as the WireGuard exit) keeps connection attempts and per-outbound
+                // errors visible in the app log when a profile cannot reach its server.
+                put("level", "info")
                 put("timestamp", true)
             }
             putJsonObject("dns") {
@@ -160,12 +172,13 @@ object SingBoxProxyLinks {
 
         val security = query["security"].orEmpty().lowercase()
         val network = query["type"].orEmpty().lowercase().ifBlank { "tcp" }
-        val sni = query["sni"] ?: query["serverName"] ?: query["peer"]
+        // Many WS/gRPC links only carry `host`; fall back to it for SNI so TLS still verifies.
+        val sni = query["sni"] ?: query["serverName"] ?: query["peer"] ?: query["host"]?.substringBefore(",")
         val fp = query["fp"]
         val pbk = query["pbk"]
         val sid = query["sid"]
         val flow = query["flow"].orEmpty()
-        val insecure = isTrue(query["allowInsecure"]) || isTrue(query["insecure"])
+        val insecure = isTrue(query["allowInsecure"]) || isTrue(query["allow_insecure"]) || isTrue(query["insecure"])
 
         val outbound = buildJsonObject {
             put("type", "vless")
@@ -221,8 +234,8 @@ object SingBoxProxyLinks {
         val (host, port) = splitHostPort(hostPort) ?: return null
         val password = decode(userInfo).substringBefore(":").ifBlank { return null }
         val network = query["type"].orEmpty().lowercase().ifBlank { "tcp" }
-        val sni = query["sni"] ?: query["peer"]
-        val insecure = isTrue(query["allowInsecure"]) || isTrue(query["insecure"])
+        val sni = query["sni"] ?: query["peer"] ?: query["serverName"] ?: query["host"]?.substringBefore(",")
+        val insecure = isTrue(query["allowInsecure"]) || isTrue(query["allow_insecure"]) || isTrue(query["insecure"])
         val outbound = buildJsonObject {
             put("type", "trojan")
             put("server", host)
